@@ -1,5 +1,7 @@
 """lattice-rag: In-process, zero-cloud-cost Hybrid GraphRAG engine & CI/CD evaluation suite."""
 
+from __future__ import annotations
+
 from importlib.metadata import PackageNotFoundError, version
 
 try:
