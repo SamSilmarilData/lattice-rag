@@ -24,8 +24,10 @@ dependencies = [
     "msgspec>=0.22.0",
 
     # --- Storage & Extraction ---
-    "latticedb>=0.15.0",
-    "fastembed>=0.8.0",
+    # Upper bounds hold the versions the Hermetic floors were measured on (#68);
+    # lift one at a time and re-measure (#60).
+    "latticedb>=0.15.0,<0.16",
+    "fastembed>=0.8.0,<0.9",
     "gliner>=0.2.29",
     "gliner2>=2.0.0",
     "peft>=0.21.0",
@@ -40,7 +42,7 @@ dependencies = [
 
     # --- Generation ---
     "groq>=0.15.0",
-    "google-genai>=1.10.0",
+    "google-genai>=1.10.0,<3",  # held on the tested major (#68); lift one at a time (#60)
 
     # --- Configuration ---
     "python-dotenv>=1.0.0",
@@ -58,6 +60,7 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=6.0.0",
     "httpx>=0.27.0",
+    "packaging>=24.0",  # tests/unit/test_dependency_bounds.py parses the specifiers
     "ruff==0.16.10",  # pinned: CI runs `ruff format --check`, which changes between releases
     "mypy>=1.13.0",
 ]
