@@ -1,0 +1,47 @@
+"""Dependencies stay on the versions the measured baselines ran on (#68).
+
+Unbounded minimums let CI and the Docker image install untested releases, which pushed
+Hermetic recall below its floors. Lifting a bound is a deliberate step, measured in #60:
+change the specifier in pyproject.toml and the matching entry in BOUNDS together.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+from packaging.requirements import Requirement
+
+PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
+
+
+class Bound(NamedTuple):
+    measured: str  # the version the baseline ran on
+    first_excluded: str  # the first untested release the bound must keep out
+
+
+BOUNDS = {
+    # Retrieval: the Hermetic floors in hermetic_thresholds.json were measured on these.
+    "latticedb": Bound(measured="0.15.0", first_excluded="0.16.0"),
+    "fastembed": Bound(measured="0.8.1", first_excluded="0.9.0"),
+    # Generation: the Live Tier baseline ran on this major.
+    "google-genai": Bound(measured="2.28.0", first_excluded="3.0.0"),
+}
+
+
+@pytest.fixture(scope="module")
+def dependencies() -> dict[str, Requirement]:
+    data = tomllib.loads(PYPROJECT.read_text())
+    reqs = (Requirement(spec) for spec in data["project"]["dependencies"])
+    return {req.name: req for req in reqs}
+
+
+@pytest.mark.parametrize("name", sorted(BOUNDS))
+def test_dependency_is_held_on_the_measured_version(
+    name: str, dependencies: dict[str, Requirement]
+) -> None:
+    specifier = dependencies[name].specifier
+    assert specifier.contains(BOUNDS[name].measured)
+    assert not specifier.contains(BOUNDS[name].first_excluded)
