@@ -14,10 +14,16 @@ from typing import Any
 from lattice_rag.config import load_config
 from lattice_rag.eval.gold_set import load_gold_set
 from lattice_rag.eval.hermetic import load_thresholds, run_hermetic_tier
+from lattice_rag.orchestration.graph import MASSIVE_CONTEXT_TOP_K
 from lattice_rag.retrieval.embeddings import EmbeddingService
 from lattice_rag.retrieval.pipeline import RetrievalPipeline, RetrievalResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Pool the canary reverses. It must stay well above the largest Route top_k (12, on
+# massive_context), or reversing returns the same Chunks and only MRR drops. Every pooled
+# candidate is reranked (~100 ms each on CPU), so a large pool makes the canary slow (#70).
+REVERSED_POOL_SIZE = 20
 
 
 class ReversedRetriever:
@@ -29,12 +35,16 @@ class ReversedRetriever:
     async def retrieve(
         self, query: str, route: str = "hybrid", apply_guardrail: bool = True, top_k: int = 5
     ) -> RetrievalResult:
-        everything = await self.pipeline.retrieve(query, route, apply_guardrail=False, top_k=100)
-        everything.final_chunks = list(reversed(everything.final_chunks))[:top_k]
-        return everything
+        pool = await self.pipeline.retrieve(
+            query, route, apply_guardrail=False, top_k=REVERSED_POOL_SIZE
+        )
+        pool.final_chunks = list(reversed(pool.final_chunks))[:top_k]
+        return pool
 
 
 async def test_gate_fails_on_a_deliberately_broken_retriever() -> None:
+    # A pool no bigger than the Route's top_k would only reorder the same Chunks.
+    assert REVERSED_POOL_SIZE > MASSIVE_CONTEXT_TOP_K
     config = load_config(require_typesafe=False)
     embed_svc = EmbeddingService(
         config.embed_model,
