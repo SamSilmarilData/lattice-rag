@@ -28,6 +28,13 @@ OFFLINE_MESSAGE = (
 )
 
 
+class NoAnswerTextError(RuntimeError):
+    """A pool member finished without answer text, e.g. a blocked prompt: a member failure."""
+
+    def __init__(self) -> None:
+        super().__init__("no answer text")
+
+
 @dataclass(frozen=True)
 class SynthesisResult:
     """Represents the output of the generation subsystem.
@@ -113,8 +120,10 @@ class ResilientSynthesizer:
     budget, ``max(MASSIVE_CONTEXT_MIN_MAX_TOKENS, default_max_tokens)``; other routes keep
     each adapter's configured default. Any member's answer is a normal answer, attributed
     by provider and model; only the FAQ/offline fallback (or a stream cut off mid-answer)
-    is degraded. Adapters record a length stop on a :class:`ProviderOutcome`; this class
-    emits the single ``generation_truncated`` log.
+    is degraded. A member that finishes without answer text (a blank answer, or a stream
+    ending before its first token) has failed, so the next member is tried. Adapters record
+    a length stop on a :class:`ProviderOutcome`; this class emits the single
+    ``generation_truncated`` log.
 
     The buffered and streaming paths record a member's outcomes on that member's breaker,
     so repeated failures in either path open it and later requests skip that member.
@@ -190,6 +199,8 @@ class ResilientSynthesizer:
                             outcome=attempt,
                         )
                     )
+                    if not answer.strip():
+                        raise NoAnswerTextError()
                 add_usage(spent, member.label, attempt.usage)
                 if attempt.truncated:
                     self._log_truncated(member, route)
@@ -242,6 +253,8 @@ class ResilientSynthesizer:
                     ):
                         emitted = True
                         yield tok
+                    if not emitted:
+                        raise NoAnswerTextError()
                 if attempt.truncated:
                     self._log_truncated(member, route)
                 outcome.provider = member.provider

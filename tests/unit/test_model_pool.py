@@ -14,10 +14,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from lattice_rag.generation.resilient_synthesizer import (
+    OFFLINE_MESSAGE,
     PoolMember,
     ResilientSynthesizer,
     StreamOutcome,
 )
+from lattice_rag.token_usage import TokenUsage
 from lattice_rag.vocabulary import GenerationProvider
 
 GROQ = GenerationProvider.GROQ
@@ -31,15 +33,20 @@ class RateLimitedError(Exception):
 class FakeModel:
     """A pool member's adapter: answers, or raises a rate limit, buffered and streaming."""
 
-    def __init__(self, answer: str = "", *, throttled: bool = False) -> None:
+    def __init__(
+        self, answer: str = "", *, throttled: bool = False, usage: TokenUsage | None = None
+    ) -> None:
         self.answer = answer
         self.throttled = throttled
+        self.usage = usage
         self.calls = 0
         self.max_tokens: list[int | None] = []
 
     async def synthesize(self, query, chunks, graph=None, *, max_tokens=None, outcome=None):
         self.calls += 1
         self.max_tokens.append(max_tokens)
+        if outcome is not None:
+            outcome.usage = self.usage
         if self.throttled:
             raise RateLimitedError("429 rate_limit_exceeded")
         return self.answer
@@ -49,9 +56,11 @@ class FakeModel:
     ) -> AsyncGenerator[str, None]:
         self.calls += 1
         self.max_tokens.append(max_tokens)
+        if outcome is not None:
+            outcome.usage = self.usage
         if self.throttled:
             raise RateLimitedError("429 rate_limit_exceeded")
-        for word in self.answer.split(" "):
+        for word in self.answer.split():
             yield word + " "
 
 
@@ -180,6 +189,88 @@ async def test_no_member_answering_serves_a_degraded_faq_answer_on_both_paths():
         None,
         True,
     )
+
+
+@pytest.mark.parametrize("blank", ["", "  \n "])
+async def test_a_member_with_no_answer_text_falls_through_buffered(blank):
+    spent = TokenUsage(prompt=120, total=120)
+    first = FakeModel(blank, usage=spent)
+    second = FakeModel("Answer from the second member.")
+    synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", first), (GROQ, "b", second)))
+
+    res = await synth.synthesize("q", [])
+
+    assert (res.answer, res.provider, res.model) == ("Answer from the second member.", GROQ, "b")
+    assert res.degraded is False
+    # The blocked call still spent its prompt tokens
+    assert res.usage_by_model["gemini:g"] == spent
+
+
+async def test_a_stream_that_ends_without_a_token_falls_through():
+    spent = TokenUsage(prompt=120, total=120)
+    first = FakeModel("", usage=spent)
+    second = FakeModel("Streamed by the second member.")
+    synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", first), (GROQ, "b", second)))
+
+    outcome = StreamOutcome()
+    assert await _drain(synth, outcome) == "Streamed by the second member. "
+    assert (outcome.provider, outcome.model, outcome.degraded) == (GROQ, "b", False)
+    assert outcome.usage_by_model["gemini:g"] == spent
+
+
+async def test_no_member_with_answer_text_serves_the_degraded_offline_answer_on_both_paths():
+    synth = ResilientSynthesizer(
+        pool=_pool((GEMINI, "g", FakeModel("")), (GROQ, "b", FakeModel(" ")))
+    )
+
+    res = await synth.synthesize("q", [])
+    assert (res.answer, res.provider, res.degraded) == (
+        OFFLINE_MESSAGE,
+        GenerationProvider.OFFLINE,
+        True,
+    )
+
+    outcome = StreamOutcome()
+    assert await _drain(synth, outcome) == OFFLINE_MESSAGE
+    assert (outcome.provider, outcome.degraded) == (GenerationProvider.OFFLINE, True)
+
+
+async def test_a_blocked_gemini_prompt_falls_through_on_both_paths():
+    """A real Gemini response for a blocked prompt: usage metadata, no candidates."""
+    from google.genai import types
+
+    from lattice_rag.generation.gemini_synthesizer import GeminiSynthesizer
+
+    blocked = types.GenerateContentResponse(
+        prompt_feedback=types.GenerateContentResponsePromptFeedback(
+            block_reason=types.BlockedReason.SAFETY
+        ),
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=120, total_token_count=120
+        ),
+    )
+
+    async def blocked_stream():
+        yield blocked
+
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(return_value=blocked)
+    client.aio.models.generate_content_stream = MagicMock(
+        side_effect=lambda **_kw: blocked_stream()
+    )
+    gemini = GeminiSynthesizer(client=client, model="g")
+    second = FakeModel("Answer from the second member.")
+    synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", gemini), (GROQ, "b", second)))
+    spent = TokenUsage(prompt=120, total=120)
+
+    res = await synth.synthesize("q", [])
+    assert (res.answer, res.model, res.degraded) == ("Answer from the second member.", "b", False)
+    assert res.usage_by_model["gemini:g"] == spent
+
+    outcome = StreamOutcome()
+    assert await _drain(synth, outcome) == "Answer from the second member. "
+    assert (outcome.model, outcome.degraded) == ("b", False)
+    assert outcome.usage_by_model["gemini:g"] == spent
 
 
 async def test_a_stream_failing_after_its_first_token_does_not_cascade():
