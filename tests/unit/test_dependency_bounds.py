@@ -3,6 +3,8 @@
 Unbounded minimums let CI and the Docker image install untested releases, which pushed
 Hermetic recall below its floors. Lifting a bound is a deliberate step, measured in #60:
 change the specifier in pyproject.toml and the matching entry in BOUNDS together.
+
+Security floors keep vulnerable transitive releases out of a fresh install (#59).
 """
 
 from __future__ import annotations
@@ -31,6 +33,15 @@ BOUNDS = {
 }
 
 
+# The release pip-audit flagged for each package. Raising a floor needs no change here.
+VULNERABLE_RELEASES = {
+    "filelock": "4.0.11",
+    "pyasn1": "0.6.4",
+    "certifi": "2026.7.22",
+    "setuptools": "84.0.0",
+}
+
+
 @pytest.fixture(scope="module")
 def dependencies() -> dict[str, Requirement]:
     data = tomllib.loads(PYPROJECT.read_text())
@@ -45,3 +56,11 @@ def test_dependency_is_held_on_the_measured_version(
     specifier = dependencies[name].specifier
     assert specifier.contains(BOUNDS[name].measured)
     assert not specifier.contains(BOUNDS[name].first_excluded)
+
+
+@pytest.mark.parametrize("name", sorted(VULNERABLE_RELEASES))
+def test_vulnerable_transitive_release_is_excluded(
+    name: str, dependencies: dict[str, Requirement]
+) -> None:
+    assert name in dependencies, f"{name} has no security floor"
+    assert not dependencies[name].specifier.contains(VULNERABLE_RELEASES[name])

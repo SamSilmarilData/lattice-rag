@@ -42,6 +42,11 @@ jobs:
       - name: Mypy (strict)
         run: mypy src
 
+      - name: Audit Dependencies
+        # Accepted advisories, each with its reason, live in .github/pip-audit-ignore.txt
+        run: |
+          pip-audit --skip-editable $(awk '{sub(/#.*/, "")} NF {print "--ignore-vuln", $1}' .github/pip-audit-ignore.txt)
+
   unit-tests:
     name: Hermetic Unit Tests
     runs-on: ubuntu-latest

@@ -52,6 +52,14 @@ dependencies = [
     "httpx>=0.27.0",
     "structlog>=24.0.0",
     "click>=8.1.0",
+
+    # --- Security floors ---
+    # Transitive packages, listed only to keep releases with known advisories out (#59).
+    # pillow has no floor yet: fastembed 0.8 caps it below the fixed 13.0.0 (#60).
+    "filelock>=4.3.0",
+    "pyasn1>=0.6.5",
+    "certifi>=2026.10.18",
+    "setuptools>=84.1.0",
 ]
 
 [project.optional-dependencies]
@@ -63,6 +71,7 @@ dev = [
     "packaging>=24.0",  # tests/unit/test_dependency_bounds.py parses the specifiers
     "ruff==0.16.10",  # pinned: CI runs `ruff format --check`, which changes between releases
     "mypy>=1.13.0",
+    "pip-audit>=2.10.0",  # CI audit step; accepted advisories in .github/pip-audit-ignore.txt
 ]
 
 [project.scripts]
