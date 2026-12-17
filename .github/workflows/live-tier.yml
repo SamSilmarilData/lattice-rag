@@ -2,13 +2,18 @@ name: Live Tier (Advisory)
 
 # The Live Tier judges answers with Jev (faithfulness, context precision, answer
 # relevance, answer correctness) against eval_baseline.json. It is advisory (ADR-0002):
-# it never runs on pull requests, so it cannot block a merge. It runs nightly and on
-# demand. Both triggers run in this repository with its secrets, so a missing secret is
-# a configuration error and fails the run visibly; it is never skipped.
+# it never runs on pull requests, so it cannot block a merge. It runs on demand only while
+# its nightly schedule is paused (see `on:` below). It runs in this repository with its
+# secrets, so a missing secret is a configuration error and fails the run visibly; it is
+# never skipped.
 
 on:
-  schedule:
-    - cron: "17 3 * * *" # nightly, 03:17 UTC
+  # The nightly schedule is paused until #49 commits a fresh baseline (one with
+  # `known_good`): a full run uses about half of Groq's free daily tokens, which #49 needs.
+  # To restore it (#58), uncomment these lines and drop the "paused until #49" notes in
+  # CLAUDE.md, README.md, docs/production-readiness.md and diagram D10:
+  # schedule:
+  #   - cron: "17 3 * * *" # nightly, 03:17 UTC
   workflow_dispatch:
     inputs:
       guardrail_skip_rerank_score:
@@ -74,7 +79,7 @@ jobs:
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          # Empty on the nightly schedule, so the gate stays off unless a manual run sets it
+          # Empty by default, so the gate stays off unless a manual run sets it
           GUARDRAIL_SKIP_RERANK_SCORE: ${{ inputs.guardrail_skip_rerank_score }}
         run: |
           lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json \
