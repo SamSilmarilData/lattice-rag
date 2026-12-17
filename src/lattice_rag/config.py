@@ -33,6 +33,10 @@ DEFAULT_MASSIVE_CONTEXT_GUARDRAIL_THRESHOLD = 0.35
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_SECOND_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+# Reserves, used only when every member before them fails: each adds its own free daily quota.
+# Groq's is 100 requests per model since 2026-12-14.
+RESERVE_GROQ_MODEL = "openai/gpt-oss-20b"
+RESERVE_GEMINI_MODEL = "gemini-3.1-flash-lite"  # Google shuts it down on 2027-05-07
 # Gemini thinking value meaning "send no thinking config; use the model's own default"
 THINKING_NONE = "none"
 _THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
@@ -133,6 +137,12 @@ def _default_pool(
         ModelSpec(GenerationProvider.GROQ, groq_model),
         ModelSpec(GenerationProvider.GROQ, DEFAULT_SECOND_GROQ_MODEL),
         ModelSpec(GenerationProvider.GEMINI, gemini_model, thinking),
+        ModelSpec(GenerationProvider.GROQ, RESERVE_GROQ_MODEL),
+        ModelSpec(
+            GenerationProvider.GEMINI,
+            RESERVE_GEMINI_MODEL,
+            default_gemini_thinking(RESERVE_GEMINI_MODEL),
+        ),
     )
     pool: list[ModelSpec] = []
     for spec in candidates:
@@ -174,7 +184,7 @@ class AppConfig:
     reranker_onnx_repo: str = "onnx-community/bge-reranker-v2-m3-ONNX"
     reranker_onnx_revision: str | None = DEFAULT_RERANKER_ONNX_REVISION
     # Model Pool (ADR-0004): every Route tries these members in order. LLM_POOL sets it;
-    # without it the pool is GROQ_MODEL, openai/gpt-oss-120b, then GEMINI_MODEL.
+    # without it the pool is GROQ_MODEL, openai/gpt-oss-120b, GEMINI_MODEL, then the reserves.
     llm_pool: tuple[ModelSpec, ...] = (
         ModelSpec(GenerationProvider.GROQ, DEFAULT_GROQ_MODEL),
         ModelSpec(GenerationProvider.GROQ, DEFAULT_SECOND_GROQ_MODEL),

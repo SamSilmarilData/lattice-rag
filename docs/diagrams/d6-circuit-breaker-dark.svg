@@ -169,7 +169,7 @@
   <rect x="374" y="445" width="72" height="18" rx="2" fill="#1f2937"/>
   <text x="410" y="458" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9" font-weight="700" text-anchor="middle">3 · GEMINI</text>
   <text x="456" y="458" fill="#f1f5f9" font-family="'Inter', sans-serif" font-size="12.5" font-weight="600">gemini-3.5-flash-lite</text>
-  <text x="374" y="483" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">GEMINI_MODEL · no thinking config</text>
+  <text x="374" y="483" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">GEMINI_MODEL · then 2 free reserves</text>
 </g>
 
 <g id="d6-dark-node-client" filter="url(#d6-circuit-breaker-dark-d6-dark-shadow)">
