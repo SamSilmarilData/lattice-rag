@@ -42,18 +42,19 @@ class GraphContextMode(StrEnum):
 
 
 class GenerationProvider(StrEnum):
-    """Who generated an answer: a Groq or Gemini Model Pool member, the Tier 2 FAQ, or the
+    """Who generated an answer: a Model Pool member's provider, the Tier 2 FAQ, or the
     offline message."""
 
     GROQ = "groq"
     GEMINI = "gemini"
+    CLOUDFLARE = "cloudflare"
     REDIS_FAQ = "redis_faq"
     OFFLINE = "offline"
 
     @classmethod
     def pool_providers(cls) -> tuple[GenerationProvider, ...]:
         """The providers a Model Pool member (``LLM_POOL``) can name, in display order."""
-        return (cls.GROQ, cls.GEMINI)
+        return (cls.GROQ, cls.GEMINI, cls.CLOUDFLARE)
 
 
 def model_label(provider: GenerationProvider, model: str) -> str:

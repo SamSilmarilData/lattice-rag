@@ -11,13 +11,17 @@ import hashlib
 import re
 from typing import Any
 
+import msgspec
 import numpy as np
 import pytest
 
 from lattice_rag.eval.gold_set import GoldDocument, GoldPassage, GoldQuery, GoldSet
 from lattice_rag.eval.hermetic import (
     HermeticThresholds,
+    KernelClassMeasurement,
+    Measurement,
     MetricFloor,
+    detect_kernel_class,
     load_thresholds,
     run_hermetic_tier,
 )
@@ -469,3 +473,60 @@ async def test_a_retrieval_error_fails_its_query() -> None:
     assert not report.passed
     assert report.overall.recall == 0.0
     assert "q_pulsar: retrieval failed: index unavailable" in report.failures
+
+
+def _measured_on(kernel: str, recall: float, mrr: float) -> HermeticThresholds:
+    values = MetricFloor(recall=recall, mrr=mrr)
+    measurement = KernelClassMeasurement(
+        overall=values, slices={"factoid": values, "multihop": values}
+    )
+    return msgspec.structs.replace(
+        thresholds(recall=0.5, mrr=0.5),
+        measured=Measurement("3.0.0", "test", {kernel: measurement}),
+    )
+
+
+async def test_metrics_that_moved_from_the_kernel_class_measurement_are_listed_not_gated() -> None:
+    gate = _measured_on("arm", recall=0.9, mrr=1.0)
+
+    report = await run_hermetic_tier(gold_set(), gate, fake_embedding_service(), kernel_class="arm")
+
+    assert report.passed
+    assert report.kernel_class == "arm"
+    assert report.moved == [
+        "overall: recall 0.9000 → 1.0000",
+        "factoid: recall 0.9000 → 1.0000",
+        "multihop: recall 0.9000 → 1.0000",
+    ]
+
+
+async def test_unchanged_metrics_are_reported_as_not_moved() -> None:
+    gate = _measured_on("arm", recall=1.0, mrr=1.0)
+
+    report = await run_hermetic_tier(gold_set(), gate, fake_embedding_service(), kernel_class="arm")
+
+    assert report.moved == []
+
+
+async def test_a_kernel_class_without_a_measurement_has_nothing_to_compare() -> None:
+    gate = _measured_on("avx2", recall=0.9, mrr=1.0)
+
+    report = await run_hermetic_tier(gold_set(), gate, fake_embedding_service(), kernel_class="arm")
+
+    assert report.moved is None
+
+
+@pytest.mark.parametrize(
+    ("machine", "cpu_flags", "expected"),
+    [
+        ("arm64", "", "arm"),
+        ("aarch64", "", "arm"),
+        ("x86_64", "flags : sse4_2 avx2", "avx2"),
+        ("x86_64", "flags : avx2 avx512f avx512_vnni", "avx512_vnni"),
+        ("x86_64", "", None),  # no /proc/cpuinfo, e.g. an Intel Mac
+    ],
+)
+def test_kernel_class_is_read_from_the_cpu(
+    machine: str, cpu_flags: str, expected: str | None
+) -> None:
+    assert detect_kernel_class(machine, cpu_flags) == expected

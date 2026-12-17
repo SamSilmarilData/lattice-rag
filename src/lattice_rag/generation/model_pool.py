@@ -8,7 +8,7 @@ from typing import Any
 from lattice_rag.config import AppConfig, ModelSpec
 
 # Module access (not ``from ... import``) so tests can patch an adapter class
-from lattice_rag.generation import gemini_synthesizer, groq_synthesizer
+from lattice_rag.generation import cloudflare_synthesizer, gemini_synthesizer, groq_synthesizer
 from lattice_rag.generation.resilient_synthesizer import PoolMember
 from lattice_rag.vocabulary import GenerationProvider
 
@@ -32,10 +32,21 @@ def _gemini(spec: ModelSpec, config: AppConfig) -> gemini_synthesizer.GeminiSynt
     )
 
 
+def _cloudflare(spec: ModelSpec, config: AppConfig) -> cloudflare_synthesizer.CloudflareSynthesizer:
+    return cloudflare_synthesizer.CloudflareSynthesizer(
+        model=spec.model,
+        api_token=config.cloudflare_api_token.get_secret_value() or None,
+        account_id=config.cloudflare_account_id or None,
+        max_tokens=config.llm_max_tokens,
+        timeout_seconds=config.llm_timeout_seconds,
+    )
+
+
 # The provider adapter for each Model Pool provider (``GenerationProvider.pool_providers()``)
 ADAPTERS: dict[GenerationProvider, Callable[[ModelSpec, AppConfig], Any]] = {
     GenerationProvider.GROQ: _groq,
     GenerationProvider.GEMINI: _gemini,
+    GenerationProvider.CLOUDFLARE: _cloudflare,
 }
 
 

@@ -24,11 +24,14 @@ dependencies = [
     "msgspec>=0.22.0",
 
     # --- Storage & Extraction ---
-    "latticedb>=0.15.0",
-    "fastembed>=0.8.0",
-    "gliner>=0.2.29",
-    "gliner2>=2.0.0",
-    "peft>=0.21.0",
+    # Upper bounds hold the versions the Hermetic floors were measured on (#68);
+    # lift one at a time and re-measure (#60).
+    "latticedb>=0.15.0,<0.16",
+    "fastembed>=0.8.0,<0.9",
+    # Run the INT8 ONNX reranker and GLiNER directly; fastembed brings these in too
+    "onnxruntime>=1.20.0",
+    "huggingface_hub>=0.30",
+    "tokenizers>=0.21",
 
     # --- Routing & Decision ---
     "typesafe-sdk>=0.7.2",
@@ -40,7 +43,7 @@ dependencies = [
 
     # --- Generation ---
     "groq>=0.15.0",
-    "google-genai>=1.10.0",
+    "google-genai>=1.10.0,<3",  # held on the tested major (#68); lift one at a time (#60)
 
     # --- Configuration ---
     "python-dotenv>=1.0.0",
@@ -50,6 +53,13 @@ dependencies = [
     "httpx>=0.27.0",
     "structlog>=24.0.0",
     "click>=8.1.0",
+
+    # --- Security floors ---
+    # Transitive packages, listed only to keep releases with known advisories out (#59).
+    # pillow has no floor yet: fastembed 0.8 caps it below the fixed 13.0.0 (#60).
+    "filelock>=4.3.0",
+    "pyasn1>=0.6.5",
+    "certifi>=2026.10.18",
 ]
 
 [project.optional-dependencies]
@@ -58,8 +68,11 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=6.0.0",
     "httpx>=0.27.0",
-    "ruff==0.16.10",  # pinned: CI runs `ruff format --check`, which changes between releases
+    "packaging>=24.0",  # tests/unit/test_dependency_bounds.py parses the specifiers
+    "pyyaml>=6.0",  # tests/unit/test_diagrams.py reads the PR gate workflow
+    "ruff==0.17.7",  # pinned: CI runs `ruff format --check`, which changes between releases
     "mypy>=1.13.0",
+    "pip-audit>=2.10.0",  # CI audit step; accepted advisories in .github/pip-audit-ignore.txt
 ]
 
 [project.scripts]
@@ -71,13 +84,13 @@ lattice-rag = "lattice_rag.cli:main"
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "unit: Unit tests (no external services)",
     "integration: Integration tests (requires LatticeDB, Redis)",
     "security: Secret masking and leakage tests",
 ]
 filterwarnings = [
-    "ignore::FutureWarning:torch.jit.*",
     "ignore::UserWarning:huggingface_hub.*",
 ]
 
@@ -89,6 +102,9 @@ line-length = 100
 select = ["E", "F", "W", "I", "N", "UP", "B", "A", "C4", "SIM"]
 ignore = ["E501"]
 
+[tool.ruff.lint.isort]
+required-imports = ["from __future__ import annotations"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true
@@ -97,8 +113,6 @@ warn_unused_configs = true
 
 [[tool.mypy.overrides]]
 module = [
-    "gliner.*",
-    "gliner2.*",
     "onnxruntime.*",
     "fastembed.*",
     "fakeredis.*",

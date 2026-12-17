@@ -365,6 +365,7 @@ class HealthResponse(msgspec.Struct, rename="camel"):
     typesafe_configured: bool
     groq_configured: bool
     gemini_configured: bool
+    cloudflare_configured: bool
 
 
 class StageBenchmarkDTO(msgspec.Struct, rename="camel"):

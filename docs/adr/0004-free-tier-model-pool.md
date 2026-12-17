@@ -22,3 +22,27 @@ Gemini members send the lowest thinking setting each model accepts, so thinking 
 ## Consequences
 
 A Live Tier run may judge answers from several models. Compare runs only when their Model Mix is similar, and re-measure the baseline (`docs/production-readiness.md` §6) when the pool changes. The phase 5 Experiment Arms that depend on generation (#47, #48, #49) are re-run on the pool configuration.
+
+## Amendment (2026-12-17): Groq allows 100 requests a day per model
+
+On 2026-12-14 Groq cut its free tier to 10 requests a minute and 100 a day for each model. Token limits stay at 8k a minute and 200k a day. The `x-ratelimit-limit-requests` header and Groq's rate-limit page both show it. Requests refill continuously, one every 14 min 24 s. So requests, not tokens, are now the limit: an eval pass over the 80 generated queries uses 80 of one model's 100 requests.
+
+**The default pool gains three reserves at the end**: Cloudflare's `@cf/openai/gpt-oss-120b` (#108), `openai/gpt-oss-20b` and `gemini-3.1-flash-lite`. Each has its own quota. Cloudflare comes first because it runs the larger model. They are reached only when the first three members fail, so they replace answers that would have been degraded and leave every other answer alone. On six Gold Set queries with the Gold Passages as evidence, all three answered correctly and declined the unanswerable ones; one `gemini-3.1-flash-lite` call returned a 503. Google shuts that model down on 2027-05-07.
+
+Other providers, from their own documentation on 2026-12-17:
+
+| Provider | Free API capacity | Verdict |
+|---|---|---|
+| Cloudflare Workers AI | 10,000 neurons a day, 300 requests a minute | **In the pool (#108).** Hosts both of our Groq models. Measured on six Gold Set queries with five Chunks each: 40 neurons an answer on `gpt-oss-120b` (about 250 a day) and 103 on `qwen3.8-27b` (about 97 a day). The allowance is shared by all its models |
+| OpenRouter `:free` models | 50 requests a day, or 1,000 once 10 credits have ever been bought | Second choice. The model list changes often and has neither of our Groq models |
+| Gemini API | Per project and model; Google shows the numbers only in AI Studio | In use. `gemini-3.8-flash` and the Gemma 4 models returned 503 when probed |
+| SambaNova | 20 requests a day per model | Too small |
+| Cerebras | None. One-time $5 trial credit for 30 days, needs a card | Not a free tier, though it hosts `qwen-3.8-27b` with no daily cap |
+| Mistral | None. API calls return 402 without a paid plan or credits | Ruled out |
+| GitHub Models | None. Retired 2026-07-30 | Ruled out |
+
+A local model was not tested. An 8 GB Mac fits about 4B parameters, and the 2 GiB Cloud Run instance fits none, so it could not stand in for the model being measured.
+
+For scale, Groq's paid tier would cost about $0.11 per `qwen3.8-27b` eval pass, or $0.03 on `gpt-oss-120b` (same token estimate). This ADR still holds to free tiers; spending money is the maintainer's decision.
+
+The same model on another host is not assumed to answer the same, so the Live Tier's pinned model (#74) stays on Groq unless the difference is measured. Cloudflare returns a model's reasoning in its own field and counts it against the token budget; the adapter drops it and treats a reply without answer text as a failure.

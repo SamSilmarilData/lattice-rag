@@ -95,6 +95,8 @@ async def test_openapi_schema_contains_no_secrets():
             "typesafe_api_key",
             "groq_api_key",
             "gemini_api_key",
+            "cloudflare_api_token",
+            "cloudflare_account_id",
             "gsk_",
             "aizasy",
             "redis://",

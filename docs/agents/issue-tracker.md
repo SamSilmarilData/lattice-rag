@@ -34,6 +34,25 @@ Create a GitHub issue.
 
 Read it as in **Read an issue** above.
 
+## Before starting a ticket
+
+1. Read the ticket with the command in **Read an issue**: `gh issue view <number> --comments` prints the comments without the body.
+2. Search the open issues that mention it: `gh issue list --state open --search '"#<number>"'`. If a newer one changes the ticket's outcome, ask the maintainer which plan to follow before writing anything.
+3. Run `gh pr list`: a Dependabot PR may already carry the change. If one does, ask the maintainer whether to build on it or close it.
+4. On `main`, create a branch first: `<type>/<number>-<slug>`, for example `fix/70-canary-pool`. This applies even when a skill says to commit to the current branch.
+
+## Close out a ticket
+
+"Close out" means all of these, in order:
+
+1. Wait for the PR's CI to pass, then merge with `gh pr merge <number> --merge`. If a check fails, stop and report it. Merge earlier only when the maintainer says so, and record that in the closing comment.
+2. Do the ticket's post-merge steps.
+3. Comment on the ticket with the PR, the merge commit, and any acceptance criterion that was not met. `Closes #<number>` in the PR body closes the ticket itself.
+4. Name the open issues whose plan this changes, and ask before editing them.
+5. Close any PR this one supersedes, with a comment naming the PR that replaced it.
+6. Fast-forward local `main`, then delete the ticket's branch locally (`git branch -d`, which refuses unmerged work) and on GitHub.
+7. Remove what the work left behind: temporary files, containers, and downloaded models nothing uses.
+
 ## Wayfinding operations
 
 Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.

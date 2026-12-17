@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **In-process, zero-cloud-cost Hybrid GraphRAG engine and CI/CD evaluation suite.**  
-> Built on **LatticeDB**, **Litestar (Rust/Granian)**, **FastEmbed**, **GLiNER2.5-Decide**, and **TypeSafe AI Jev**. Features sub-second multi-hop relational traversal, deterministic System 1 routing, multi-tiered fallback caching, and automated CI/CD regression gates.
+> Built on **LatticeDB**, **Litestar (Rust/Granian)**, **FastEmbed**, **GLiNER**, and **TypeSafe AI Jev**. Features sub-second multi-hop relational traversal, deterministic System 1 routing, multi-tiered fallback caching, and automated CI/CD regression gates.
 
 ---
 
@@ -42,8 +42,8 @@ Traditional GraphRAG architectures suffer from heavy JVM database footprints (Ne
 | **Cross-Encoder** | **bge-reranker-v2-m3** | High-precision INT8 ONNX reranker with 8,192 token context window. |
 | **System 1 Routing** | **TypeSafe AI Jev** | 70–500ms `Choice` primitive routing + batched `Noul` boolean context noise pruning. |
 | **Multi-Tier Cache** | **Vector + Redis Hash** | Tier 1 in-process exact + semantic cache (fuzzy hits verified by Jev Noul); Tier 2 Redis hash of pre-computed FAQ answers used when every LLM provider fails. |
-| **Model Pool** | **GroqCloud + Gemini** | Ordered free-tier members (`LLM_POOL`; default `qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `gemini-3.5-flash-lite`), the same order for every Route, each behind its own circuit breaker (ADR-0004). |
-| **CI/CD Quality Gate** | **Hermetic Tier + Live Tier (Jev Score + Noul)** | Key-free retrieval gate (recall/MRR per Slice) on every PR; advisory nightly Live Tier judging four metrics against a measured baseline (tolerance = 2 sd of judge noise), a 0.50 floor, and contradiction veto. |
+| **Model Pool** | **GroqCloud + Gemini + Cloudflare** | Ordered free-tier members (`LLM_POOL`; default `qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `gemini-3.5-flash-lite`, then the reserves `cloudflare:@cf/openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `gemini-3.1-flash-lite`), the same order for every Route, each behind its own circuit breaker (ADR-0004). |
+| **CI/CD Quality Gate** | **Hermetic Tier + Live Tier (Jev Score + Noul)** | Key-free retrieval gate (recall/MRR per Slice) on every PR; advisory on-demand Live Tier (nightly schedule paused until #49) judging four metrics against a measured baseline (tolerance = 2 sd of judge noise), a 0.50 floor, and contradiction veto. |
 | **Secret Hygiene** | **Defense in Depth** | Admin-key guard on write/cost endpoints, rate limits and input bounds, `SecretStr` masking, log redaction, RFC 9457 error shielding, prompt-injection delimiting, and `apikeys.md` migration. |
 
 ---
@@ -62,7 +62,7 @@ lattice-rag/
 ├── eval_baseline.json           # Tracked main-branch baseline metrics & gate thresholds
 ├── .github/workflows/           # GitHub Actions CI/CD workflows
 │   ├── eval-gate.yml            # PR gate: lint, unit tests, studio build, Hermetic Tier
-│   └── live-tier.yml            # Advisory Live Tier (Jev-judged), nightly and on demand
+│   └── live-tier.yml            # Advisory Live Tier (Jev-judged), on demand (nightly schedule paused until #49)
 ├── docs/                        # In-depth architectural guides
 │   ├── architecture.md          # Multi-layer system architecture
 │   ├── security.md              # Zero-trust secret management
@@ -85,7 +85,7 @@ lattice-rag/
 │   │   └── ingester.py          # Unified document ingester: chunking, batch ONNX embeddings, GLiNER, LatticeDB
 │   ├── storage/
 │   │   ├── db.py                # LatticeStore embedded database manager
-│   │   └── extract.py           # GLiNER2.5-Decide local triple extraction
+│   │   └── extract.py           # INT8 ONNX GLiNER entity and triple extraction
 │   ├── routing/
 │   │   ├── router.py            # TypeSafe AI Jev Choice front-door router
 │   │   └── guardrail.py         # TypeSafe AI Jev Noul context pruning
@@ -105,6 +105,7 @@ lattice-rag/
 │   │   ├── prompt.py            # Shared grounded prompt with delimited, untrusted evidence
 │   │   ├── groq_synthesizer.py  # Groq pool-member adapter (qwen/qwen3.8-27b, openai/gpt-oss-120b)
 │   │   ├── gemini_synthesizer.py   # Gemini pool-member adapter (gemini-3.5-flash-lite)
+│   │   ├── cloudflare_synthesizer.py   # Cloudflare Workers AI pool-member adapter (@cf/openai/gpt-oss-120b)
 │   │   └── chitchat.py          # Instant deterministic conversational handler
 │   ├── orchestration/
 │   │   ├── state.py             # PipelineState (buffered run() result)
@@ -161,6 +162,8 @@ GROQ_API_KEY=your_groq_key_here
 
 # Google AI Studio (Gemini Model Pool members)
 GEMINI_API_KEY=your_gemini_key_here
+CLOUDFLARE_API_TOKEN=your_cloudflare_token_here
+CLOUDFLARE_ACCOUNT_ID=your_cloudflare_account_id_here
 
 # Redis (Tier 2 fallback cache)
 REDIS_URL=redis://localhost:6379/0

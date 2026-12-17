@@ -93,13 +93,14 @@ export interface HealthResponse {
   typesafeConfigured: boolean;
   groqConfigured: boolean;
   geminiConfigured: boolean;
+  cloudflareConfigured: boolean;
 }
 
 // A metric is null when it was not judged: it does not apply to the query's
 // Slice, or the query failed (error is set) and was never sent to the judge.
 export type EvalQueryError = 'pipeline_error' | 'judge_error' | 'provider_degraded';
 
-export type GenerationProvider = 'groq' | 'gemini' | 'redis_faq' | 'offline';
+export type GenerationProvider = 'groq' | 'gemini' | 'cloudflare' | 'redis_faq' | 'offline';
 
 // Mirror the Route and Slice Literals in src/lattice_rag/vocabulary.py
 export type Route = 'hybrid' | 'massive_context' | 'chitchat';

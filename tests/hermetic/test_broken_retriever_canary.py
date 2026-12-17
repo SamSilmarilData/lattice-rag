@@ -14,10 +14,16 @@ from typing import Any
 from lattice_rag.config import load_config
 from lattice_rag.eval.gold_set import load_gold_set
 from lattice_rag.eval.hermetic import load_thresholds, run_hermetic_tier
+from lattice_rag.orchestration.graph import MASSIVE_CONTEXT_TOP_K
 from lattice_rag.retrieval.embeddings import EmbeddingService
 from lattice_rag.retrieval.pipeline import RetrievalPipeline, RetrievalResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Candidates the canary reverses. Must exceed MASSIVE_CONTEXT_TOP_K, the largest Route top_k,
+# or reversing returns the same Chunks and only MRR drops. Each candidate is reranked (~100 ms
+# on CPU), so this sets the canary's run time (#70).
+REVERSED_CANDIDATES = 20
 
 
 class ReversedRetriever:
@@ -29,12 +35,15 @@ class ReversedRetriever:
     async def retrieve(
         self, query: str, route: str = "hybrid", apply_guardrail: bool = True, top_k: int = 5
     ) -> RetrievalResult:
-        everything = await self.pipeline.retrieve(query, route, apply_guardrail=False, top_k=100)
-        everything.final_chunks = list(reversed(everything.final_chunks))[:top_k]
-        return everything
+        candidates = await self.pipeline.retrieve(
+            query, route, apply_guardrail=False, top_k=REVERSED_CANDIDATES
+        )
+        candidates.final_chunks = list(reversed(candidates.final_chunks))[:top_k]
+        return candidates
 
 
 async def test_gate_fails_on_a_deliberately_broken_retriever() -> None:
+    assert REVERSED_CANDIDATES > MASSIVE_CONTEXT_TOP_K
     config = load_config(require_typesafe=False)
     embed_svc = EmbeddingService(
         config.embed_model,

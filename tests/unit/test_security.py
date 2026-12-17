@@ -153,3 +153,13 @@ def test_migrate_skips_keys_already_in_dotenv(tmp_path: Path):
     assert text.count("GROQ_API_KEY=") == 1
     assert "TYPESAFE_API_KEY=ts_new" in text
     assert stat.S_IMODE(os.stat(dotenv_file).st_mode) == 0o600
+
+
+def test_a_cloudflare_account_id_in_a_url_is_redacted():
+    """httpx logs every request URL, and Workers AI puts the account id in the path."""
+    line = "HTTP Request: POST https://api.cloudflare.com/client/v4/accounts/0a1b2c3d/ai/v1 200"
+
+    cleaned = sanitize_error_detail(line)
+
+    assert "0a1b2c3d" not in cleaned
+    assert "api.cloudflare.com" in cleaned

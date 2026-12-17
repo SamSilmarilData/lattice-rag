@@ -10,7 +10,7 @@ This guide provides operational guidance for deploying, maintaining, monitoring,
 - **Rust ASGI Server**: Granian running HTTP/1.1 and SSE streaming.
 - **Web Framework**: Litestar 2.24+ with `msgspec` DTOs.
 - **Embedded Database**: LatticeDB 0.15+ (in-process SQLite-based property graph + HNSW + BM25).
-- **Embedded ML Inferences**: FastEmbed (`bge-small-en-v1.5`), GLiNER (`gliner-2.5-decide`), and INT8 ONNX Cross-Encoder (`bge-reranker-v2-m3`).
+- **Embedded ML Inferences**: FastEmbed (`bge-small-en-v1.5`), INT8 ONNX GLiNER (`gliner_small-v2.1`), and INT8 ONNX Cross-Encoder (`bge-reranker-v2-m3`).
 - **Orchestration**: a single pipeline core behind the buffered `run()` and streaming `stream_query()` entry points, with TypeSafe AI front-door decision triage and context guardrailing.
 
 ### 1.1 Single-Container Production Deployment Topology
@@ -51,7 +51,8 @@ curl -f http://localhost:8000/health
   "redisConnected": true,
   "typesafeConfigured": true,
   "groqConfigured": true,
-  "geminiConfigured": true
+  "geminiConfigured": true,
+  "cloudflareConfigured": true
 }
 ```
 
@@ -140,7 +141,7 @@ Because LatticeDB uses transactional locking, safe backups can be taken while th
 `lattice-rag` includes multi-layered native security defenses verified by automated security audit test suites (`tests/unit/test_security_audit.py`):
 
 1. **`SecretStr` Memory Wrapping**:
-   - `TYPESAFE_API_KEY`, `GROQ_API_KEY`, and `GEMINI_API_KEY` are wrapped in `SecretStr`.
+   - `TYPESAFE_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY` and `CLOUDFLARE_API_TOKEN` are wrapped in `SecretStr`.
    - `__str__` and `__repr__` automatically redact the value (`sk-****1234` or `[REDACTED]`).
    - Plaintext keys can only be retrieved by calling `.get_secret_value()`.
 
@@ -185,7 +186,7 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 
 ## 6. Continuous Integration & Quality Gates Pipeline
 
-`lattice-rag` runs key-free quality gates on every push and pull request (`.github/workflows/eval-gate.yml`) and an advisory, Jev-judged Live Tier nightly and on demand (`.github/workflows/live-tier.yml`).
+`lattice-rag` runs key-free quality gates on every push and pull request (`.github/workflows/eval-gate.yml`) and an advisory, Jev-judged Live Tier on demand (`.github/workflows/live-tier.yml`). The Live Tier's nightly schedule is paused until #49 commits a fresh baseline.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="diagrams/d10-cicd-pipeline-dark.svg">
@@ -197,7 +198,7 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 
 ### Gate Execution Sequence:
 1. **Parallel Quality Gates** (all actions pinned to commit SHAs):
-   - **`lint`**: `ruff check src tests` (rules `E,F,W,I,N,UP,B,A,C4,SIM`), `ruff format --check src tests` (ruff version pinned in `pyproject.toml`), and `mypy src` in strict mode.
+   - **`lint`**: `ruff check src tests` (rules `E,F,W,I,N,UP,B,A,C4,SIM`), `ruff format --check src tests` (ruff version pinned in `pyproject.toml`), and `mypy src` in strict mode. It then runs `pip-audit` on the installed environment and fails on any advisory not listed in `.github/pip-audit-ignore.txt`.
    - **`unit-tests`**: the hermetic `pytest tests/unit/` suite with mock keys and no network, including the security audit (`test_security_audit.py`: secret scan of tracked files, `SecretStr` masking, DTO field audit, log redaction, error shielding).
    - **`frontend`**: `npm ci && npm run build` (`tsc -b` type-checks the studio against `types.ts`, then Vite builds it).
    - **`hermetic-tier`** (the required PR gate, ADR-0002): `lattice-rag hermetic` validates the Gold Set and checks retrieval recall and MRR per Slice against Gold Passages with the real local models and no API keys, so it runs for fork PRs too.
@@ -206,8 +207,8 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 
 | | Hermetic Tier | Live Tier |
 | :--- | :--- | :--- |
-| Workflow | `eval-gate.yml`, every push and PR | `live-tier.yml`, nightly (03:17 UTC) and `workflow_dispatch` |
-| Needs keys | No | `TYPESAFE_API_KEY`, `GROQ_API_KEY` (and `GEMINI_API_KEY` for the Gemini pool member) |
+| Workflow | `eval-gate.yml`, every push and PR | `live-tier.yml`, `workflow_dispatch` only (the nightly 03:17 UTC schedule is paused until #49) |
+| Needs keys | No | `TYPESAFE_API_KEY`, `GROQ_API_KEY` (and `GEMINI_API_KEY`, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` for those pool members) |
 | Measures | Gold Set validity, retrieval recall and MRR per Slice (gated for Slices of at least 10 queries) and per Case (reported) | Jev-judged faithfulness, context precision, answer relevance, answer correctness; Route Accuracy and Graph Recall (advisory) |
 | Blocks merges | Yes | No: it never runs on PRs |
 | Missing secret | n/a | The run fails with an error annotation naming the secret; it is never skipped |
@@ -225,14 +226,14 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 | multihop (15) | 0.6778 / 0.7667 | 0.7111 / 0.7667 | 0.6778 / 0.7667 | 0.67 / 0.76 |
 | long_context (10) | 0.4544 / 0.5478 | 0.4544 / 0.5908 | 0.4544 / 0.6075 | 0.45 / 0.54 |
 
-Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest Cases are `paraphrase` and `ambiguity` (recall about 0.36). To re-measure, run `lattice-rag hermetic --output` locally and read the per-query table from the `hermetic-tier` job log on at least one AVX2 and one VNNI runner (re-run the job until both classes have appeared), then take the lowest value per group. A floor that proves flaky is re-measured and the reason recorded, not padded with slack.
+Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest Cases are `paraphrase` and `ambiguity` (recall about 0.36). Each run ends by listing every metric that differs from the `measured` value for its CPU's Kernel Class; that list is advisory and never fails the gate. To re-measure, run `lattice-rag hermetic --output` locally and read the per-query table from the `hermetic-tier` job log on at least one AVX2 and one VNNI runner (re-run the job until both classes have appeared), then take the lowest value per group. A floor that proves flaky is re-measured and the reason recorded, not padded with slack.
 
 **Gold Set provenance.** Before 3.0.0 the corpus was assembled arbitrarily: five short hand-written Documents (10 Chunks) chosen for convenience, not drawn from any defined source or sized to make retrieval rank. It was imperfect: Hermetic recall was 1.0 on every Slice, some reference answers claimed behaviour the code does not have, and several `expected_entities` never appeared in it. Numbers measured on it (the 2026-10-25 audit, the #38 checkpoint's 92.6% Route Accuracy) are not comparable with 3.0.0 results. Gold Set 3.0.0 adds the repo's six long-form docs, split into Documents and snapshotted into the file (47 Documents, 169 Chunks), but it keeps the five original Documents, so some of that arbitrariness carries over. Treat the corpus as a test fixture, not a sample of real traffic.
 
 **Live Tier** (`lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output live_tier_report.json`, on an ephemeral database; the report is uploaded as the `live-tier-report` artifact):
 - `lattice-rag eval` itself refuses to start without `TYPESAFE_API_KEY` or `GROQ_API_KEY` (without Groq every answer would come from the fallback, so the run would measure the wrong system).
 - An answer from any Model Pool member (ADR-0004) is judged normally. A degraded answer (no pool member answered, so the FAQ or offline message was served) is retried once after `EVAL_DEGRADED_RETRY_DELAY` seconds (default 5). If the retry is still degraded, the query fails as `provider_degraded` and is not judged. Each result records its `provider` and `model`; the report counts answers per model (`answersByModel`, the Model Mix), and `measure-baseline` writes the mix into the baseline's `measurement.notes`. Compare runs only when their Model Mix is similar.
-- Fails on new failures, not on every hard query. It fails when any query's pipeline or judge errors or is `provider_degraded` (such a query is never judged), a mean regresses by more than `max_regression_delta`, or a **Known-Good Query** has a judged metric below `min_query_floor`. Known-Good Queries are the ids in `known_good` in `eval_baseline.json`: the queries that cleared the floor in every run of the last `measure-baseline`. A query outside `known_good` that falls below the floor is a **Known-Weak Query**: it is listed under `knownWeak` in the report and in the Markdown summary, but does not fail the run. Gold Set 3.0.0 is hard on purpose; under the old rule (any query below the floor fails) the 2026-10-28 confirmation run had 0 errors and means within tolerance, yet 15 queries below the floor kept the nightly red. A baseline without `known_good` keeps that old any-query rule; the report's `floorRule` (`known_good` or `any_query`) says which rule applied, and `floorFailures` lists the ids that failed it. The thresholds are read from `eval_baseline.json` (`gate_thresholds`) and are not relaxed by this rule. A Noul contradiction veto zeroes that query's faithfulness, so it trips the floor. A red nightly is a signal to investigate, not a merge block. Latency SLAs are not part of either tier; check them with `lattice-rag benchmark --sla-check`.
+- Fails on new failures, not on every hard query. It fails when any query's pipeline or judge errors or is `provider_degraded` (such a query is never judged), a mean regresses by more than `max_regression_delta`, or a **Known-Good Query** has a judged metric below `min_query_floor`. Known-Good Queries are the ids in `known_good` in `eval_baseline.json`: the queries that cleared the floor in every run of the last `measure-baseline`. A query outside `known_good` that falls below the floor is a **Known-Weak Query**: it is listed under `knownWeak` in the report and in the Markdown summary, but does not fail the run. Gold Set 3.0.0 is hard on purpose; under the old rule (any query below the floor fails) the 2026-10-28 confirmation run had 0 errors and means within tolerance, yet 15 queries below the floor kept the run red. A baseline without `known_good` keeps that old any-query rule; the report's `floorRule` (`known_good` or `any_query`) says which rule applied, and `floorFailures` lists the ids that failed it. The thresholds are read from `eval_baseline.json` (`gate_thresholds`) and are not relaxed by this rule. A Noul contradiction veto zeroes that query's faithfulness, so it trips the floor. A red Live Tier run is a signal to investigate, not a merge block. Latency SLAs are not part of either tier; check them with `lattice-rag benchmark --sla-check`.
 - **Route Accuracy** is reported overall and per Slice, with every Misrouted query listed, and is compared with the optional `route_accuracy_floor` in `gate_thresholds` (0.80). The floor is advisory: a miss is reported as `MISSED` but never fails the run. The denominator is the scored queries only: the `chitchat` Slice is excluded (routed deterministically), and queries whose pipeline errored or whose Route was the unverified System 1 fallback (Jev unavailable) are counted separately in the report, not scored. Many unverified or errored queries mean the number says little about the router; read those counts first.
   - **Route set change (ADR-0003, #46).** Collapsing `vector_exact`, `graph_relational` and `hybrid` into the one retrieval Route `hybrid` (Routes: `hybrid`, `massive_context`, `chitchat`) moves Route Accuracy from **0.7375** (5 Routes) to an expected **~0.975** (3 Routes) on the 2026-10-27 default run. The jump comes only from the smaller Route set, since confusions among the three retrieval Routes are no longer misroutes. It is not a router improvement, so do not compare Route Accuracy across the change.
 - **Graph Recall** is reported overall and per Slice: for each query with `expected_entities`, the share of them found among the Entities of the query's graph context, matched by name ignoring case and whitespace. It is computed, not judged, and advisory: it never fails the run. It lives in the Live Tier, not the Hermetic Tier, because it needs real entity extraction: the Hermetic Tier seeds with no entity extractor to stay fast, so its graph is empty. Queries without expected entities and queries whose pipeline errored are not scored. `load_gold_set` rejects any expected entity that the corpus never mentions as a whole term (case-insensitive), so a miss means extraction or traversal did not surface it, not that the Gold Set asked for something absent.
@@ -243,7 +244,7 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
 `GUARDRAIL_SKIP_RERANK_SCORE` lets chunks the cross-encoder already rates clearly relevant skip the Jev Noul context guardrail (`RerankScoreGate` in `routing/guardrail.py`). A chunk whose `rerank_score` (the raw bge-reranker logit, not a probability) is at or above the value is kept without a Noul question; the others are still judged by Noul, and the reranker's order is kept. When every chunk clears the value no Noul call is made, which is the only case that saves a network round-trip; otherwise it only shrinks the Noul request. The setting ships **unset (off)**, and the code default must stay off. It is enabled per deployment, through the environment, and only with Live Tier evidence:
 
 1. **Pick a candidate from the Hermetic Tier.** `lattice-rag hermetic --output h.json` lists each query's top rerank score. The candidate must sit well above every `unanswerable` query's top score on every CPU the deployment can land on (at the time of writing the highest is eval_22: -0.15 on AVX2 and +0.08 on AVX-512 VNNI; see the Hermetic Tier note above), so unanswerable queries still go to Noul; 3.0 is a reasonable first trial.
-2. **Measure with the gate on.** Run the Live Tier three times with the candidate: `GUARDRAIL_SKIP_RERANK_SCORE=<value> lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output on-rN.json`, or dispatch `live-tier.yml` with the `guardrail_skip_rerank_score` input (the nightly schedule always runs with the gate off). `eval` reuses the served guardrail, so the setting applies to the ephemeral pipeline too.
+2. **Measure with the gate on.** Run the Live Tier three times with the candidate: `GUARDRAIL_SKIP_RERANK_SCORE=<value> lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output on-rN.json`, or dispatch `live-tier.yml` with the `guardrail_skip_rerank_score` input (left empty, the gate stays off). `eval` reuses the served guardrail, so the setting applies to the ephemeral pipeline too.
 3. **Compare against the measured baseline** (`measurement` in `eval_baseline.json`, three gate-off runs) and enable only if all of these hold:
    - every metric mean, above all `faithfulness` and `context_precision` (the two the guardrail protects), is within `max_regression_delta` (0.03 since the #49 re-baseline) of the baseline mean;
    - no query that passes in the baseline runs fails in all three gate-on runs;
@@ -311,4 +312,4 @@ Result (2026-10-27, Model Pool, `long_context` Slice, 10 queries, 0 errors; fait
 
 The kept configuration of #47 and #48 is the `AppConfig` default, which `app.py` `lifespan()` and `cli.py` `_build_harness()` both read, and is recorded in `.env.example`. An arm overrides it through the environment.
 
-Container images are built by Cloud Run from source at deploy time (`scripts/deploy_cloud_run.sh`); there is no registry publishing step in CI.
+Container images are built by Cloud Run from source at deploy time (`scripts/deploy_cloud_run.sh`); CI neither builds nor publishes them. Run `scripts/check_image.sh` on a Mac before deploying a change to the `Dockerfile` or the dependencies: it builds the image with Apple's `container`, checks its dependency versions against `pyproject.toml`, and boots the server.

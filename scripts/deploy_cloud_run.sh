@@ -13,7 +13,7 @@ fi
 
 # API keys are read from Secret Manager, never baked into the image or passed on the CLI.
 # Create them once with: printf '%s' "$VALUE" | gcloud secrets create NAME --data-file=-
-REQUIRED_SECRETS=(TYPESAFE_API_KEY GROQ_API_KEY GEMINI_API_KEY ADMIN_API_KEY)
+REQUIRED_SECRETS=(TYPESAFE_API_KEY GROQ_API_KEY GEMINI_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID ADMIN_API_KEY)
 for secret in "${REQUIRED_SECRETS[@]}"; do
   if ! gcloud secrets describe "$secret" --project "$PROJECT_ID" >/dev/null 2>&1; then
     echo "Error: Secret Manager secret '$secret' does not exist in project $PROJECT_ID."
