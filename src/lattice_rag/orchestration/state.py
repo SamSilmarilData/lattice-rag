@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from lattice_rag.token_usage import UsageByModel
 from lattice_rag.vocabulary import GenerationProvider
 
 
@@ -45,6 +46,9 @@ class PipelineState:
     provider: GenerationProvider | None = None
     # Model Pool member's model that answered; None for the FAQ, chitchat and cache hits
     model: str | None = None
+    # Tokens each Model Pool member spent on this query, failed calls included; empty when
+    # nothing was generated or no provider reported usage
+    usage_by_model: UsageByModel = field(default_factory=dict)
 
     # --- Telemetry ---
     timings: list[dict[str, Any]] = field(default_factory=list)

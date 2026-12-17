@@ -335,6 +335,16 @@ const RouteAccuracyPanel: React.FC<{ report: EvalRunResponse }> = ({ report }) =
                 .join(' · ')}
         </span>
       </div>
+      <div className="flex items-center justify-between">
+        <span className="font-semibold">
+          Tokens: {report.totalUsage?.total?.toLocaleString() ?? 'n/a'}
+        </span>
+        <span className="font-mono text-[11px] text-gray-400">
+          {Object.entries(report.usageByModel ?? {})
+            .map(([who, usage]) => `${who} ${usage.total?.toLocaleString() ?? 'n/a'}`)
+            .join(' · ')}
+        </span>
+      </div>
     </div>
   );
 };

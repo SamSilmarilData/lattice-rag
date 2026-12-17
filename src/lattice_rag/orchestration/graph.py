@@ -155,6 +155,7 @@ class RAGOrchestrator:
             degraded=done["degraded"],
             provider=done["provider"],
             model=done["model"],
+            usage_by_model=done["usage_by_model"],
             timings=done["timings"],
             total_latency_ms=done["latency_ms"],
         )
@@ -202,6 +203,7 @@ class RAGOrchestrator:
                 degraded=False,
                 provider=None,
                 model=None,
+                usage_by_model={},
                 low_grounding=False,
                 unverified=False,
                 route_verified=True,  # only verified answers are stored in Tier 1
@@ -231,6 +233,7 @@ class RAGOrchestrator:
                 degraded=False,
                 provider=None,
                 model=None,
+                usage_by_model={},
                 low_grounding=False,
                 unverified=False,
                 route_verified=decision.verified,
@@ -300,6 +303,7 @@ class RAGOrchestrator:
             degraded=outcome.degraded,
             provider=outcome.provider,
             model=outcome.model,
+            usage_by_model=outcome.usage_by_model,
             low_grounding=retrieved.low_grounding,
             unverified=unverified,
             route_verified=decision.verified,
@@ -363,4 +367,5 @@ class RAGOrchestrator:
         outcome.provider = synth.provider
         outcome.model = synth.model
         outcome.degraded = synth.degraded
+        outcome.usage_by_model = synth.usage_by_model
         yield synth.answer

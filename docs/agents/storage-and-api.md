@@ -26,4 +26,4 @@ The write path into LatticeDB, and the rules the HTTP layer follows.
 - **Client identity:** used for rate limiting and the throttle, resolved by `api/client_identity.py` `client_address()`. It is the socket peer unless `TRUSTED_PROXY_HOPS` is N > 0, in which case it is the Nth `X-Forwarded-For` entry from the right. Never read `X-Forwarded-For` directly.
 - **Eval runs** go through `eval/jobs.py` `EvalJobManager`: `POST /api/v1/eval/jobs` returns 202 with a handle, or 409 while a run is in progress, and `GET /api/v1/eval/jobs/{jobId}` polls it. There is no `/eval/run`.
 - Request size bounds live on the DTOs as `msgspec.Meta` constraints.
-- All request and response DTOs are `msgspec` Structs in `api/dtos.py` with camelCase wire names. The frontend types in `frontend/src/types.ts` mirror these DTOs.
+- All request and response DTOs are `msgspec` Structs in `api/dtos.py` (`TokenUsage` is in `token_usage.py`, because generation uses it too and must not import the API layer) with camelCase wire names. The frontend types in `frontend/src/types.ts` mirror these DTOs.

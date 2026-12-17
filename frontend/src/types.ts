@@ -106,6 +106,15 @@ export type GenerationProvider = 'groq' | 'gemini' | 'cloudflare' | 'redis_faq' 
 export type Route = 'hybrid' | 'massive_context' | 'chitchat';
 export type Slice = 'factoid' | 'multihop' | 'unanswerable' | 'chitchat' | 'long_context';
 
+// Tokens of one or more provider calls; null where the provider gave no number.
+// completion includes reasoning, so one call's prompt + completion is its total.
+export interface TokenUsage {
+  prompt: number | null;
+  completion: number | null;
+  reasoning: number | null;
+  total: number | null;
+}
+
 export interface EvalQueryResult {
   query: string;
   passed: boolean;
@@ -127,6 +136,9 @@ export interface EvalQueryResult {
   graphRecall: number | null;
   // Gold Set query id; null only in reports written before ids were recorded
   queryId: string | null;
+  // Generation tokens per Model Pool member ('provider:model'), failed and retried calls
+  // included. A model that reported no usage is absent, never zero.
+  usageByModel?: Record<string, TokenUsage>;
 }
 
 // A query whose chosen Route differs from its Expected Route
@@ -166,6 +178,10 @@ export interface EvalRunResponse {
   // Model mix: answers per Model Pool member ('provider:model'), plus the FAQ / offline
   // fallback under its provider name
   answersByModel: Record<string, number>;
+  // Generation tokens as the providers reported them, per model and over the whole run
+  // (null when none reported any). Jev's tokens are not included.
+  usageByModel?: Record<string, TokenUsage>;
+  totalUsage?: TokenUsage | null;
   // Per-query floor rule the gate applied: 'known_good' fails only Known-Good Queries
   // below the floor (others are reported in knownWeak); 'any_query' is the legacy rule
   floorRule: FloorRule;
