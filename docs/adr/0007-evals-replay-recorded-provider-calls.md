@@ -16,13 +16,13 @@ Every Live Tier run regenerates and re-judges every answer, even when the change
 | Generation, temperature 0 | 20 queries × 2, `gpt-oss-120b` | 7 of 20 answers identical |
 | Judge (Jev) | 20 answers × 3 | per-query sd about 0.005 |
 
-So an eval will record every external call in an **Eval Recording** and replay the response when the identical request comes up again. A change that alters no prompt costs no generation calls and shows a difference of exactly zero; a change that alters ten prompts pays for ten. An interrupted run resumes. Production never reads or writes a recording.
+So a Live Tier run will keep each successful provider response in an **Eval Recording** and replay it when the identical request comes up again. A change that alters no prompt costs no generation calls, and one that alters ten pays for ten. A query whose generation request, context and judge request are all unchanged shows a difference of exactly zero. An interrupted run resumes. Production never reads or writes a recording, and neither do Eval Jobs, which keep the production Model Pool.
 
 ## Decisions
 
-1. **One Pinned Eval Model.** Every answer in a run comes from one model, named by the baseline; `LLM_POOL` is ignored. A baseline that names none uses the first Model Pool member, now `gemini-3.5-flash-lite`. #71 first chose `groq:qwen/qwen3.8-27b` as the first member of that time; the maintainer's reordering of the pool on 2026-12-17 (ADR-0004) changed the model, not the rule. A rate-limited call waits for the pinned model, and a daily limit stops the run as incomplete.
+1. **One Pinned Eval Model.** Every answer in a Live Tier run comes from one model, named by the baseline; `LLM_POOL` is ignored. A baseline that names none uses the production default, the first member of the default Model Pool, now `gemini-3.5-flash-lite`. #71 first chose `groq:qwen/qwen3.8-27b` as the first member of that time; the maintainer's reordering of the pool on 2026-12-17 (ADR-0004) changed the model, not the rule. A rate-limited call waits for the pinned model, and a daily limit stops the run as incomplete.
 2. **A request is identified by everything sent.** The key is a hash of the whole request: model, messages or state, questions with their criteria, and every parameter. Any edit to a prompt, question or model name therefore misses the recording by itself. Route, Noul and generation keys also carry the Sample number; judgment keys do not, because judge noise is small. A Noul request is keyed with all its candidate Chunks in order, because they are judged together and one Chunk's probability may depend on the others.
-3. **Raw responses are stored, and only successful ones.** Thresholds, vetoes and scoring run again on replay, so editing them needs no new calls. Errors, fallbacks and Degraded Answers are never recorded. The first response recorded for a key is kept; a fresh draw is a new Sample or a new recording.
+3. **Raw responses are stored, and only successful ones.** Thresholds, vetoes and scoring run again on replay, so editing them needs no new calls. Errors, fallbacks, unverified guardrail results and Degraded Answers are never recorded. An answer cut off by the length limit is recorded, because users would get it too. The first response recorded for a key is kept; a fresh draw is a new Sample or a new recording.
 4. **Published recordings are GitHub Release assets.** Each published baseline gets one pre-release. The baseline stores the asset's SHA-256, and a mismatch is an error, not a silent re-run. Recordings hold no keys or request headers.
 5. **The Decision Ledger and the baseline's prompt hashes are committed.** With them the PR gate can rebuild each prompt without keys or a download, and report **Prompt Drift**, on fork PRs too. The ledger holds hashes and numbers, never Chunk text. Prompt hashes are kept per Kernel Class, and a class with no data reports "unknown", never "unchanged".
 6. **Evals send production's generation parameters.** No temperature is forced, so evals measure what users get.
@@ -44,11 +44,13 @@ The Live Tier and Prompt Drift stay advisory (ADR-0002).
 
 Known limits:
 
-- **Recorded answers are one sample.** Replaying a run proves nothing new about it, and we could tune against answers that are not typical. A baseline therefore takes two Samples and is confirmed by a third, independent one.
+- **Recorded answers are one Sample.** Replaying a run proves nothing new about it, and we could tune against answers that are not typical. A baseline therefore takes two Samples and is confirmed by a third, independent one.
 - **Replay hides Noul's instability.** In production the same query can get different evidence on different requests (14 of 80 above); a replayed run always shows one outcome. Only a new Sample redraws it.
 - **Later Model Pool members are no longer judged routinely.** Users can still get their answers. Judge one as its own Experiment Arm when the pool changes (ADR-0004).
 - **A provider can change a model under the same name**, and replay would not notice. A small weekly check is planned for this (#88). It alerts and leaves the decision to a person.
 - **A change that rewrites every prompt still costs a full pass.** It gains only less noise and a resumable run.
-- **The noise figures are from `gpt-oss-120b`, not the pinned model.** The first recording (#83) measures it for `gemini-3.5-flash-lite`.
+- **The noise figures are from `gpt-oss-120b`, not the pinned model.** Those 20 queries had no Noul vetoes, so real faithfulness noise is probably higher. The first recording (#83) measures it for the pinned model.
 
-A new pinned model, Gold Set version or Route set needs a full re-measure.
+ADR-0005 asks for three Live Tier runs per arm, to separate an effect from noise. Replayed runs would repeat the same answers, so that rule is met with three Samples per arm. Its decision rule does not change.
+
+A new pinned model, Gold Set version or Route set needs a full re-measure, and so does provider drift confirmed by the weekly check.
