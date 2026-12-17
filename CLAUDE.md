@@ -34,6 +34,7 @@ lattice-rag benchmark --iterations 5 --warmup 2 --sla-check   # retrieval only; 
 lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure, lists what moved since the last measurement
 lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json [--output run.json]   # Live Tier; needs TYPESAFE + the first pool member's key
 lattice-rag measure-baseline r1.json r2.json r3.json # re-derive baseline means + max_regression_delta from 3 Live Tier reports
+python scripts/sample_provider_usage.py gemini:gemini-3.5-flash-lite --queries 4   # spends quota: checks the report's tokens against one provider's raw responses
 scripts/check_image.sh                               # build and boot the production image with Apple's `container`; there is no Docker on the dev Mac
 
 # Frontend (served from frontend/dist by the backend if built; otherwise a fallback landing page)
