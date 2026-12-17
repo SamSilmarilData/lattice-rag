@@ -149,13 +149,13 @@ Unexpected exceptions return a generic 500 with a `requestId`; never put excepti
 
 ## Docs and diagrams
 
-`docs/` holds the long-form design docs: architecture, storage-and-schema, api-reference, deployment, performance-benchmark, production-readiness, and security. Diagrams D1–D10 live in `docs/diagrams/` as paired `-light`/`-dark` `.html` and `.svg` files. They are built with the `diagram-design` skill in `.agents/skills/` and replace the earlier ASCII/Mermaid diagrams. When you add or update one, ship both themes and both formats. Deployment targets Cloud Run through the multi-stage `Dockerfile`, which pre-downloads the ONNX models and pre-seeds the DB, using `scripts/deploy_cloud_run.sh`.
+`docs/` holds the long-form design docs: architecture, storage-and-schema, api-reference, deployment, performance-benchmark, production-readiness, and security. Diagrams D1–D10 live in `docs/diagrams/` as paired `-light`/`-dark` `.html` and `.svg` files. They are built with the `diagram-design` skill in `.agents/skills/` and replace the earlier ASCII/Mermaid diagrams. When you add or update one, ship both themes and both formats; `tests/unit/test_diagrams.py` checks that all four carry the same text and that D10 matches `eval_baseline.json`. Deployment targets Cloud Run through the multi-stage `Dockerfile`, which pre-downloads the ONNX models and pre-seeds the DB, using `scripts/deploy_cloud_run.sh`.
 
 ## Agent skills
 
 ### Issue tracker
 
-Issues are tracked in GitHub Issues on `SamSilmarilData/lattice-rag`, using the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Read `docs/agents/issue-tracker.md` before any `gh issue` command, before starting a ticket, and when closing one out. Issues live in GitHub Issues on `SamSilmarilData/lattice-rag`.
 
 ### Triage labels
 
