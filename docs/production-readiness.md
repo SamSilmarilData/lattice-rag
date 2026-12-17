@@ -186,7 +186,7 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 
 ## 6. Continuous Integration & Quality Gates Pipeline
 
-`lattice-rag` runs key-free quality gates on every push and pull request (`.github/workflows/eval-gate.yml`) and an advisory, Jev-judged Live Tier on demand (`.github/workflows/live-tier.yml`). The Live Tier's nightly schedule is paused until #49 commits a fresh baseline.
+`lattice-rag` runs key-free quality gates on every push and pull request (`.github/workflows/eval-gate.yml`) and an advisory, Jev-judged Live Tier on demand (`.github/workflows/live-tier.yml`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="diagrams/d10-cicd-pipeline-dark.svg">
@@ -201,13 +201,15 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
    - **`lint`**: `ruff check src tests` (rules `E,F,W,I,N,UP,B,A,C4,SIM`), `ruff format --check src tests` (ruff version pinned in `pyproject.toml`), and `mypy src` in strict mode. It then runs `pip-audit` on the installed environment and fails on any advisory not listed in `.github/pip-audit-ignore.txt`.
    - **`unit-tests`**: the hermetic `pytest tests/unit/` suite with mock keys and no network, including the security audit (`test_security_audit.py`: secret scan of tracked files, `SecretStr` masking, DTO field audit, log redaction, error shielding).
    - **`frontend`**: `npm ci && npm run build` (`tsc -b` type-checks the studio against `types.ts`, then Vite builds it).
-   - **`hermetic-tier`** (the required PR gate, ADR-0002): `lattice-rag hermetic` validates the Gold Set and checks retrieval recall and MRR per Slice against Gold Passages with the real local models and no API keys, so it runs for fork PRs too.
+   - **`hermetic-tier`** (the required PR gate, ADR-0002): `lattice-rag hermetic` validates the Gold Set and checks retrieval recall and MRR per Slice against Gold Passages with the real local models and no API keys, so it runs for fork PRs too. It is skipped when a PR changes only Markdown or files under `docs/`, which retrieval never reads; pushes to `main` always run it.
+
+   A ruleset on `main` requires all four jobs to pass before a merge. GitHub counts a skipped job as passed.
 
 ### Two tiers: Hermetic gates, Live advises
 
 | | Hermetic Tier | Live Tier |
 | :--- | :--- | :--- |
-| Workflow | `eval-gate.yml`, every push and PR | `live-tier.yml`, `workflow_dispatch` only (the nightly 03:17 UTC schedule is paused until #49) |
+| Workflow | `eval-gate.yml`, every push and PR | `live-tier.yml`, `workflow_dispatch` only |
 | Needs keys | No | `TYPESAFE_API_KEY` and the first pool member's key (`GEMINI_API_KEY` by default); the other providers' keys are optional |
 | Measures | Gold Set validity, retrieval recall and MRR per Slice (gated for Slices of at least 10 queries) and per Case (reported) | Jev-judged faithfulness, context precision, answer relevance, answer correctness; Route Accuracy and Graph Recall (advisory) |
 | Blocks merges | Yes | No: it never runs on PRs |
