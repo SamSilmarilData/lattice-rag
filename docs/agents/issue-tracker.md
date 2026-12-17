@@ -49,7 +49,9 @@ Read it as in **Read an issue** above.
 2. Do the ticket's post-merge steps.
 3. Comment on the ticket with the PR, the merge commit, and any acceptance criterion that was not met. `Closes #<number>` in the PR body closes the ticket itself.
 4. Name the open issues whose plan this changes, and ask before editing them.
-5. Fast-forward local `main`.
+5. Close any PR this one supersedes, with a comment naming the PR that replaced it.
+6. Fast-forward local `main`, then delete the ticket's branch locally (`git branch -d`, which refuses unmerged work) and on GitHub.
+7. Remove what the work left behind: temporary files, containers, and downloaded models nothing uses.
 
 ## Wayfinding operations
 
