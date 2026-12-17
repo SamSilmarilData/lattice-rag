@@ -10,9 +10,10 @@ name: Live Tier (Advisory)
 on:
   # The nightly schedule is paused until #49 commits a fresh baseline (one with
   # `known_good`): a full run uses about half of Groq's free daily tokens, which #49 needs.
-  # To restore it (#58):
-  #   schedule:
-  #     - cron: "17 3 * * *" # nightly, 03:17 UTC
+  # To restore it (#58), uncomment these lines and drop the "paused until #49" notes in
+  # CLAUDE.md, README.md, docs/production-readiness.md and diagram D10:
+  # schedule:
+  #   - cron: "17 3 * * *" # nightly, 03:17 UTC
   workflow_dispatch:
     inputs:
       guardrail_skip_rerank_score:

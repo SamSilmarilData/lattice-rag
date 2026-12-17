@@ -124,7 +124,7 @@
           <rect x="48" y="460" width="60" height="16" rx="2" fill="#1f2937"/>
           <text x="78" y="471" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">ON DEMAND</text>
           <text x="48" y="496" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Manual dispatch</text>
-          <text x="48" y="512" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">workflow_dispatch</text>
+          <text x="48" y="512" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">nightly paused (#49)</text>
           <rect x="248" y="436" width="288" height="116" rx="6" fill="#111827"/>
           <rect x="248" y="436" width="288" height="116" rx="6" fill="#111827" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4"/>
           <rect x="260" y="446" width="162" height="16" rx="2" fill="#818cf8" fill-opacity="0.10"/>
@@ -142,7 +142,7 @@
           <text x="608" y="496" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Advisory report</text>
           <text x="608" y="512" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">live_tier_report.json</text>
           <text x="260" y="356" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="10">recall + MRR per Slice vs Gold Passages</text>
-          <text x="48" y="530" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">nightly paused until #49</text>
+          <text x="48" y="530" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">never on pull requests</text>
         </g>
 
         <g id="d10-cicd-pipeline-dark-legend">
