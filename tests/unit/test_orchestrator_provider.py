@@ -237,6 +237,13 @@ async def test_live_tier_report_shows_tokens_per_query_and_per_model(files, tmp_
     assert "- **Tokens**: 990" in markdown
     assert f"{GEMINI_LABEL}: 600 (prompt 500, completion 100, of which reasoning 40)" in markdown
     assert f"{GROQ_LABEL}: 390 (prompt 300, completion 90)" in markdown
+    header, _, row = markdown.split("## Query Breakdown")[1].strip().splitlines()
+    cells = dict(
+        zip(
+            (c.strip() for c in header.split("|")), (c.strip() for c in row.split("|")), strict=True
+        )
+    )
+    assert cells["Tokens"] == "990"
 
 
 @pytest.mark.usefixtures("small_gold_sets")
@@ -260,3 +267,31 @@ async def test_live_tier_counts_the_tokens_of_a_retried_query_twice(files):
         GROQ_LABEL: TokenUsage(prompt=600, completion=180, total=780)
     }
     assert resp.total_usage == TokenUsage(prompt=600, completion=180, total=780)
+
+
+@pytest.mark.usefixtures("small_gold_sets")
+async def test_live_tier_counts_the_tokens_of_an_answer_the_judge_could_not_score(files):
+    evaluator = AsyncMock()
+    evaluator.evaluate_query.side_effect = RuntimeError("judge down")
+
+    resp = await EvalRunner(
+        _orchestrator(groq_usage=SPENT), evaluator, sleep=AsyncMock()
+    ).run_evaluation(*files)
+
+    assert resp.results[0].error is EvalQueryError.JUDGE_ERROR
+    assert resp.results[0].usage_by_model == {GROQ_LABEL: SPENT}
+    assert resp.total_usage == SPENT
+
+
+@pytest.mark.usefixtures("small_gold_sets")
+async def test_live_tier_counts_the_tokens_spent_before_a_retry_crashed(files):
+    orchestrator = _orchestrator(groq_fails=True, gemini_fails=True, groq_usage=WASTED)
+
+    async def break_retrieval(_: float) -> None:
+        orchestrator.retrieval.execute.side_effect = RuntimeError("store closed")
+
+    resp = await EvalRunner(orchestrator, _judge(), sleep=break_retrieval).run_evaluation(*files)
+
+    assert resp.results[0].error is EvalQueryError.PIPELINE_ERROR
+    assert resp.results[0].usage_by_model == {GROQ_LABEL: WASTED}
+    assert resp.total_usage == WASTED

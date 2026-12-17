@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
@@ -14,7 +15,7 @@ from google.genai import types
 from lattice_rag.generation.cloudflare_synthesizer import CloudflareSynthesizer
 from lattice_rag.generation.gemini_synthesizer import GeminiSynthesizer
 from lattice_rag.generation.groq_synthesizer import GroqSynthesizer
-from lattice_rag.generation.provider_call import RateLimit
+from lattice_rag.generation.provider_call import RateLimit, parse_duration
 from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
 from lattice_rag.token_usage import TokenUsage
 
@@ -113,6 +114,45 @@ async def test_a_rate_limited_groq_call_reports_retry_after_without_retrying(str
     assert outcome.usage is None
 
 
+async def test_overlapping_groq_calls_each_keep_their_own_rate_limits():
+    second_answered = asyncio.Event()
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        first = "first question" in request.content.decode()
+        if first:
+            await asyncio.wait_for(second_answered.wait(), timeout=2)
+        response = _groq_answer()
+        response.headers["x-ratelimit-remaining-requests"] = "11" if first else "22"
+        return response
+
+    adapter = GroqSynthesizer(api_key=KEY, model="m", transport=httpx.MockTransport(answer))
+    first, second = ProviderOutcome(), ProviderOutcome()
+
+    async def ask_second() -> None:
+        await adapter.synthesize("second question", [], outcome=second)
+        second_answered.set()
+
+    await asyncio.gather(adapter.synthesize("first question", [], outcome=first), ask_second())
+
+    assert first.rate_limit is not None and first.rate_limit.remaining_requests == 11
+    assert second.rate_limit is not None and second.rate_limit.remaining_requests == 22
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"),
+    [("7", 7.0), ("34s", 34.0), ("2m59.5s", 179.5), ("1h2m3s", 3723.0), ("250ms", 0.25)],
+)
+def test_provider_durations_are_read_as_seconds(text: str, seconds: float):
+    assert parse_duration(text) == seconds
+
+
+def test_a_length_stop_stays_recorded_when_a_later_chunk_gives_another_reason():
+    outcome = ProviderOutcome()
+    outcome.record(finish_reason="MAX_TOKENS", usage=None, length_stop="MAX_TOKENS")
+    outcome.record(finish_reason="STOP", usage=None, length_stop="MAX_TOKENS")
+    assert outcome.truncated
+
+
 async def test_only_rate_limit_headers_are_kept():
     outcome = ProviderOutcome()
     await _call(_groq(lambda _: _groq_answer()), outcome, stream=False)
@@ -206,6 +246,19 @@ async def test_a_rate_limited_gemini_call_reports_the_delay_it_was_told(stream: 
         )
 
     assert outcome.rate_limit == RateLimit(retry_after_seconds=34.0)
+
+
+async def test_a_gemini_error_other_than_429_is_not_a_rate_limit():
+    retry = {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "34s"}
+    error = {"code": 503, "status": "UNAVAILABLE", "message": "busy", "details": [retry]}
+    outcome = ProviderOutcome()
+
+    with pytest.raises(RuntimeError, match="503"):
+        await _call(
+            _gemini(lambda _: httpx.Response(503, json={"error": error})), outcome, stream=False
+        )
+
+    assert outcome.rate_limit is None
 
 
 def _cloudflare(response: Callable[[], httpx.Response]) -> CloudflareSynthesizer:

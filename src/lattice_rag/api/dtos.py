@@ -6,9 +6,10 @@ from typing import Annotated, Any
 
 import msgspec
 
+from lattice_rag.token_usage import TokenUsage  # noqa: TC001  (msgspec, at runtime)
+
 # Lives in ``vocabulary`` so generation never imports the API layer; re-exported for the
 # wire DTOs that carry it.
-from lattice_rag.token_usage import TokenUsage  # noqa: TC001  (msgspec, at runtime)
 from lattice_rag.vocabulary import GenerationProvider as GenerationProvider
 from lattice_rag.vocabulary import (  # noqa: TC001  (msgspec resolves annotations at runtime)
     Route,
