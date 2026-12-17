@@ -1,0 +1,36 @@
+version: 2
+
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      pip-minor-and-patch:
+        update-types: ["minor", "patch"]
+    # These move one at a time, each measured, in #60. Their minor releases lowered Hermetic
+    # recall before (#68). `update-types` limits version updates only, not security updates.
+    ignore:
+      - dependency-name: "latticedb"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "fastembed"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "google-genai"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # Keeps the commit-SHA pins and their version comments current.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions-minor-and-patch:
+        update-types: ["minor", "patch"]

@@ -33,6 +33,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Audit Dependencies
+        # Accepted advisories, each with its reason, live in .github/pip-audit-ignore.txt
+        run: |
+          pip-audit --skip-editable $(awk '{sub(/#.*/, "")} NF {print "--ignore-vuln", $1}' .github/pip-audit-ignore.txt)
+
       - name: Ruff Lint
         run: ruff check src tests
 
