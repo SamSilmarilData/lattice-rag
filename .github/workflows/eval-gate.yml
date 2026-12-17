@@ -96,9 +96,35 @@ jobs:
       - name: Type-Check & Build
         run: npm run build
 
+  changes:
+    name: Detect Docs-Only PRs
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A PR checks out its merge commit; the first parent is the base branch
+          fetch-depth: 2
+
+      - name: Compare With the Base Branch
+        id: diff
+        if: github.event_name == 'pull_request'
+        run: |
+          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+          echo "$files"
+          if [ -n "$files" ] && ! grep -qvE '^docs/|\.md$' <<< "$files"; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   hermetic-tier:
     # The required PR gate (ADR-0002). Uses no secrets, so it runs for fork PRs too.
     name: Hermetic Tier (Retrieval Gate)
+    needs: changes
+    # GitHub counts a skipped required job as passed, so skip only on a proven docs-only PR:
+    # without !cancelled(), a failed `changes` job would skip this one too
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     env:
       HF_HOME: ${{ github.workspace }}/.model-cache/huggingface
@@ -144,4 +170,4 @@ jobs:
         run: pytest tests/hermetic/ -v
 
   # The Live Tier (Jev-judged metrics) is advisory and does not run on PRs: it lives in
-  # live-tier.yml, nightly and on demand (ADR-0002).
+  # live-tier.yml, on demand (ADR-0002).

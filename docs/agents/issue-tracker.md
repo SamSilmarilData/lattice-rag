@@ -6,6 +6,8 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 - **Create an issue**: `gh issue create --title "..." --body "..."`. Use a heredoc for multi-line bodies.
 - **Read an issue**: `gh issue view <number> --json number,title,body,labels,comments`.
+- **Read a long issue**: output over about 30 KB is cut off. Save it with `gh issue view <number> --json title,body,comments --jq '.title, .body, (.comments[] | .createdAt, .body)' > <scratch file>`, then read the file in parts to the end.
+- **Record a changed decision**: once the maintainer agrees, edit the title, body and criteria of every ticket it affects, then comment with the reason. A comment alone leaves the ticket asking for the old plan.
 - **List issues**: `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'` with appropriate `--label` and `--state` filters.
 - **Make an issue a sub-issue of a parent**: `gh issue create --parent <parent> ...`, or `gh issue edit <parent> --add-sub-issue <child>` afterwards (`gh` 2.94+). Older `gh`: `gh api --method POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id=<child-db-id>` (database id, as in **Blocking** below). Without sub-issues, put `Part of #<parent>` at the top of the child body.
 - **Comment on an issue**: `gh issue comment <number> --body "..."`
@@ -45,13 +47,14 @@ Read it as in **Read an issue** above.
 
 "Close out" means all of these, in order:
 
-1. Wait for the PR's CI to pass, then merge with `gh pr merge <number> --merge`. If a check fails, stop and report it. Merge earlier only when the maintainer says so, and record that in the closing comment.
-2. Do the ticket's post-merge steps.
-3. Comment on the ticket with the PR, the merge commit, and any acceptance criterion that was not met. `Closes #<number>` in the PR body closes the ticket itself.
-4. Name the open issues whose plan this changes, and ask before editing them.
-5. Close any PR this one supersedes, with a comment naming the PR that replaced it.
-6. Fast-forward local `main`, then delete the ticket's branch locally (`git branch -d`, which refuses unmerged work) and on GitHub.
-7. Remove what the work left behind: temporary files, containers, and downloaded models nothing uses.
+1. Review every commit made after the last review, review fixes included.
+2. Wait for the PR's CI to pass, then merge with `gh pr merge <number> --merge`. If a check fails, stop and report it. Merge earlier only when the maintainer says so, and record that in the closing comment.
+3. Do the ticket's post-merge steps.
+4. Comment on the ticket with the PR, the merge commit, and any acceptance criterion that was not met. `Closes #<number>` in the PR body closes the ticket itself.
+5. Name the open issues whose plan this changes, and ask before editing them.
+6. Close any PR this one supersedes, with a comment naming the PR that replaced it.
+7. Fast-forward local `main`, then delete the ticket's branch locally (`git branch -d`, which refuses unmerged work) and on GitHub.
+8. Remove what the work left behind: temporary files, containers, and downloaded models nothing uses.
 
 ## Wayfinding operations
 
