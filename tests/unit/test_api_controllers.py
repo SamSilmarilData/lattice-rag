@@ -344,6 +344,7 @@ async def test_api_health_endpoint(mock_controllers_app):
         assert data["typesafeConfigured"] is True
         assert data["groqConfigured"] is True
         assert data["geminiConfigured"] is True
+        assert data["cloudflareConfigured"] is True
 
 
 @pytest.mark.asyncio

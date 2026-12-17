@@ -51,7 +51,8 @@ curl -f http://localhost:8000/health
   "redisConnected": true,
   "typesafeConfigured": true,
   "groqConfigured": true,
-  "geminiConfigured": true
+  "geminiConfigured": true,
+  "cloudflareConfigured": true
 }
 ```
 
@@ -140,7 +141,7 @@ Because LatticeDB uses transactional locking, safe backups can be taken while th
 `lattice-rag` includes multi-layered native security defenses verified by automated security audit test suites (`tests/unit/test_security_audit.py`):
 
 1. **`SecretStr` Memory Wrapping**:
-   - `TYPESAFE_API_KEY`, `GROQ_API_KEY`, and `GEMINI_API_KEY` are wrapped in `SecretStr`.
+   - `TYPESAFE_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY` and `CLOUDFLARE_API_TOKEN` are wrapped in `SecretStr`.
    - `__str__` and `__repr__` automatically redact the value (`sk-****1234` or `[REDACTED]`).
    - Plaintext keys can only be retrieved by calling `.get_secret_value()`.
 
@@ -207,7 +208,7 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 | | Hermetic Tier | Live Tier |
 | :--- | :--- | :--- |
 | Workflow | `eval-gate.yml`, every push and PR | `live-tier.yml`, `workflow_dispatch` only (the nightly 03:17 UTC schedule is paused until #49) |
-| Needs keys | No | `TYPESAFE_API_KEY`, `GROQ_API_KEY` (and `GEMINI_API_KEY` for the Gemini pool member) |
+| Needs keys | No | `TYPESAFE_API_KEY`, `GROQ_API_KEY` (and `GEMINI_API_KEY`, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` for those pool members) |
 | Measures | Gold Set validity, retrieval recall and MRR per Slice (gated for Slices of at least 10 queries) and per Case (reported) | Jev-judged faithfulness, context precision, answer relevance, answer correctness; Route Accuracy and Graph Recall (advisory) |
 | Blocks merges | Yes | No: it never runs on PRs |
 | Missing secret | n/a | The run fails with an error annotation naming the secret; it is never skipped |

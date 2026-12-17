@@ -7,9 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from lattice_rag.config import AppConfig, ModelSpec
+from lattice_rag.generation.cloudflare_synthesizer import CloudflareSynthesizer
 from lattice_rag.generation.gemini_synthesizer import GeminiSynthesizer
 from lattice_rag.generation.groq_synthesizer import GroqSynthesizer
 from lattice_rag.generation.model_pool import build_model_pool
@@ -50,6 +52,30 @@ def test_pool_members_follow_the_configured_order_with_their_adapters():
         assert member.client.timeout_seconds == 7.0
     assert pool[0].client.max_tokens == 500
     assert pool[2].client.max_output_tokens == 500
+
+
+async def test_a_cloudflare_member_calls_the_configured_account_with_its_token():
+    (member,) = build_model_pool(
+        _config(
+            ModelSpec(GenerationProvider.CLOUDFLARE, "@cf/openai/gpt-oss-120b"),
+            cloudflare_api_token=SecretStr("cf-test"),
+            cloudflare_account_id="acct-test",
+        )
+    )
+    assert isinstance(member.client, CloudflareSynthesizer)
+    assert (member.client.max_tokens, member.client.timeout_seconds) == (500, 7.0)
+
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Answer."}}]})
+
+    member.client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    await member.client.synthesize("q", [])
+
+    assert "/accounts/acct-test/" in str(sent[0].url)
+    assert sent[0].headers["authorization"] == "Bearer cf-test"
 
 
 def _gemini_client() -> MagicMock:

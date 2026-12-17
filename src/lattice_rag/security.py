@@ -9,14 +9,17 @@ from pathlib import Path
 import structlog
 
 # Matches common API-key prefixes, bearer tokens, token query params, and URI credentials
-# (including password-only forms such as redis://:secret@host).
+# (including password-only forms such as redis://:secret@host), and the Cloudflare account id
+# that Workers AI request URLs carry.
 REDACT_PATTERN = re.compile(
     r"(?:sk-[a-zA-Z0-9_-]+|gsk_[a-zA-Z0-9_-]+|AIza[a-zA-Z0-9_-]+|Bearer\s+[a-zA-Z0-9_.-]+"
-    r"|token=[a-zA-Z0-9_.-]+|://[^:/@\s]*:[^@\s]+@)"
+    r"|token=[a-zA-Z0-9_.-]+|://[^:/@\s]*:[^@\s]+@"
+    r"|(?<=api\.cloudflare\.com/client/v4)/accounts/[^/\s]+)"
 )
 
 _ENV_KEY_PATTERN = re.compile(
-    r"(TYPESAFE_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|REDIS_URL|ADMIN_API_KEY)\s*[:=]\s*([^\s`]+)"
+    r"(TYPESAFE_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|CLOUDFLARE_API_TOKEN"
+    r"|CLOUDFLARE_ACCOUNT_ID|REDIS_URL|ADMIN_API_KEY)\s*[:=]\s*([^\s`]+)"
 )
 
 
