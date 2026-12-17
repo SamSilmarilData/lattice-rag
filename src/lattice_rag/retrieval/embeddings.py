@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from lattice_rag.onnx_model import load_onnx_model
+
 logger = logging.getLogger(__name__)
 
 
@@ -16,9 +18,6 @@ class RerankResult:
     index: int
     score: float
     text: str
-
-
-_ONNX_CACHE: dict[tuple[str, str, int, str | None], tuple[Any, Any]] = {}
 
 
 class ONNXReranker:
@@ -40,47 +39,12 @@ class ONNXReranker:
 
     def _ensure_loaded(self) -> None:
         if self._session is None or self._tokenizer is None:
-            cache_key = (self.repo_id, self.filename, self.max_length, self.revision)
-            if cache_key in _ONNX_CACHE:
-                self._session, self._tokenizer = _ONNX_CACHE[cache_key]
-                return
-
-            import os
-
-            import onnxruntime as ort
-            from huggingface_hub import hf_hub_download
-            from tokenizers import Tokenizer
-
-            logger.info(
-                "Loading INT8 ONNX reranker from %s (revision=%s)",
-                self.repo_id,
-                self.revision or "latest",
+            self._session, self._tokenizer = load_onnx_model(
+                self.repo_id, self.filename, self.revision
             )
-            model_path = hf_hub_download(
-                repo_id=self.repo_id,
-                filename=self.filename,
-                revision=self.revision,
-            )
-            tok_path = hf_hub_download(
-                repo_id=self.repo_id,
-                filename="tokenizer.json",
-                revision=self.revision,
-            )
-            opts = ort.SessionOptions()
-            cpu_count = os.cpu_count() or 4
-            opts.intra_op_num_threads = min(4, cpu_count)
-            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            self._session = ort.InferenceSession(
-                model_path,
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            self._tokenizer = Tokenizer.from_file(tok_path)
             self._tokenizer.enable_truncation(max_length=self.max_length)
             # Dynamic padding to batch max length for sub-100ms CPU inference
             self._tokenizer.enable_padding()
-            _ONNX_CACHE[cache_key] = (self._session, self._tokenizer)
 
     def rerank(self, query: str, documents: list[str]) -> list[float]:
         """Scores candidate documents against query using INT8 ONNX cross-encoder."""

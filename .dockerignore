@@ -14,3 +14,11 @@ frontend/dist
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data
+docs
+tests
+.claude
+.diagram-design
+.mypy_cache
+.ruff_cache
+.model-cache

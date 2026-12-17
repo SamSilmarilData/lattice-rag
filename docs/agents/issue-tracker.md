@@ -38,7 +38,8 @@ Read it as in **Read an issue** above.
 
 1. Read the ticket with the command in **Read an issue**: `gh issue view <number> --comments` prints the comments without the body.
 2. Search the open issues that mention it: `gh issue list --state open --search '"#<number>"'`. If a newer one changes the ticket's outcome, ask the maintainer which plan to follow before writing anything.
-3. On `main`, create a branch first: `<type>/<number>-<slug>`, for example `fix/70-canary-pool`. This applies even when a skill says to commit to the current branch.
+3. Run `gh pr list`: a Dependabot PR may already carry the change. If one does, ask the maintainer whether to build on it or close it.
+4. On `main`, create a branch first: `<type>/<number>-<slug>`, for example `fix/70-canary-pool`. This applies even when a skill says to commit to the current branch.
 
 ## Close out a ticket
 

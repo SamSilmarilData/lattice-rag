@@ -1,163 +1,106 @@
-"""Entity and relation triple extraction using GLiNER2.5-Decide on CPU."""
+"""Entity extraction with an INT8 ONNX GLiNER, and relation triples by co-occurrence."""
 
 from __future__ import annotations
 
-import logging
 import re
-from typing import Any
+from typing import Any, Final
 
+import numpy as np
+
+from lattice_rag.onnx_model import load_onnx_model
 from lattice_rag.storage.db import EntityData, RelationData
 
-logger = logging.getLogger(__name__)
+# Pinned so a seed is reproducible
+GLINER_REPO: Final = "onnx-community/gliner_small-v2.1"
+GLINER_REVISION: Final = "8142fb00740ccea973e64b1272949ff48653df5e"
+# INT8 scores run lower than the FP32 model's, whose usual cutoff is 0.5. At 0.2 the INT8 model
+# finds 32 of the Gold Set's 52 expected entities; at 0.25 it finds 23.
+GLINER_THRESHOLD: Final = 0.2
+
+ENTITY_TYPES: Final = (
+    "person",
+    "organization",
+    "technology",
+    "concept",
+    "algorithm",
+    "database",
+    "protocol",
+)
 
 # Simple sentence boundary regex — avoids requiring nltk as a dependency.
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
-
-
-# Shared in-memory model cache across EntityExtractor instances
-_MODEL_CACHE: dict[str, tuple[Any, bool]] = {}
+# The word splitter and limits GLiNER was trained with
+_WORD = re.compile(r"\w+(?:[-_]\w+)*|\S")
+_MAX_WORDS = 384
+_MAX_SPAN_WORDS = 12
 
 
 class EntityExtractor:
-    """Local entity and relation triple extractor powered by GLiNER2.5-Decide."""
+    """Local entity and relation triple extractor; the model loads on first use."""
 
-    def __init__(self, model_name: str = "fastino/GLiNER2.5-Decide") -> None:
-        # Normalize legacy or typoed repo names to the official HuggingFace repository
-        clean_name = model_name
-        if clean_name in (
-            "FastinoLabs/gliner-2.5-decide",
-            "fastino/gliner2.5-decide",
-            "gliner2.5-decide",
-        ):
-            clean_name = "fastino/GLiNER2.5-Decide"
-        self.model_name = clean_name
-        self._model: Any = None
-        self._is_gliner2: bool = False
+    def __init__(self, session: Any = None, tokenizer: Any = None) -> None:
+        self._session = session
+        self._tokenizer = tokenizer
 
-    def _ensure_model(self) -> None:
-        """Lazy-load the GLiNER model on first use with automatic fallback and in-memory caching."""
-        if self._model is not None:
-            return
+    def extract_entities_batch(self, texts: list[str]) -> list[list[EntityData]]:
+        """Extract each text's distinct entities, in order of appearance."""
+        # One text per run: padding a batch to its longest text costs more than it saves on CPU
+        return [self.extract_entities(text) for text in texts]
 
-        if self.model_name in _MODEL_CACHE:
-            self._model, self._is_gliner2 = _MODEL_CACHE[self.model_name]
-            return
-
-        logger.info("Loading GLiNER model: %s", self.model_name)
-        # 1. Try gliner2 AutoExtractor for fastino/GLiNER2.5-Decide
-        if "fastino" in self.model_name.lower() or "gliner2" in self.model_name.lower():
-            try:
-                from gliner2 import AutoExtractor  # noqa: PLC0415
-
-                self._model = AutoExtractor.from_pretrained(self.model_name)
-                self._is_gliner2 = True
-                _MODEL_CACHE[self.model_name] = (self._model, self._is_gliner2)
-                logger.info("Successfully loaded GLiNER2 model %s", self.model_name)
-                return
-            except Exception as e:
-                logger.warning(
-                    "AutoExtractor failed to load %s (%s). Attempting standard GLiNER loader...",
-                    self.model_name,
-                    e,
-                )
-
-        # 2. Try classic GLiNER loader
-        from gliner import GLiNER  # noqa: PLC0415
-
-        try:
-            self._model = GLiNER.from_pretrained(self.model_name)
-            self._is_gliner2 = False
-        except Exception as e:
-            fallback = "urchade/gliner_small-v2.1"
-            if fallback in _MODEL_CACHE:
-                self._model, self._is_gliner2 = _MODEL_CACHE[fallback]
-                return
-            logger.warning(
-                "Primary GLiNER model %s unavailable (%s). Falling back to %s",
-                self.model_name,
-                e,
-                fallback,
-            )
-            self._model = GLiNER.from_pretrained(fallback)
-            self._is_gliner2 = False
-        _MODEL_CACHE[self.model_name] = (self._model, self._is_gliner2)
-
-    def extract_entities_batch(
-        self,
-        texts: list[str],
-        labels: list[str] | None = None,
-    ) -> list[list[EntityData]]:
-        """Extract named entities from a batch of texts using vectorized inference."""
-        if not texts:
+    def extract_entities(self, text: str) -> list[EntityData]:
+        """Extract the distinct entities of one text, in order of appearance."""
+        words = list(_WORD.finditer(text))[:_MAX_WORDS]
+        if not words:
             return []
+        first, last, scores = self._score_spans([w.group() for w in words])
 
-        self._ensure_model()
-        if labels is None:
-            labels = [
-                "person",
-                "organization",
-                "technology",
-                "concept",
-                "algorithm",
-                "database",
-                "protocol",
-            ]
+        # Best score first; a span that overlaps an accepted one is dropped
+        accepted: list[tuple[int, int, str]] = []
+        spans, types = np.nonzero(scores > GLINER_THRESHOLD)
+        for i in np.argsort(-scores[spans, types], kind="stable"):
+            start, end = int(first[spans[i]]), int(last[spans[i]])
+            if all(end < s or start > e for s, e, _ in accepted):
+                accepted.append((start, end, ENTITY_TYPES[types[i]]))
 
-        results: list[list[EntityData]] = []
+        entities: dict[str, EntityData] = {}
+        for start, end, entity_type in sorted(accepted):
+            name = " ".join(text[words[start].start() : words[end].end()].split())
+            entities.setdefault(name, EntityData(name=name, entity_type=entity_type))
+        return list(entities.values())
 
-        if self._is_gliner2:
-            try:
-                batch_preds = self._model.batch_extract_entities(texts, labels)
-            except Exception as e:
-                logger.warning(
-                    "batch_extract_entities failed in gliner2 (%s), falling back to itemized", e
-                )
-                batch_preds = [self._model.extract_entities(t, labels) for t in texts]
+    def _score_spans(self, words: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Every span's first word, last word and probability per entity type."""
+        if self._session is None or self._tokenizer is None:
+            self._session, self._tokenizer = load_onnx_model(
+                GLINER_REPO, "onnx/model_int8.onnx", GLINER_REVISION
+            )
+        prompt = [token for t in ENTITY_TYPES for token in ("<<ENT>>", t)] + ["<<SEP>>"]
+        encoded = self._tokenizer.encode(prompt + words, is_pretokenized=True)
 
-            for item in batch_preds:
-                entities: list[EntityData] = []
-                seen: set[str] = set()
-                entities_dict = item.get("entities", {}) if isinstance(item, dict) else {}
-                for entity_type, names in entities_dict.items():
-                    if isinstance(names, list):
-                        for name_raw in names:
-                            name = str(name_raw).strip()
-                            if not name or name in seen:
-                                continue
-                            seen.add(name)
-                            entities.append(EntityData(name=name, entity_type=entity_type))
-                results.append(entities)
-        else:
-            # Classic GLiNER
-            if hasattr(self._model, "batch_predict_entities"):
-                try:
-                    batch_preds = self._model.batch_predict_entities(texts, labels=labels)
-                except Exception:
-                    batch_preds = [self._model.predict_entities(t, labels=labels) for t in texts]
-            else:
-                batch_preds = [self._model.predict_entities(t, labels=labels) for t in texts]
+        # Number each text word on its first token; prompt, special and later tokens stay 0
+        words_mask = [0] * len(encoded.ids)
+        previous = None
+        for i, word in enumerate(encoded.word_ids):
+            if word is not None and word != previous and word >= len(prompt):
+                words_mask[i] = word - len(prompt) + 1
+            previous = word
 
-            for predictions in batch_preds:
-                entities = []
-                seen = set()
-                for p in predictions:
-                    name = p.get("text", "").strip()
-                    if not name or name in seen:
-                        continue
-                    seen.add(name)
-                    entities.append(EntityData(name=name, entity_type=p.get("label", "entity")))
-                results.append(entities)
-
-        return results
-
-    def extract_entities(
-        self,
-        text: str,
-        labels: list[str] | None = None,
-    ) -> list[EntityData]:
-        """Extract named entities from single text using GLiNER."""
-        batch = self.extract_entities_batch([text], labels=labels)
-        return batch[0] if batch else []
+        first = np.repeat(np.arange(len(words)), _MAX_SPAN_WORDS)
+        last = first + np.tile(np.arange(_MAX_SPAN_WORDS), len(words))
+        inside = last < len(words)
+        logits = self._session.run(
+            None,
+            {
+                "input_ids": np.array([encoded.ids], dtype=np.int64),
+                "attention_mask": np.array([encoded.attention_mask], dtype=np.int64),
+                "words_mask": np.array([words_mask], dtype=np.int64),
+                "text_lengths": np.array([[len(words)]], dtype=np.int64),
+                "span_idx": np.stack([first, last], axis=1)[None].astype(np.int64),
+                "span_mask": inside[None],
+            },
+        )[0]
+        scores = 1 / (1 + np.exp(-logits.reshape(-1, len(ENTITY_TYPES))))
+        return first[inside], last[inside], scores[inside]
 
     def extract_triples(
         self,

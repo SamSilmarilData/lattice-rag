@@ -1,40 +1,100 @@
-"""Unit tests for GLiNER entity and relation triple extraction."""
+"""Unit tests for entity extraction (ONNX GLiNER) and relation triples."""
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from typing import Any
 
-from lattice_rag.storage.extract import EntityExtractor
+import numpy as np
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+
+from lattice_rag.storage.extract import ENTITY_TYPES, EntityExtractor
+
+LOW, HIGH, HIGHER = -5.0, 1.0, 3.0
 
 
-def test_entity_extraction_with_mock_model():
-    """Verify EntityExtractor parses entities and derives relation triples correctly."""
-    extractor = EntityExtractor(model_name="test-model")
-    mock_gliner = MagicMock()
-    mock_gliner.batch_predict_entities.return_value = [
-        [
-            {"text": "LatticeDB", "label": "database", "score": 0.95},
-            {"text": "FastEmbed", "label": "technology", "score": 0.92},
-            {"text": "LatticeDB", "label": "database", "score": 0.91},  # duplicate to verify dedup
-        ]
-    ]
-    extractor._model = mock_gliner
+class FakeSession:
+    """Scores the given (first word, last word, entity type) spans; every other span is LOW."""
 
-    text = "LatticeDB integrates with FastEmbed for vector similarity search."
+    def __init__(self, *spans: tuple[int, int, str, float]) -> None:
+        self.spans = spans
+        self.feed: dict[str, np.ndarray] = {}
+
+    def run(self, _outputs: None, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+        self.feed = feed
+        words = int(feed["text_lengths"][0, 0])
+        logits = np.full((1, words, 12, len(ENTITY_TYPES)), LOW, dtype=np.float32)
+        for first, last, entity_type, score in self.spans:
+            logits[0, first, last - first, ENTITY_TYPES.index(entity_type)] = score
+        return [logits, np.empty(0)]  # the export has a second output
+
+
+def _extractor(*spans: tuple[int, int, str, float]) -> tuple[EntityExtractor, FakeSession]:
+    session = FakeSession(*spans)
+    tokenizer: Any = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    return EntityExtractor(session=session, tokenizer=tokenizer), session
+
+
+def test_entities_keep_their_original_text_and_type():
+    text = "We pair  LatticeDB with Reciprocal Rank  Fusion."
+    extractor, _ = _extractor((2, 2, "database", HIGH), (4, 6, "algorithm", HIGH))
+
     entities = extractor.extract_entities(text)
 
-    # Verify extraction and deduplication
-    assert len(entities) == 2
-    assert entities[0].name == "LatticeDB"
-    assert entities[0].entity_type == "database"
-    assert entities[1].name == "FastEmbed"
-    assert entities[1].entity_type == "technology"
+    assert [(e.name, e.entity_type) for e in entities] == [
+        ("LatticeDB", "database"),
+        ("Reciprocal Rank Fusion", "algorithm"),
+    ]
 
-    # Verify triple extraction via sentence co-occurrence
-    triples = extractor.extract_triples(text, entities)
-    assert len(triples) == 1
-    assert triples[0].source_name == "LatticeDB"
-    assert triples[0].target_name == "FastEmbed"
+
+def test_overlapping_spans_keep_only_the_best_scored():
+    extractor, _ = _extractor(
+        (0, 1, "concept", HIGH), (1, 2, "technology", HIGHER), (3, 3, "person", HIGH)
+    )
+
+    entities = extractor.extract_entities("fast vector search Ada")
+
+    assert [e.name for e in entities] == ["vector search", "Ada"]
+
+
+def test_a_repeated_entity_is_returned_once_per_text():
+    extractor, _ = _extractor((0, 0, "database", HIGH), (2, 2, "database", HIGH))
+
+    batch = extractor.extract_entities_batch(["HNSW and HNSW", "HNSW or HNSW"])
+
+    assert [[e.name for e in entities] for entities in batch] == [["HNSW"], ["HNSW"]]
+
+
+def test_spans_running_past_the_text_are_ignored():
+    extractor, _ = _extractor((1, 4, "concept", HIGHER))
+
+    assert extractor.extract_entities("two words") == []
+
+
+def test_text_without_words_never_reaches_the_model():
+    extractor, session = _extractor()
+
+    assert extractor.extract_entities_batch(["", "  \n"]) == [[], []]
+    assert session.feed == {}
+
+
+def test_only_the_first_token_of_each_text_word_is_marked():
+    extractor, session = _extractor()
+
+    extractor.extract_entities("one two")
+
+    # The prompt (a marker and a label per entity type, then a separator) is not text
+    prompt = 2 * len(ENTITY_TYPES) + 1
+    assert session.feed["words_mask"].tolist() == [[0] * prompt + [1, 2]]
+
+
+def test_entities_in_one_sentence_become_a_typed_relation():
+    extractor, _ = _extractor((0, 0, "database", HIGH), (3, 3, "technology", HIGH))
+    text = "LatticeDB integrates with FastEmbed."
+
+    triples = extractor.extract_triples(text, extractor.extract_entities(text))
+
+    assert [(t.source_name, t.target_name) for t in triples] == [("LatticeDB", "FastEmbed")]
     assert "DATABASE_TECHNOLOGY" in triples[0].relation_type
 
 

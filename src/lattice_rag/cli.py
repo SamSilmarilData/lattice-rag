@@ -349,6 +349,16 @@ def hermetic(dataset: str, thresholds: str, output: str | None) -> None:
     for c in report.cases:
         click.echo(f"{c.case:<23} {c.queries:>7} {c.recall:>7.3f} {c.mrr:>7.3f}")
 
+    kernel = report.kernel_class or "unknown"
+    if report.moved is None:
+        click.echo(f"\nKernel Class {kernel}: no measurement in {thresholds} to compare with")
+    elif report.moved:
+        click.echo(f"\nKernel Class {kernel}: moved from the measurement in {thresholds}")
+        for change in report.moved:
+            click.echo(f"  - {change}")
+    else:
+        click.echo(f"\nKernel Class {kernel}: matches the measurement in {thresholds}")
+
     if output:
         Path(output).write_bytes(msgspec.json.encode(report))
         click.echo(f"\nReport written to {output}")

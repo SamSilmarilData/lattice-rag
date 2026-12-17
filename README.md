@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **In-process, zero-cloud-cost Hybrid GraphRAG engine and CI/CD evaluation suite.**  
-> Built on **LatticeDB**, **Litestar (Rust/Granian)**, **FastEmbed**, **GLiNER2.5-Decide**, and **TypeSafe AI Jev**. Features sub-second multi-hop relational traversal, deterministic System 1 routing, multi-tiered fallback caching, and automated CI/CD regression gates.
+> Built on **LatticeDB**, **Litestar (Rust/Granian)**, **FastEmbed**, **GLiNER**, and **TypeSafe AI Jev**. Features sub-second multi-hop relational traversal, deterministic System 1 routing, multi-tiered fallback caching, and automated CI/CD regression gates.
 
 ---
 
@@ -85,7 +85,7 @@ lattice-rag/
 │   │   └── ingester.py          # Unified document ingester: chunking, batch ONNX embeddings, GLiNER, LatticeDB
 │   ├── storage/
 │   │   ├── db.py                # LatticeStore embedded database manager
-│   │   └── extract.py           # GLiNER2.5-Decide local triple extraction
+│   │   └── extract.py           # INT8 ONNX GLiNER entity and triple extraction
 │   ├── routing/
 │   │   ├── router.py            # TypeSafe AI Jev Choice front-door router
 │   │   └── guardrail.py         # TypeSafe AI Jev Noul context pruning
