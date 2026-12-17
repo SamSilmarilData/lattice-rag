@@ -52,10 +52,11 @@ def _record(outcome: ProviderOutcome | None, choices: Any, usage: Any) -> None:
     if outcome is None:
         return
     reason = getattr(choices[0], "finish_reason", None) if choices else None
-    if isinstance(reason, str):
-        outcome.finish_reason = reason
-        outcome.truncated = outcome.truncated or reason == "length"
-    outcome.usage = read_openai_usage(usage) or outcome.usage
+    outcome.record(
+        finish_reason=reason if isinstance(reason, str) else None,
+        usage=read_openai_usage(usage),
+        length_stop="length",
+    )
 
 
 class GroqSynthesizer:

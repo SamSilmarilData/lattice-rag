@@ -38,11 +38,12 @@ def _record(outcome: ProviderOutcome | None, body: dict[str, Any]) -> None:
     """Record the finish reason and usage of an answer, or of one stream event."""
     if outcome is None:
         return
-    for choice in body.get("choices") or []:
-        if reason := choice.get("finish_reason"):
-            outcome.finish_reason = str(reason)
-            outcome.truncated = outcome.truncated or reason == "length"
-    outcome.usage = read_openai_usage(body.get("usage")) or outcome.usage
+    choices = body.get("choices") or [{}]
+    outcome.record(
+        finish_reason=choices[0].get("finish_reason"),
+        usage=read_openai_usage(body.get("usage")),
+        length_stop="length",
+    )
 
 
 class CloudflareSynthesizer:

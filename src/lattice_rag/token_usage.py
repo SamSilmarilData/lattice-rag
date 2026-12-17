@@ -18,7 +18,8 @@ def _sum(a: int | None, b: int | None) -> int | None:
 class TokenUsage(msgspec.Struct, rename="camel", frozen=True):
     """Tokens of one or more provider calls; ``None`` where the provider gave no number.
 
-    ``completion`` includes ``reasoning``, so ``prompt + completion`` is ``total``.
+    ``completion`` includes ``reasoning``, so one call's ``prompt + completion`` is its
+    ``total``. A sum covers the numbers that were given.
     """
 
     prompt: int | None = None
@@ -40,12 +41,18 @@ class TokenUsage(msgspec.Struct, rename="camel", frozen=True):
 UsageByModel = dict[str, TokenUsage]
 
 
+def add_usage(spent: UsageByModel, who: str, usage: TokenUsage | None) -> None:
+    """Add one call's usage to ``spent``; a call that reported none leaves it unchanged."""
+    if usage is not None:
+        spent[who] = spent.get(who, TokenUsage()) + usage
+
+
 def merge_usage(parts: Iterable[Mapping[str, TokenUsage]]) -> UsageByModel:
     """Add up usage per model."""
     merged: UsageByModel = {}
     for part in parts:
         for who, usage in part.items():
-            merged[who] = merged.get(who, TokenUsage()) + usage
+            add_usage(merged, who, usage)
     return merged
 
 

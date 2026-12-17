@@ -60,13 +60,14 @@ def _record(outcome: ProviderOutcome | None, response: Any) -> None:
     """Record the finish reason and usage of an answer, or of one stream chunk."""
     if outcome is None:
         return
-    for candidate in getattr(response, "candidates", None) or []:
-        reason = getattr(candidate, "finish_reason", None)
-        if reason is not None:
-            outcome.finish_reason = str(getattr(reason, "name", reason))
-            outcome.truncated = outcome.truncated or outcome.finish_reason == "MAX_TOKENS"
+    candidates = getattr(response, "candidates", None) or [None]
+    reason = getattr(candidates[0], "finish_reason", None)
     # A stream repeats usage on every chunk, so the last one covers the whole answer
-    outcome.usage = _read_usage(response) or outcome.usage
+    outcome.record(
+        finish_reason=None if reason is None else str(getattr(reason, "name", reason)),
+        usage=_read_usage(response),
+        length_stop="MAX_TOKENS",
+    )
 
 
 class GeminiSynthesizer:

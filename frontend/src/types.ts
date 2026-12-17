@@ -107,7 +107,7 @@ export type Route = 'hybrid' | 'massive_context' | 'chitchat';
 export type Slice = 'factoid' | 'multihop' | 'unanswerable' | 'chitchat' | 'long_context';
 
 // Tokens of one or more provider calls; null where the provider gave no number.
-// completion includes reasoning, so prompt + completion is total.
+// completion includes reasoning, so one call's prompt + completion is its total.
 export interface TokenUsage {
   prompt: number | null;
   completion: number | null;

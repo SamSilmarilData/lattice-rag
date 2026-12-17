@@ -13,7 +13,7 @@ import pybreaker
 from lattice_rag.config import DEFAULT_LLM_MAX_TOKENS
 from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.security import sanitize_error_detail
-from lattice_rag.token_usage import TokenUsage, UsageByModel
+from lattice_rag.token_usage import TokenUsage, UsageByModel, add_usage
 from lattice_rag.vocabulary import GenerationProvider, model_label
 
 logger = logging.getLogger(__name__)
@@ -58,6 +58,18 @@ class ProviderOutcome:
     # In the provider's own words: ``stop``, ``length``, ``MAX_TOKENS``
     finish_reason: str | None = None
     rate_limit: RateLimit | None = None
+
+    def record(
+        self, *, finish_reason: str | None, usage: TokenUsage | None, length_stop: str
+    ) -> None:
+        """Record an answer or one stream chunk; a chunk that leaves a fact out keeps the last.
+
+        ``length_stop`` is the provider's finish reason for an answer cut at the token budget.
+        """
+        if finish_reason is not None:
+            self.finish_reason = finish_reason
+            self.truncated = self.truncated or finish_reason == length_stop
+        self.usage = usage or self.usage
 
 
 @dataclass
@@ -155,11 +167,6 @@ class ResilientSynthesizer:
             extra={"provider": str(member.provider), "model": member.model, "route": route},
         )
 
-    @staticmethod
-    def _add_usage(spent: UsageByModel, member: PoolMember, attempt: ProviderOutcome) -> None:
-        if attempt.usage is not None:
-            spent[member.label] = spent.get(member.label, TokenUsage()) + attempt.usage
-
     async def synthesize(
         self,
         query: str,
@@ -183,7 +190,7 @@ class ResilientSynthesizer:
                             outcome=attempt,
                         )
                     )
-                self._add_usage(spent, member, attempt)
+                add_usage(spent, member.label, attempt.usage)
                 if attempt.truncated:
                     self._log_truncated(member, route)
                 return SynthesisResult(
@@ -195,7 +202,7 @@ class ResilientSynthesizer:
                     usage_by_model=spent,
                 )
             except Exception as e:
-                self._add_usage(spent, member, attempt)
+                add_usage(spent, member.label, attempt.usage)
                 logger.warning(
                     "%s synthesis failed, trying the next pool member: %s",
                     member.label,
@@ -241,10 +248,10 @@ class ResilientSynthesizer:
                 outcome.model = member.model
                 outcome.degraded = False
                 outcome.truncated = attempt.truncated
-                self._add_usage(outcome.usage_by_model, member, attempt)
+                add_usage(outcome.usage_by_model, member.label, attempt.usage)
                 return
             except Exception as e:
-                self._add_usage(outcome.usage_by_model, member, attempt)
+                add_usage(outcome.usage_by_model, member.label, attempt.usage)
                 detail = sanitize_error_detail(str(e))
                 if emitted:
                     logger.warning("%s stream failed mid-answer: %s", member.label, detail)

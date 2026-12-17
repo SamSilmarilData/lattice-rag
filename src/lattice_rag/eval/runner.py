@@ -279,7 +279,7 @@ class EvalRunner:
                 f"| {q_short} | {answered_by(res.provider, res.model) or '-'} "
                 f"| {_fmt(res.faithfulness, 3)} | {_fmt(res.context_precision, 3)} "
                 f"| {_fmt(res.answer_relevance, 3)} | {_fmt(res.answer_correctness, 3)} "
-                f"| {_total(total_usage(res.usage_by_model), '-')} | {status} |"
+                f"| {_format_total(total_usage(res.usage_by_model), '-')} | {status} |"
             )
         return "\n".join(lines)
 
@@ -463,16 +463,20 @@ def _model_mix_lines(report: EvalRunResponse) -> list[str]:
     ]
 
 
-def _count(tokens: int | None) -> str:
+def _format_count(tokens: int | None) -> str:
     return "n/a" if tokens is None else f"{tokens:,}"
 
 
-def _total(usage: TokenUsage | None, missing: str = "n/a") -> str:
-    return _count(usage.total) if usage else missing
+def _format_total(usage: TokenUsage | None, missing: str = "n/a") -> str:
+    return _format_count(usage.total) if usage else missing
 
 
 def token_summary(report: EvalRunResponse) -> tuple[str, list[str]]:
-    """The run's total tokens and one line per model, naming answers the total leaves out."""
+    """The run's total tokens and one line per model.
+
+    Notes the answers whose own model reported no usage. A failed call that reported none (a
+    timeout) is not noted, so the total can be slightly low.
+    """
     unreported = sum(
         r.model is not None and answered_by(r.provider, r.model) not in r.usage_by_model
         for r in report.results
@@ -480,11 +484,13 @@ def token_summary(report: EvalRunResponse) -> tuple[str, list[str]]:
     note = f" ({_plural(unreported, 'answer')} reported no usage)" if unreported else ""
     per_model = []
     for who, usage in report.usage_by_model.items():
-        detail = f"prompt {_count(usage.prompt)}, completion {_count(usage.completion)}"
+        detail = (
+            f"prompt {_format_count(usage.prompt)}, completion {_format_count(usage.completion)}"
+        )
         if usage.reasoning is not None:
-            detail += f", of which reasoning {_count(usage.reasoning)}"
-        per_model.append(f"{who}: {_total(usage)} ({detail})")
-    return f"{_total(report.total_usage)}{note}", per_model
+            detail += f", of which reasoning {_format_count(usage.reasoning)}"
+        per_model.append(f"{who}: {_format_total(usage)} ({detail})")
+    return f"{_format_total(report.total_usage)}{note}", per_model
 
 
 def _token_lines(report: EvalRunResponse) -> list[str]:

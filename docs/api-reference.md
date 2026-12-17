@@ -179,7 +179,7 @@ interface EvalQueryResult {
 }
 
 // Generation tokens as the provider reported them; null where it gave no number, never 0.
-// completion includes reasoning, so prompt + completion is total.
+// completion includes reasoning, so one call's prompt + completion is its total.
 interface TokenUsage {
   prompt: number | null;
   completion: number | null;
@@ -229,9 +229,9 @@ whitespace collapsed and case folded, as `entity_key()` does. It is computed fro
 pipeline's output, not judged by Jev, and is advisory: it never affects `passedGate`.
 
 **Token usage** covers every generation call a query made: a member that failed after
-spending tokens and a retried query both count. Calls that returned no usage (a timeout, or
-a provider that leaves it out) cannot be counted; the Markdown report says how many answers
-that affects. Jev's routing, guardrail and judge calls are not included.
+spending tokens and a retried query both count. Calls that returned no usage cannot be
+counted. The Markdown report says how many answers came without usage; a failed call without
+it, such as a timeout, is not noted, so totals can be slightly low. Jev's routing, guardrail and judge calls are not included.
 
 **Route Accuracy** scores only router decisions. A query is scored when it is outside the
 `chitchat` Slice (chitchat is routed deterministically, never by Jev; this matches the 17/27
