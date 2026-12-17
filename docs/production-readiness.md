@@ -197,7 +197,7 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 
 ### Gate Execution Sequence:
 1. **Parallel Quality Gates** (all actions pinned to commit SHAs):
-   - **`lint`**: `ruff check src tests` (rules `E,F,W,I,N,UP,B,A,C4,SIM`), `ruff format --check src tests` (ruff version pinned in `pyproject.toml`), and `mypy src` in strict mode. It first runs `pip-audit` on the installed environment and fails on any advisory not listed in `.github/pip-audit-ignore.txt`.
+   - **`lint`**: `ruff check src tests` (rules `E,F,W,I,N,UP,B,A,C4,SIM`), `ruff format --check src tests` (ruff version pinned in `pyproject.toml`), and `mypy src` in strict mode. It then runs `pip-audit` on the installed environment and fails on any advisory not listed in `.github/pip-audit-ignore.txt`.
    - **`unit-tests`**: the hermetic `pytest tests/unit/` suite with mock keys and no network, including the security audit (`test_security_audit.py`: secret scan of tracked files, `SecretStr` masking, DTO field audit, log redaction, error shielding).
    - **`frontend`**: `npm ci && npm run build` (`tsc -b` type-checks the studio against `types.ts`, then Vite builds it).
    - **`hermetic-tier`** (the required PR gate, ADR-0002): `lattice-rag hermetic` validates the Gold Set and checks retrieval recall and MRR per Slice against Gold Passages with the real local models and no API keys, so it runs for fork PRs too.

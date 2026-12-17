@@ -8,8 +8,9 @@ updates:
     groups:
       pip-minor-and-patch:
         update-types: ["minor", "patch"]
-    # These move one at a time, each measured, in #60. Their minor releases lowered Hermetic
-    # recall before (#68). `update-types` limits version updates only, not security updates.
+    # These move one at a time, each checked, in #60: unplanned latticedb and fastembed minor
+    # releases came with a drop in Hermetic recall (#68). `update-types` limits version
+    # updates only, not security updates.
     ignore:
       - dependency-name: "latticedb"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]

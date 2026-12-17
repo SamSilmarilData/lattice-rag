@@ -33,16 +33,12 @@ BOUNDS = {
 }
 
 
-class SecurityFloor(NamedTuple):
-    vulnerable: str  # the release pip-audit flagged
-    fixed: str  # the first release without the advisories
-
-
-SECURITY_FLOORS = {
-    "filelock": SecurityFloor(vulnerable="4.0.11", fixed="4.3.0"),
-    "pyasn1": SecurityFloor(vulnerable="0.6.4", fixed="0.6.5"),
-    "certifi": SecurityFloor(vulnerable="2026.7.22", fixed="2026.10.18"),
-    "setuptools": SecurityFloor(vulnerable="84.0.0", fixed="84.1.0"),
+# The release pip-audit flagged for each package. Raising a floor needs no change here.
+VULNERABLE_RELEASES = {
+    "filelock": "4.0.11",
+    "pyasn1": "0.6.4",
+    "certifi": "2026.7.22",
+    "setuptools": "84.0.0",
 }
 
 
@@ -62,11 +58,9 @@ def test_dependency_is_held_on_the_measured_version(
     assert not specifier.contains(BOUNDS[name].first_excluded)
 
 
-@pytest.mark.parametrize("name", sorted(SECURITY_FLOORS))
+@pytest.mark.parametrize("name", sorted(VULNERABLE_RELEASES))
 def test_vulnerable_transitive_release_is_excluded(
     name: str, dependencies: dict[str, Requirement]
 ) -> None:
     assert name in dependencies, f"{name} has no security floor"
-    specifier = dependencies[name].specifier
-    assert not specifier.contains(SECURITY_FLOORS[name].vulnerable)
-    assert specifier.contains(SECURITY_FLOORS[name].fixed)
+    assert not dependencies[name].specifier.contains(VULNERABLE_RELEASES[name])

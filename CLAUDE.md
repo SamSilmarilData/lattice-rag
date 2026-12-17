@@ -20,7 +20,7 @@ pytest tests/unit/test_routing.py                    # single file
 pytest tests/unit/test_routing.py::test_name -v      # single test
 pytest tests/integration/                            # needs real GROQ/TYPESAFE keys + downloads ONNX models
 
-# Lint / type-check (all three are CI gates; ruff is pinned in pyproject)
+# Lint / type-check (all three are CI gates, as is `pip-audit`; ruff is pinned in pyproject)
 ruff check src tests
 ruff format src tests                                # CI runs `ruff format --check`
 mypy src                                             # strict mode
@@ -46,7 +46,7 @@ cd frontend && npm run build                         # tsc -b && vite build -> f
 
 Evaluation is split into two tiers (ADR-0002). Actions are pinned to commit SHAs.
 
-- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Jobs: `lint` (`pip-audit` with the accepted advisories in `.github/pip-audit-ignore.txt`, `ruff check`, `ruff format --check`, `mypy src`), `unit-tests` (`pytest tests/unit/` with mock keys), `frontend` (`npm ci && npm run build`, which type-checks `types.ts`), and `hermetic-tier` ("Hermetic Tier (Retrieval Gate)"). The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. A canary in `tests/hermetic/` proves a broken retriever fails it.
+- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Jobs: `lint` (`ruff check`, `ruff format --check`, `mypy src`, then `pip-audit` with the accepted advisories in `.github/pip-audit-ignore.txt`), `unit-tests` (`pytest tests/unit/` with mock keys), `frontend` (`npm ci && npm run build`, which type-checks `types.ts`), and `hermetic-tier` ("Hermetic Tier (Retrieval Gate)"). The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. A canary in `tests/hermetic/` proves a broken retriever fails it.
 - **Live Tier**, `.github/workflows/live-tier.yml`, runs on demand (`workflow_dispatch`); its nightly schedule is paused until #49 commits a fresh baseline (one with `known_good`). It is advisory and never runs on PRs. It runs `lattice-rag eval` judged by Jev (faithfulness, context precision, answer relevance, answer correctness). A missing secret is a visible failure. Gate rules live in `eval_baseline.json` (schema in `eval/gate.py`):
   - A metric regresses by more than `max_regression_delta`. This is 0.03, derived from three measured runs on Gold Set 3.0.0 (#49); the baseline also records Route Accuracy per run (advisory) and the Model Pool mix.
   - A Known-Good Query (the baseline's `known_good` ids, recorded by `measure-baseline`) has a judged metric below `min_query_floor` (0.50). Other queries below the floor are reported as `knownWeak` and do not fail, because Gold Set 3.0.0 is hard on purpose. A baseline without `known_good` falls back to failing on any query below the floor; the report's `floorRule` says which rule applied. `pass_thresholds` set each query's reported pass mark.

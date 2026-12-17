@@ -108,3 +108,4 @@ Secrets are loaded strictly into memory from `.env` via `python-dotenv` at proce
 ## 4. CI/CD Protection
 - **No Hardcoded Keys in CI:** Pull requests and automated eval workflows inject credentials via GitHub Actions Repository Secrets (`${{ secrets.TYPESAFE_API_KEY }}`).
 - **Secret Scanning Test:** `tests/unit/test_security_audit.py::test_git_tracked_files_zero_secrets` scans every git-tracked file for live key patterns as part of the unit suite that CI runs on every push and PR.
+- **Dependency Audit:** The PR gate's `lint` job runs `pip-audit` and fails on any advisory not listed, with its reason, in `.github/pip-audit-ignore.txt`. `.github/dependabot.yml` proposes weekly updates.
