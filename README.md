@@ -42,7 +42,7 @@ Traditional GraphRAG architectures suffer from heavy JVM database footprints (Ne
 | **Cross-Encoder** | **bge-reranker-v2-m3** | High-precision INT8 ONNX reranker with 8,192 token context window. |
 | **System 1 Routing** | **TypeSafe AI Jev** | 70–500ms `Choice` primitive routing + batched `Noul` boolean context noise pruning. |
 | **Multi-Tier Cache** | **Vector + Redis Hash** | Tier 1 in-process exact + semantic cache (fuzzy hits verified by Jev Noul); Tier 2 Redis hash of pre-computed FAQ answers used when every LLM provider fails. |
-| **Model Pool** | **GroqCloud + Gemini + Cloudflare** | Ordered free-tier members (`LLM_POOL`; default `qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `gemini-3.5-flash-lite`, then the reserves `cloudflare:@cf/openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `gemini-3.1-flash-lite`), the same order for every Route, each behind its own circuit breaker (ADR-0004). |
+| **Model Pool** | **Gemini + Cloudflare + GroqCloud** | Ordered free-tier members (`LLM_POOL`; default `gemini-3.5-flash-lite`, Cloudflare's `@cf/openai/gpt-oss-120b`, `gemini-3.1-flash-lite`, then three Groq models as the backup), the same order for every Route, each behind its own circuit breaker (ADR-0004). |
 | **CI/CD Quality Gate** | **Hermetic Tier + Live Tier (Jev Score + Noul)** | Key-free retrieval gate (recall/MRR per Slice) on every PR; advisory on-demand Live Tier (nightly schedule paused until #49) judging four metrics against a measured baseline (tolerance = 2 sd of judge noise), a 0.50 floor, and contradiction veto. |
 | **Secret Hygiene** | **Defense in Depth** | Admin-key guard on write/cost endpoints, rate limits and input bounds, `SecretStr` masking, log redaction, RFC 9457 error shielding, prompt-injection delimiting, and `apikeys.md` migration. |
 
@@ -208,7 +208,7 @@ lattice-rag benchmark
 # Hermetic Tier: key-free retrieval gate (what PRs must pass)
 lattice-rag hermetic --dataset eval_dataset.json
 
-# Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and GROQ_API_KEY)
+# Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and the first pool member's key)
 lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output run.json
 
 # Re-measure the baseline and tolerance from three Live Tier reports

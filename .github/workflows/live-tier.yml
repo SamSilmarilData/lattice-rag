@@ -44,11 +44,12 @@ jobs:
       - name: Require Live Tier Secrets
         env:
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          # The default pool's first member, the model the run measures (ADR-0004)
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           missing=""
           [ -n "$TYPESAFE_API_KEY" ] || missing="$missing TYPESAFE_API_KEY"
-          [ -n "$GROQ_API_KEY" ] || missing="$missing GROQ_API_KEY"
+          [ -n "$GEMINI_API_KEY" ] || missing="$missing GEMINI_API_KEY"
           if [ -n "$missing" ]; then
             echo "::error title=Live Tier secrets missing::Repository secret(s)${missing} are not set. The Live Tier cannot judge answers without them; add them under Settings > Secrets and variables > Actions."
             exit 1

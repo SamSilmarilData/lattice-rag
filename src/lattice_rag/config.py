@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -26,18 +26,15 @@ DEFAULT_GUARDRAIL_THRESHOLD = 0.5
 # massive_context only (#48): a tie with 0.50 in the Live Tier keeps the per-route value
 DEFAULT_MASSIVE_CONTEXT_GUARDRAIL_THRESHOLD = 0.35
 
-# Model Pool defaults (ADR-0004). Free-tier quotas are per model, so the default pool
-# spreads load over two Groq models before Gemini. gemini-3.5-flash-lite rather than
-# gemini-3.8-flash: on 2026-10-27 3.8-flash returned 503 "high demand" on most free-tier
-# calls (and once hung 6.5 minutes) while flash-lite answered normally.
-DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
-DEFAULT_SECOND_GROQ_MODEL = "openai/gpt-oss-120b"
+# Model Pool defaults (ADR-0004), in cascade order. gemini-3.5-flash-lite leads because it
+# scored highest for faithfulness on the Gold Set; Groq is the backup because its free tier
+# allows 100 requests a day per model since 2026-12-14. Free quotas are per model, except
+# Cloudflare's 10,000 neurons a day, which all its models share.
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-# Reserves, used only when every member before them fails: each adds its own free daily quota.
-# Groq's is 100 requests per model since 2026-12-14; Cloudflare's is 10,000 neurons in all.
-RESERVE_CLOUDFLARE_MODEL = "@cf/openai/gpt-oss-120b"
-RESERVE_GROQ_MODEL = "openai/gpt-oss-20b"
-RESERVE_GEMINI_MODEL = "gemini-3.1-flash-lite"  # Google shuts it down on 2027-05-07
+DEFAULT_CLOUDFLARE_MODEL = "@cf/openai/gpt-oss-120b"
+SECOND_GEMINI_MODEL = "gemini-3.1-flash-lite"  # Google shuts it down on 2027-05-07
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+BACKUP_GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 # Gemini thinking value meaning "send no thinking config; use the model's own default"
 THINKING_NONE = "none"
 _THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
@@ -138,16 +135,14 @@ def _default_pool(
         else default_gemini_thinking(gemini_model)
     )
     candidates = (
-        ModelSpec(GenerationProvider.GROQ, groq_model),
-        ModelSpec(GenerationProvider.GROQ, DEFAULT_SECOND_GROQ_MODEL),
         ModelSpec(GenerationProvider.GEMINI, gemini_model, thinking),
-        ModelSpec(GenerationProvider.CLOUDFLARE, RESERVE_CLOUDFLARE_MODEL),
-        ModelSpec(GenerationProvider.GROQ, RESERVE_GROQ_MODEL),
+        ModelSpec(GenerationProvider.CLOUDFLARE, DEFAULT_CLOUDFLARE_MODEL),
         ModelSpec(
             GenerationProvider.GEMINI,
-            RESERVE_GEMINI_MODEL,
-            default_gemini_thinking(RESERVE_GEMINI_MODEL),
+            SECOND_GEMINI_MODEL,
+            default_gemini_thinking(SECOND_GEMINI_MODEL),
         ),
+        *(ModelSpec(GenerationProvider.GROQ, m) for m in (groq_model, *BACKUP_GROQ_MODELS)),
     )
     pool: list[ModelSpec] = []
     for spec in candidates:
@@ -191,11 +186,9 @@ class AppConfig:
     reranker_onnx_repo: str = "onnx-community/bge-reranker-v2-m3-ONNX"
     reranker_onnx_revision: str | None = DEFAULT_RERANKER_ONNX_REVISION
     # Model Pool (ADR-0004): every Route tries these members in order. LLM_POOL sets it;
-    # without it the pool is GROQ_MODEL, openai/gpt-oss-120b, GEMINI_MODEL, then the reserves.
-    llm_pool: tuple[ModelSpec, ...] = (
-        ModelSpec(GenerationProvider.GROQ, DEFAULT_GROQ_MODEL),
-        ModelSpec(GenerationProvider.GROQ, DEFAULT_SECOND_GROQ_MODEL),
-        ModelSpec(GenerationProvider.GEMINI, DEFAULT_GEMINI_MODEL),
+    # without it, GEMINI_MODEL and GROQ_MODEL pick the lead Gemini and Groq members.
+    llm_pool: tuple[ModelSpec, ...] = field(
+        default_factory=lambda: _default_pool(DEFAULT_GROQ_MODEL, DEFAULT_GEMINI_MODEL, None)
     )
     llm_max_tokens: int = DEFAULT_LLM_MAX_TOKENS
     llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
@@ -223,6 +216,18 @@ class AppConfig:
     eval_degraded_retry_delay: float = 5.0
     # True when the app booted without TYPESAFE_API_KEY and runs in degraded hermetic mode
     using_mock_keys: bool = False
+
+    def missing_credentials(self, provider: GenerationProvider) -> list[str]:
+        """The unset environment variables a Model Pool provider needs to answer."""
+        needed: dict[GenerationProvider, dict[str, object]] = {
+            GenerationProvider.GROQ: {"GROQ_API_KEY": self.groq_api_key},
+            GenerationProvider.GEMINI: {"GEMINI_API_KEY": self.gemini_api_key},
+            GenerationProvider.CLOUDFLARE: {
+                "CLOUDFLARE_API_TOKEN": self.cloudflare_api_token,
+                "CLOUDFLARE_ACCOUNT_ID": self.cloudflare_account_id,
+            },
+        }
+        return [name for name, value in needed[provider].items() if not value]
 
     def __post_init__(self) -> None:
         """Validate config after initialization."""

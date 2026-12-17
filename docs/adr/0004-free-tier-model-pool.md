@@ -27,7 +27,24 @@ A Live Tier run may judge answers from several models. Compare runs only when th
 
 On 2026-12-14 Groq cut its free tier to 10 requests a minute and 100 a day for each model. Token limits stay at 8k a minute and 200k a day. The `x-ratelimit-limit-requests` header and Groq's rate-limit page both show it. Requests refill continuously, one every 14 min 24 s. So requests, not tokens, are now the limit: an eval pass over the 80 generated queries uses 80 of one model's 100 requests.
 
-**The default pool gains three reserves at the end**: Cloudflare's `@cf/openai/gpt-oss-120b` (#108), `openai/gpt-oss-20b` and `gemini-3.1-flash-lite`. Each has its own quota. Cloudflare comes first because it runs the larger model. They are reached only when the first three members fail, so they replace answers that would have been degraded and leave every other answer alone. On six Gold Set queries with the Gold Passages as evidence, all three answered correctly and declined the unanswerable ones; one `gemini-3.1-flash-lite` call returned a 503. Google shuts that model down on 2027-05-07.
+**Groq is now the backup.** The default pool is, in order:
+
+1. `gemini-3.5-flash-lite` (`GEMINI_MODEL`)
+2. Cloudflare's `@cf/openai/gpt-oss-120b` (#108)
+3. `gemini-3.1-flash-lite`, which Google shuts down on 2027-05-07
+4. Groq: `qwen/qwen3.8-27b` (`GROQ_MODEL`), `openai/gpt-oss-120b`, then `openai/gpt-oss-20b`
+
+The first two were each run alone over Gold Set 3.0.0 on 2026-12-17 (one Live Tier run each, 80 generated answers, no failures):
+
+| | Faithfulness | Context precision | Answer relevance | Answer correctness | Run |
+|---|---|---|---|---|---|
+| `gemini-3.5-flash-lite` | **0.914** | 0.723 | 0.826 | 0.755 | 10 min |
+| Cloudflare `gpt-oss-120b` | 0.766 | 0.740 | **0.850** | 0.746 | 12 min |
+| Difference, with 2 standard errors | 0.148 ± 0.049 | 0.017 ± 0.016 | 0.025 ± 0.023 | 0.009 ± 0.029 | |
+
+Gemini leads because the faithfulness gap is large and the others are small. `gemini-3.1-flash-lite` and `gpt-oss-20b` were only checked on six queries each.
+
+A third run, on Groq's `qwen3.8-27b` alone, was stopped: 5 of its first 20 calls were refused at 10 requests a minute. So there is no score for it on the current code, and Groq is the backup because of its limits, not because its answers were measured as worse. The baseline in `eval_baseline.json` was answered by Groq models and an older judge question, so it needs re-measuring on this pool (#49).
 
 Other providers, from their own documentation on 2026-12-17:
 
@@ -35,7 +52,7 @@ Other providers, from their own documentation on 2026-12-17:
 |---|---|---|
 | Cloudflare Workers AI | 10,000 neurons a day, 300 requests a minute | **In the pool (#108).** Hosts both of our Groq models. Measured on six Gold Set queries with five Chunks each: 40 neurons an answer on `gpt-oss-120b` (about 250 a day) and 103 on `qwen3.8-27b` (about 97 a day). The allowance is shared by all its models |
 | OpenRouter `:free` models | 50 requests a day, or 1,000 once 10 credits have ever been bought | Second choice. The model list changes often and has neither of our Groq models |
-| Gemini API | Per project and model; Google shows the numbers only in AI Studio | In use. `gemini-3.8-flash` and the Gemma 4 models returned 503 when probed |
+| Gemini API | Per project and model; Google shows the numbers only in AI Studio | **Leads the pool.** 80 answers in one run without a refusal. `gemini-3.8-flash` and the Gemma 4 models returned 503 when probed |
 | SambaNova | 20 requests a day per model | Too small |
 | Cerebras | None. One-time $5 trial credit for 30 days, needs a card | Not a free tier, though it hosts `qwen-3.8-27b` with no daily cap |
 | Mistral | None. API calls return 402 without a paid plan or credits | Ruled out |
@@ -45,4 +62,4 @@ A local model was not tested. An 8 GB Mac fits about 4B parameters, and the 2 Gi
 
 For scale, Groq's paid tier would cost about $0.11 per `qwen3.8-27b` eval pass, or $0.03 on `gpt-oss-120b` (same token estimate). This ADR still holds to free tiers; spending money is the maintainer's decision.
 
-The same model on another host is not assumed to answer the same, so the Live Tier's pinned model (#74) stays on Groq unless the difference is measured. Cloudflare returns a model's reasoning in its own field and counts it against the token budget; the adapter drops it and treats a reply without answer text as a failure.
+The same model on another host is not assumed to answer the same, so an eval run should name one member and not mix hosts. The model to pin (#74) is the first pool member, which is now `gemini-3.5-flash-lite`. Cloudflare returns a model's reasoning in its own field and counts it against the token budget; the adapter drops it and treats a reply without answer text as a failure.

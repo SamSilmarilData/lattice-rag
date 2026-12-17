@@ -32,7 +32,7 @@ lattice-rag query "..." [--stream]
 lattice-rag ingest path/to/doc.txt [--replace]      # --replace swaps an existing doc_id atomically
 lattice-rag benchmark --iterations 5 --warmup 2 --sla-check   # retrieval only; --live for full pipeline
 lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure, lists what moved since the last measurement
-lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json [--output run.json]   # Live Tier; needs TYPESAFE + GROQ keys
+lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json [--output run.json]   # Live Tier; needs TYPESAFE + the first pool member's key
 lattice-rag measure-baseline r1.json r2.json r3.json # re-derive baseline means + max_regression_delta from 3 Live Tier reports
 scripts/check_image.sh                               # build and boot the production image with Apple's `container`; there is no Docker on the dev Mac
 

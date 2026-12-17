@@ -533,17 +533,11 @@ def run_eval(
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode
 
-    # Without the judge key nothing can be scored; without Groq every answer would come
-    # from the fallback, so the run would measure the wrong system. Either is a failure.
+    # Without the judge key nothing can be scored; without the first pool member's credentials
+    # the backups would answer, so the run would measure the wrong model. Either is a failure.
     keys = load_config(require_typesafe=False)
-    missing = [
-        name
-        for name, value in (
-            ("TYPESAFE_API_KEY", keys.typesafe_api_key),
-            ("GROQ_API_KEY", keys.groq_api_key),
-        )
-        if not value
-    ]
+    missing = [] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"]
+    missing += keys.missing_credentials(keys.llm_pool[0].provider)
     if missing:
         raise click.ClickException(
             f"The Live Tier needs {', '.join(missing)}; set it in the environment or .env "

@@ -67,7 +67,7 @@ interface QueryResponse {
   degraded: boolean;               // True only if no Model Pool member answered (FAQ / offline message); never cached
   lowGrounding: boolean;           // True if no retrieved chunk passed the relevance guardrail
   unverified: boolean;             // True if routing, the guardrail or cache verification could not run (Unverified Answer); never cached
-  provider: "groq" | "gemini" | "redis_faq" | "offline" | null;  // Who answered; null for chitchat and cache hits
+  provider: "groq" | "gemini" | "cloudflare" | "redis_faq" | "offline" | null;  // Who answered; null for chitchat and cache hits
   model: string | null;            // Model Pool member's model (e.g. "openai/gpt-oss-120b"); null for the FAQ, chitchat, cache hits
 }
 ```
@@ -170,7 +170,7 @@ interface EvalQueryResult {
   error: "pipeline_error" | "judge_error" | "provider_degraded" | null;
   // Provider that generated the answer; null when nothing was generated
   // (pipeline error, chitchat, cache hit)
-  provider: "groq" | "gemini" | "redis_faq" | "offline" | null;
+  provider: "groq" | "gemini" | "cloudflare" | "redis_faq" | "offline" | null;
   model: string | null;              // Model Pool member's model; null for the FAQ or no generation
   chosenRoute: Route | null;         // Route the pipeline took; null on a pipeline error
   routeVerified: boolean;            // false when chosenRoute is the System 1 fallback (Jev could not route)
