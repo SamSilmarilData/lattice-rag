@@ -63,3 +63,14 @@ A local model was not tested. An 8 GB Mac fits about 4B parameters, and the 2 Gi
 For scale, Groq's paid tier would cost about $0.11 per `qwen3.8-27b` eval pass, or $0.03 on `gpt-oss-120b` (same token estimate). This ADR still holds to free tiers; spending money is the maintainer's decision.
 
 The same model on another host is not assumed to answer the same, so an eval run should name one member and not mix hosts. The model to pin (#74) is the first pool member, which is now `gemini-3.5-flash-lite`. Cloudflare returns a model's reasoning in its own field and counts it against the token budget; the adapter drops it and treats a reply without answer text as a failure.
+
+## Amendment (2026-12-18): evals use one pinned model
+
+Planned in #71 and #74, not built; ADR-0007 has the reasons. Production is unchanged: the pool, its order and its fallback stay as above.
+
+- **An eval run will use only the Pinned Eval Model**, the one its baseline names, and ignore `LLM_POOL`. If the baseline names none, that is the first pool member, now `gemini-3.5-flash-lite`.
+- **A rate-limited eval call will wait for that model** instead of moving to the next member. This ADR rejects waiting for production because a user is kept waiting; in an eval, moving on changes what is measured. A daily limit stops the run as incomplete.
+- **Later members are no longer judged routinely.** This narrows "judged by the Live Tier" above: their answers are still normal answers to users, but their quality is measured only when one is run as its own Experiment Arm, which should happen when the pool changes.
+- **A run's Model Mix will hold one model**, so "compare runs only when their Model Mix is similar" becomes "only when their pinned model is the same".
+
+Eval Jobs over the HTTP API keep the production pool. The Live Tier stays advisory (ADR-0002).
