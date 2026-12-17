@@ -10,7 +10,7 @@ This guide provides operational guidance for deploying, maintaining, monitoring,
 - **Rust ASGI Server**: Granian running HTTP/1.1 and SSE streaming.
 - **Web Framework**: Litestar 2.24+ with `msgspec` DTOs.
 - **Embedded Database**: LatticeDB 0.15+ (in-process SQLite-based property graph + HNSW + BM25).
-- **Embedded ML Inferences**: FastEmbed (`bge-small-en-v1.5`), GLiNER (`gliner-2.5-decide`), and INT8 ONNX Cross-Encoder (`bge-reranker-v2-m3`).
+- **Embedded ML Inferences**: FastEmbed (`bge-small-en-v1.5`), INT8 ONNX GLiNER (`gliner_small-v2.1`), and INT8 ONNX Cross-Encoder (`bge-reranker-v2-m3`).
 - **Orchestration**: a single pipeline core behind the buffered `run()` and streaming `stream_query()` entry points, with TypeSafe AI front-door decision triage and context guardrailing.
 
 ### 1.1 Single-Container Production Deployment Topology
@@ -225,7 +225,7 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
 | multihop (15) | 0.6778 / 0.7667 | 0.7111 / 0.7667 | 0.6778 / 0.7667 | 0.67 / 0.76 |
 | long_context (10) | 0.4544 / 0.5478 | 0.4544 / 0.5908 | 0.4544 / 0.6075 | 0.45 / 0.54 |
 
-Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest Cases are `paraphrase` and `ambiguity` (recall about 0.36). To re-measure, run `lattice-rag hermetic --output` locally and read the per-query table from the `hermetic-tier` job log on at least one AVX2 and one VNNI runner (re-run the job until both classes have appeared), then take the lowest value per group. A floor that proves flaky is re-measured and the reason recorded, not padded with slack.
+Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest Cases are `paraphrase` and `ambiguity` (recall about 0.36). Each run ends by listing every metric that differs from the `measured` value for its CPU's Kernel Class; that list is advisory and never fails the gate. To re-measure, run `lattice-rag hermetic --output` locally and read the per-query table from the `hermetic-tier` job log on at least one AVX2 and one VNNI runner (re-run the job until both classes have appeared), then take the lowest value per group. A floor that proves flaky is re-measured and the reason recorded, not padded with slack.
 
 **Gold Set provenance.** Before 3.0.0 the corpus was assembled arbitrarily: five short hand-written Documents (10 Chunks) chosen for convenience, not drawn from any defined source or sized to make retrieval rank. It was imperfect: Hermetic recall was 1.0 on every Slice, some reference answers claimed behaviour the code does not have, and several `expected_entities` never appeared in it. Numbers measured on it (the 2026-10-25 audit, the #38 checkpoint's 92.6% Route Accuracy) are not comparable with 3.0.0 results. Gold Set 3.0.0 adds the repo's six long-form docs, split into Documents and snapshotted into the file (47 Documents, 169 Chunks), but it keeps the five original Documents, so some of that arbitrariness carries over. Treat the corpus as a test fixture, not a sample of real traffic.
 
@@ -311,4 +311,4 @@ Result (2026-10-27, Model Pool, `long_context` Slice, 10 queries, 0 errors; fait
 
 The kept configuration of #47 and #48 is the `AppConfig` default, which `app.py` `lifespan()` and `cli.py` `_build_harness()` both read, and is recorded in `.env.example`. An arm overrides it through the environment.
 
-Container images are built by Cloud Run from source at deploy time (`scripts/deploy_cloud_run.sh`); there is no registry publishing step in CI.
+Container images are built by Cloud Run from source at deploy time (`scripts/deploy_cloud_run.sh`); CI neither builds nor publishes them. Run `scripts/check_image.sh` on a Mac before deploying a change to the `Dockerfile` or the dependencies: it builds the image with Apple's `container`, checks its dependency versions against `pyproject.toml`, and boots the server.

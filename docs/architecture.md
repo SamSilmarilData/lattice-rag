@@ -13,7 +13,7 @@ Traditional RAG and GraphRAG architectures introduce severe performance and cost
 
 `lattice-rag` adopts an **in-process, single-binary architecture**:
 1. All graph nodes, edges, HNSW vector indices, and BM25 inverted indices reside inside a **single local file** (`data/lattice_rag.db`) managed by **LatticeDB**.
-2. All embeddings and entity extractions run locally on **CPU** using quantized ONNX models via **FastEmbed** and **GLiNER2.5-Decide**.
+2. All embeddings and entity extractions run locally on **CPU** using quantized ONNX models via **FastEmbed** and **GLiNER** (`gliner_small-v2.1`).
 3. Small, calibrated "System One" decision models (**TypeSafe AI Jev**) act as front-door traffic controllers and context guardrails, reducing token expenditures.
 
 ---

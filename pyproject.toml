@@ -28,9 +28,10 @@ dependencies = [
     # lift one at a time and re-measure (#60).
     "latticedb>=0.15.0,<0.16",
     "fastembed>=0.8.0,<0.9",
-    "gliner>=0.2.29",
-    "gliner2>=2.0.0",
-    "peft>=0.21.0",
+    # Run the INT8 ONNX reranker and GLiNER directly; fastembed brings these in too
+    "onnxruntime>=1.20.0",
+    "huggingface_hub>=0.30",
+    "tokenizers>=0.21",
 
     # --- Routing & Decision ---
     "typesafe-sdk>=0.7.2",
@@ -59,7 +60,6 @@ dependencies = [
     "filelock>=4.3.0",
     "pyasn1>=0.6.5",
     "certifi>=2026.10.18",
-    "setuptools>=84.1.0",
 ]
 
 [project.optional-dependencies]
@@ -91,7 +91,6 @@ markers = [
     "security: Secret masking and leakage tests",
 ]
 filterwarnings = [
-    "ignore::FutureWarning:torch.jit.*",
     "ignore::UserWarning:huggingface_hub.*",
 ]
 
@@ -114,8 +113,6 @@ warn_unused_configs = true
 
 [[tool.mypy.overrides]]
 module = [
-    "gliner.*",
-    "gliner2.*",
     "onnxruntime.*",
     "fastembed.*",
     "fakeredis.*",

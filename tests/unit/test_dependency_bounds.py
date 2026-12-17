@@ -39,7 +39,6 @@ VULNERABLE_RELEASES = {
     "filelock": "4.0.11",
     "pyasn1": "0.6.4",
     "certifi": "2026.7.22",
-    "setuptools": "84.0.0",
 }
 
 
