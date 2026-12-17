@@ -121,9 +121,9 @@ class ResilientSynthesizer:
     each adapter's configured default. Any member's answer is a normal answer, attributed
     by provider and model; only the FAQ/offline fallback (or a stream cut off mid-answer)
     is degraded. A member that finishes without answer text (a blank answer, or a stream
-    ending before its first token) has failed, so the next member is tried. Adapters record
-    a length stop on a :class:`ProviderOutcome`; this class emits the single
-    ``generation_truncated`` log.
+    that sends only whitespace or nothing) has failed, so the next member is tried.
+    Adapters record a length stop on a :class:`ProviderOutcome`; this class emits the
+    single ``generation_truncated`` log.
 
     The buffered and streaming paths record a member's outcomes on that member's breaker,
     so repeated failures in either path open it and later requests skip that member.
@@ -241,6 +241,9 @@ class ResilientSynthesizer:
 
         for member in self.pool:
             emitted = False
+            # Whitespace before the first answer text is held back, so a member that only
+            # sends whitespace can still fall through, as a blank buffered answer does
+            held = ""
             attempt = ProviderOutcome()
             try:
                 with self._breakers[member.label].calling():
@@ -251,8 +254,12 @@ class ResilientSynthesizer:
                         max_tokens=max_tokens,
                         outcome=attempt,
                     ):
+                        if not emitted and not tok.strip():
+                            held += tok
+                            continue
                         emitted = True
-                        yield tok
+                        yield held + tok
+                        held = ""
                     if not emitted:
                         raise NoAnswerTextError()
                 if attempt.truncated:

@@ -273,6 +273,79 @@ async def test_a_blocked_gemini_prompt_falls_through_on_both_paths():
     assert outcome.usage_by_model["gemini:g"] == spent
 
 
+async def test_a_stream_of_only_whitespace_falls_through_like_a_blank_answer():
+    """Whitespace is held back until answer text arrives, so it is never sent alone."""
+
+    async def whitespace(q, c, g=None, **_kw):
+        for tok in (" ", "\n", "  "):
+            yield tok
+
+    first = MagicMock()
+    first.stream = whitespace
+    second = FakeModel("Streamed by the second member.")
+    synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", first), (GROQ, "b", second)))
+
+    outcome = StreamOutcome()
+    assert await _drain(synth, outcome) == "Streamed by the second member. "
+    assert (outcome.model, outcome.degraded) == ("b", False)
+
+
+async def test_leading_whitespace_is_kept_once_answer_text_arrives():
+    async def leading(q, c, g=None, **_kw):
+        for tok in ("\n", " ", "Answer."):
+            yield tok
+
+    first = MagicMock()
+    first.stream = leading
+    synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", first)))
+
+    outcome = StreamOutcome()
+    assert await _drain(synth, outcome) == "\n Answer."
+    assert (outcome.model, outcome.degraded) == ("g", False)
+
+
+async def test_a_member_with_no_answer_text_counts_against_its_breaker_on_both_paths():
+    for path in ("buffered", "stream"):
+        first = FakeModel("")
+        second = FakeModel("Answer from the second member.")
+        synth = ResilientSynthesizer(
+            pool=_pool((GEMINI, "g", first), (GROQ, "b", second)), fail_max=2
+        )
+        for _ in range(3):
+            if path == "buffered":
+                await synth.synthesize("q", [])
+            else:
+                await _drain(synth, StreamOutcome())
+
+        assert synth.circuit_states["gemini:g"] == "open", path
+        # The open breaker skips the member on the third request
+        assert first.calls == 2, path
+
+
+async def test_a_failed_members_usage_is_not_billed_to_the_next_member():
+    class Silent:
+        """Answers without recording usage or a length stop."""
+
+        async def synthesize(self, *_a, **_kw):
+            return "Answer."
+
+        async def stream(self, *_a, **_kw):
+            yield "Answer."
+
+    spent = TokenUsage(prompt=120, total=120)
+    first = FakeModel("", usage=spent)
+    synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", first), (GROQ, "b", Silent())))
+
+    res = await synth.synthesize("q", [])
+    assert res.usage_by_model == {"gemini:g": spent}
+    assert res.truncated is False
+
+    outcome = StreamOutcome()
+    await _drain(synth, outcome)
+    assert outcome.usage_by_model == {"gemini:g": spent}
+    assert outcome.truncated is False
+
+
 async def test_a_stream_failing_after_its_first_token_does_not_cascade():
     async def partial(q, c, g=None, **_kw):
         yield "Partial "
