@@ -140,6 +140,7 @@ interface HealthResponse {
   typesafeConfigured: boolean;
   groqConfigured: boolean;
   geminiConfigured: boolean;
+  cloudflareConfigured: boolean;
 }
 ```
 

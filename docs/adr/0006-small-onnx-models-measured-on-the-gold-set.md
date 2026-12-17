@@ -17,6 +17,8 @@ So every local model now runs on ONNX Runtime, through `onnx_model.py` or FastEm
 
 The score cutoff is 0.2, not GLiNER's usual 0.5. INT8 lowers the scores, not the ranking: at equal numbers of mentions INT8 finds about as many expected entities as FP32. The cutoff was chosen on the same 52 entities, so 32 is an optimistic estimate.
 
+**Torch stays out.** A model with a working ONNX version runs on ONNX Runtime. Torch may come back only for a model that we want, that beats the alternatives on our own data, and that has no working ONNX version. That is decided for the model at hand, not in advance.
+
 ## Other models measured (2026-12-17)
 
 Hermetic Tier, ARM, recall / MRR. Floors are 0.67 / 0.66 overall and 0.54 MRR on `long_context`. With 66 scored queries, differences of one or two queries are noise.

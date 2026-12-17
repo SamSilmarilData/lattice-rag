@@ -33,6 +33,11 @@ DEFAULT_MASSIVE_CONTEXT_GUARDRAIL_THRESHOLD = 0.35
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_SECOND_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+# Reserves, used only when every member before them fails: each adds its own free daily quota.
+# Groq's is 100 requests per model since 2026-12-14; Cloudflare's is 10,000 neurons in all.
+RESERVE_CLOUDFLARE_MODEL = "@cf/openai/gpt-oss-120b"
+RESERVE_GROQ_MODEL = "openai/gpt-oss-20b"
+RESERVE_GEMINI_MODEL = "gemini-3.1-flash-lite"  # Google shuts it down on 2027-05-07
 # Gemini thinking value meaning "send no thinking config; use the model's own default"
 THINKING_NONE = "none"
 _THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
@@ -94,9 +99,12 @@ def _parse_pool(raw: str) -> tuple[ModelSpec, ...]:
     for part in _split_csv(raw):
         provider_raw, sep, rest = part.partition(":")
         provider_raw = provider_raw.strip().lower()
-        model, at, thinking_raw = rest.strip().partition("@")
-        model = model.strip()
-        if not sep or not model:
+        rest = rest.strip()
+        # Cloudflare model names begin with "@" (@cf/<vendor>/<model>)
+        lead = "@" if provider_raw == GenerationProvider.CLOUDFLARE and rest[:1] == "@" else ""
+        model, at, thinking_raw = rest.removeprefix(lead).partition("@")
+        model = lead + model.strip()
+        if not sep or model == lead:
             raise ValueError(f"Invalid LLM_POOL member {part!r}: use provider:model.")
         pool_providers = GenerationProvider.pool_providers()
         provider = next((p for p in pool_providers if p == provider_raw), None)
@@ -133,6 +141,13 @@ def _default_pool(
         ModelSpec(GenerationProvider.GROQ, groq_model),
         ModelSpec(GenerationProvider.GROQ, DEFAULT_SECOND_GROQ_MODEL),
         ModelSpec(GenerationProvider.GEMINI, gemini_model, thinking),
+        ModelSpec(GenerationProvider.CLOUDFLARE, RESERVE_CLOUDFLARE_MODEL),
+        ModelSpec(GenerationProvider.GROQ, RESERVE_GROQ_MODEL),
+        ModelSpec(
+            GenerationProvider.GEMINI,
+            RESERVE_GEMINI_MODEL,
+            default_gemini_thinking(RESERVE_GEMINI_MODEL),
+        ),
     )
     pool: list[ModelSpec] = []
     for spec in candidates:
@@ -162,6 +177,8 @@ class AppConfig:
     typesafe_api_key: SecretStr
     groq_api_key: SecretStr
     gemini_api_key: SecretStr
+    cloudflare_api_token: SecretStr = SecretStr("")
+    cloudflare_account_id: str = ""
     admin_api_key: SecretStr = SecretStr("")
     redis_url: str = "embedded"
     latticedb_path: Path = Path("data/lattice_rag.db")
@@ -174,7 +191,7 @@ class AppConfig:
     reranker_onnx_repo: str = "onnx-community/bge-reranker-v2-m3-ONNX"
     reranker_onnx_revision: str | None = DEFAULT_RERANKER_ONNX_REVISION
     # Model Pool (ADR-0004): every Route tries these members in order. LLM_POOL sets it;
-    # without it the pool is GROQ_MODEL, openai/gpt-oss-120b, then GEMINI_MODEL.
+    # without it the pool is GROQ_MODEL, openai/gpt-oss-120b, GEMINI_MODEL, then the reserves.
     llm_pool: tuple[ModelSpec, ...] = (
         ModelSpec(GenerationProvider.GROQ, DEFAULT_GROQ_MODEL),
         ModelSpec(GenerationProvider.GROQ, DEFAULT_SECOND_GROQ_MODEL),
@@ -276,6 +293,8 @@ def load_config(require_typesafe: bool = True) -> AppConfig:
         typesafe_api_key=SecretStr(typesafe_key),
         groq_api_key=SecretStr(os.environ.get("GROQ_API_KEY", "")),
         gemini_api_key=SecretStr(os.environ.get("GEMINI_API_KEY", "")),
+        cloudflare_api_token=SecretStr(os.environ.get("CLOUDFLARE_API_TOKEN", "")),
+        cloudflare_account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID", ""),
         admin_api_key=SecretStr(os.environ.get("ADMIN_API_KEY", "")),
         redis_url=os.environ.get("REDIS_URL", "embedded"),
         latticedb_path=Path(os.environ.get("LATTICEDB_PATH", "data/lattice_rag.db")),

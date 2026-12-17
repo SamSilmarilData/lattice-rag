@@ -35,6 +35,7 @@ class HealthController(Controller):
         typesafe_ok = bool(config.typesafe_api_key) and not config.using_mock_keys
         groq_ok = bool(config.groq_api_key)
         gemini_ok = bool(config.gemini_api_key)
+        cloudflare_ok = bool(config.cloudflare_api_token and config.cloudflare_account_id)
 
         overall_status = "healthy" if (latticedb_ok and redis_ok and typesafe_ok) else "degraded"
 
@@ -45,4 +46,5 @@ class HealthController(Controller):
             typesafe_configured=typesafe_ok,
             groq_configured=groq_ok,
             gemini_configured=gemini_ok,
+            cloudflare_configured=cloudflare_ok,
         )

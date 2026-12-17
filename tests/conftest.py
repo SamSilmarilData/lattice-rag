@@ -12,6 +12,8 @@ load_dotenv()
 os.environ.setdefault("TYPESAFE_API_KEY", "mock-typesafe-key-for-hermetic-unit-tests")
 os.environ.setdefault("GROQ_API_KEY", "mock-groq-key-for-hermetic-unit-tests")
 os.environ.setdefault("GEMINI_API_KEY", "mock-gemini-key-for-hermetic-unit-tests")
+os.environ.setdefault("CLOUDFLARE_API_TOKEN", "mock-cloudflare-token-for-hermetic-unit-tests")
+os.environ.setdefault("CLOUDFLARE_ACCOUNT_ID", "mock-cloudflare-account")
 
 
 @pytest.fixture(autouse=True)

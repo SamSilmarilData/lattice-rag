@@ -42,9 +42,9 @@ $$\text{Free Queries} = \frac{360,000 \text{ GiB-seconds}}{2 \text{ GiB} \times 
    gcloud config set project YOUR_PROJECT_ID
    ```
 
-2. **Store the API keys in Secret Manager** (once per project). The deploy script refuses to run until all four exist, and keys are never passed as plain environment variables or baked into the image:
+2. **Store the API keys in Secret Manager** (once per project). The deploy script refuses to run until all six exist, and keys are never passed as plain environment variables or baked into the image:
    ```bash
-   for name in TYPESAFE_API_KEY GROQ_API_KEY GEMINI_API_KEY ADMIN_API_KEY; do
+   for name in TYPESAFE_API_KEY GROQ_API_KEY GEMINI_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID ADMIN_API_KEY; do
      read -rsp "$name: " value && echo
      printf '%s' "$value" | gcloud secrets create "$name" --data-file=-
    done

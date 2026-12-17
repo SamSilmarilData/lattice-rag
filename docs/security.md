@@ -49,7 +49,7 @@ lattice-rag setup-keys
 
 **What it does:**
 1. Reads `apikeys.md` if present.
-2. Extracts recognized keys (`TYPESAFE_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `ADMIN_API_KEY`, `REDIS_URL`).
+2. Extracts recognized keys (`TYPESAFE_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `ADMIN_API_KEY`, `REDIS_URL`).
 3. Appends the ones `.env` does not already define. `.env` is created with `0600` permissions from the start (`os.open(..., 0o600)`), not chmod-ed after the write.
 4. Deletes `apikeys.md`. If no recognizable key was found, `apikeys.md` is left untouched so nothing is lost.
 
