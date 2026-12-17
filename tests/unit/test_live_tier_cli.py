@@ -43,6 +43,7 @@ def mocked_live_eval(monkeypatch):
     runner.run_evaluation = AsyncMock(return_value=_report())
     monkeypatch.setattr("lattice_rag.eval.EvalRunner", lambda **_: runner)
     monkeypatch.setenv("TYPESAFE_API_KEY", "mock-typesafe")
+    monkeypatch.setenv("LLM_POOL", "groq:some-model,gemini:other-model")
     monkeypatch.setenv("GROQ_API_KEY", "mock-groq")
     return runner
 
@@ -79,6 +80,35 @@ def test_eval_without_a_live_key_fails_and_names_it(mocked_live_eval, monkeypatc
     assert result.exit_code != 0
     assert missing in result.output
     mocked_live_eval.run_evaluation.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("pool", "missing"),
+    [
+        ("gemini:m,groq:m", "GEMINI_API_KEY"),
+        ("cloudflare:@cf/v/m,groq:m", "CLOUDFLARE_API_TOKEN"),
+        ("cloudflare:@cf/v/m,groq:m", "CLOUDFLARE_ACCOUNT_ID"),
+    ],
+)
+def test_eval_needs_the_credentials_of_the_first_pool_member(
+    mocked_live_eval, monkeypatch, pool, missing
+):
+    """The first member is the model a run measures; without it the backups would answer."""
+    monkeypatch.setenv("LLM_POOL", pool)
+    monkeypatch.setenv(missing, "")
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert result.exit_code != 0
+    assert missing in result.output
+    mocked_live_eval.run_evaluation.assert_not_called()
+
+
+def test_eval_runs_without_the_credentials_of_a_backup_member(mocked_live_eval, monkeypatch):
+    monkeypatch.setenv("LLM_POOL", "gemini:m,groq:m")
+    monkeypatch.setenv("GROQ_API_KEY", "")
+
+    assert CliRunner().invoke(cli.main, ["eval"]).exit_code == 0
 
 
 # --- Baseline measurement from repeated Live Tier runs ---------------------------------

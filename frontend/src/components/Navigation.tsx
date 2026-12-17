@@ -37,6 +37,12 @@ export const Navigation: React.FC<NavigationProps> = ({
     return () => clearInterval(interval);
   }, []);
 
+  const llmProviders = [
+    health?.geminiConfigured && 'Gemini',
+    health?.cloudflareConfigured && 'Cloudflare',
+    health?.groqConfigured && 'Groq',
+  ].filter(Boolean);
+
   return (
     <header className="border-b border-border bg-card/80 backdrop-blur px-6 py-3 sticky top-0 z-40">
       <div className="max-w-7xl mx-auto flex items-center justify-between">
@@ -110,9 +116,12 @@ export const Navigation: React.FC<NavigationProps> = ({
 
             <span className="text-gray-600">|</span>
 
-            <div className="flex items-center space-x-1" title="Groq Llama-3.3-70B Synthesizer">
-              <span className="text-orange-400 font-mono text-[10px]">Groq</span>
-              {health?.groqConfigured ? (
+            <div
+              className="flex items-center space-x-1"
+              title={`Model Pool providers with credentials: ${llmProviders.join(', ') || 'none'}`}
+            >
+              <span className="text-orange-400 font-mono text-[10px]">LLM</span>
+              {llmProviders.length > 0 ? (
                 <CheckCircle2 className="w-3 h-3 text-emerald-400" />
               ) : (
                 <AlertCircle className="w-3 h-3 text-amber-500" />

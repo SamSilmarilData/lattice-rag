@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 350" role="img" aria-labelledby="d1-light-title d1-light-desc" id="d1-architecture-hero-light-root">
         <title id="d1-light-title">Lattice RAG Zero-Cost Single-Binary Architecture (Light Mode)</title>
-        <desc id="d1-light-desc">High-level architecture showing Litestar Granian Rust ASGI, TypeSafe AI Jev router, LatticeDB in-process graph engine, FastEmbed ONNX workers, and GroqCloud streaming output in high-contrast light mode.</desc>
+        <desc id="d1-light-desc">High-level architecture showing Litestar Granian Rust ASGI, TypeSafe AI Jev router, LatticeDB in-process graph engine, FastEmbed ONNX workers, and Model Pool streaming output in high-contrast light mode.</desc>
         <defs>
       <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
       #d1-architecture-hero-light-root { --color-paper:        #f8fafc;
@@ -133,8 +133,8 @@
         <rect x="896" y="120" width="164" height="68" rx="6" fill="#ffffff" stroke="#090d16" stroke-width="1" />
         <rect x="906" y="128" width="64" height="13" rx="2" fill="#090d16" fill-opacity="0.06" />
         <text x="910" y="138" font-family="'Geist Mono', monospace" font-size="7" font-weight="500" fill="#475569" letter-spacing="0.14em">SYNTHESIS</text>
-        <text x="906" y="156" font-family="'Inter', sans-serif" font-size="12" font-weight="600" fill="#090d16">GroqCloud Engine</text>
-        <text x="906" y="171" font-family="'Geist Mono', monospace" font-size="9" fill="#475569">Llama 3.3 / DeepSeek</text>
+        <text x="906" y="156" font-family="'Inter', sans-serif" font-size="12" font-weight="600" fill="#090d16">Model Pool</text>
+        <text x="906" y="171" font-family="'Geist Mono', monospace" font-size="9" fill="#475569">Gemini, then others</text>
         <text x="990" y="138" font-family="'Geist Mono', monospace" font-size="7" fill="#047857">200+ T/S</text>
 
         <!-- ========================================== -->

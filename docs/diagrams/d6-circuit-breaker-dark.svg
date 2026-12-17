@@ -152,24 +152,24 @@
 
 <g id="d6-dark-node-m1" filter="url(#d6-circuit-breaker-dark-d6-dark-shadow)">
   <rect x="360" y="245" width="260" height="60" rx="8" fill="#111827" stroke="#22d3ee" stroke-width="2"/>
-  <rect x="374" y="253" width="64" height="18" rx="2" fill="#22d3ee" fill-opacity="0.15"/>
-  <text x="406" y="266" fill="#22d3ee" font-family="'Geist Mono', monospace" font-size="9" font-weight="700" text-anchor="middle">1 · GROQ</text>
-  <text x="448" y="266" fill="#f1f5f9" font-family="'Inter', sans-serif" font-size="12.5" font-weight="600">qwen/qwen3.8-27b</text>
-  <text x="374" y="291" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">GROQ_MODEL</text>
+  <rect x="374" y="253" width="72" height="18" rx="2" fill="#22d3ee" fill-opacity="0.15"/>
+  <text x="410" y="266" fill="#22d3ee" font-family="'Geist Mono', monospace" font-size="9" font-weight="700" text-anchor="middle">1 · GEMINI</text>
+  <text x="456" y="266" fill="#f1f5f9" font-family="'Inter', sans-serif" font-size="12.5" font-weight="600">gemini-3.5-flash-lite</text>
+  <text x="374" y="291" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">GEMINI_MODEL</text>
 </g>
 <g id="d6-dark-node-m2" filter="url(#d6-circuit-breaker-dark-d6-dark-shadow)">
   <rect x="360" y="341" width="260" height="60" rx="8" fill="#111827" stroke="#1f2937" stroke-width="1.5"/>
-  <rect x="374" y="349" width="64" height="18" rx="2" fill="#1f2937"/>
-  <text x="406" y="362" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9" font-weight="700" text-anchor="middle">2 · GROQ</text>
-  <text x="448" y="362" fill="#f1f5f9" font-family="'Inter', sans-serif" font-size="12.5" font-weight="600">openai/gpt-oss-120b</text>
-  <text x="374" y="387" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">own breaker · own free quota</text>
+  <rect x="374" y="349" width="90" height="18" rx="2" fill="#1f2937"/>
+  <text x="419" y="362" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9" font-weight="700" text-anchor="middle">2 · CLOUDFLARE</text>
+  <text x="474" y="362" fill="#f1f5f9" font-family="'Inter', sans-serif" font-size="12.5" font-weight="600">openai/gpt-oss-120b</text>
+  <text x="374" y="387" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">then gemini-3.1-flash-lite</text>
 </g>
 <g id="d6-dark-node-m3" filter="url(#d6-circuit-breaker-dark-d6-dark-shadow)">
   <rect x="360" y="437" width="260" height="60" rx="8" fill="#111827" stroke="#1f2937" stroke-width="1.5"/>
-  <rect x="374" y="445" width="72" height="18" rx="2" fill="#1f2937"/>
-  <text x="410" y="458" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9" font-weight="700" text-anchor="middle">3 · GEMINI</text>
-  <text x="456" y="458" fill="#f1f5f9" font-family="'Inter', sans-serif" font-size="12.5" font-weight="600">gemini-3.5-flash-lite</text>
-  <text x="374" y="483" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">GEMINI_MODEL · then 3 free reserves</text>
+  <rect x="374" y="445" width="64" height="18" rx="2" fill="#1f2937"/>
+  <text x="406" y="458" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9" font-weight="700" text-anchor="middle">3 · GROQ</text>
+  <text x="448" y="458" fill="#f1f5f9" font-family="'Inter', sans-serif" font-size="12.5" font-weight="600">qwen/qwen3.8-27b</text>
+  <text x="374" y="483" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="10">GROQ_MODEL · backup, 3 models</text>
 </g>
 
 <g id="d6-dark-node-client" filter="url(#d6-circuit-breaker-dark-d6-dark-shadow)">

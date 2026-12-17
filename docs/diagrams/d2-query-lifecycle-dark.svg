@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 430" role="img" aria-labelledby="d2-dark-title d2-dark-desc" id="d2-query-lifecycle-dark-root">
         <title id="d2-dark-title">Lattice RAG Query Execution Lifecycle Sequence</title>
-        <desc id="d2-dark-desc">Time-ordered sequence showing Client, Litestar API, TypeSafe AI Jev, LatticeDB Engine, and Groq Synthesizer across concurrent triage, hybrid recall with a 1-hop graph walk, reranking, guardrail, and SSE streaming.</desc>
+        <desc id="d2-dark-desc">Time-ordered sequence showing Client, Litestar API, TypeSafe AI Jev, LatticeDB Engine, and the Model Pool across concurrent triage, hybrid recall with a 1-hop graph walk, reranking, guardrail, and SSE streaming.</desc>
         <defs>
       <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
       #d2-query-lifecycle-dark-root { --color-paper:        #0b0f19;
@@ -134,12 +134,12 @@
         <!-- M8: Litestar -> GroqCloud (Stream Synthesis) -->
         <line x1="306" y1="324" x2="934" y2="324" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#d2-query-lifecycle-dark-d2-arrow)" />
         <rect x="570" y="316" width="100" height="14" fill="#080c14" />
-        <text x="620" y="327" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="8" fill="#f1f5f9">Stream Llama 3.3</text>
+        <text x="620" y="327" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="8" fill="#f1f5f9">Stream the answer</text>
 
         <!-- M9: GroqCloud -> Client (SSE Real-Time Stream) -->
         <line x1="934" y1="346" x2="106" y2="346" stroke="#22d3ee" stroke-width="1.2" marker-end="url(#d2-query-lifecycle-dark-d2-arrow-accent)" />
         <rect x="470" y="338" width="112" height="14" fill="#080c14" />
-        <text x="526" y="349" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="8" fill="#22d3ee">SSE 200+ tok/s Stream</text>
+        <text x="526" y="349" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="8" fill="#22d3ee">SSE token stream</text>
 
         <!-- ========================================== -->
         <!-- LIFELINE HEADERS                           -->
@@ -167,8 +167,8 @@
 
         <!-- Head 5: Groq Synthesizer -->
         <rect x="876" y="52" width="128" height="36" rx="6" fill="#111827" stroke="#334155" stroke-width="1" />
-        <text x="940" y="68" text-anchor="middle" font-family="'Inter', sans-serif" font-size="11" font-weight="600" fill="#f1f5f9">Groq Synthesizer</text>
-        <text x="940" y="80" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="7.5" fill="#94a3b8">Llama 3.3 @ 200 t/s</text>
+        <text x="940" y="68" text-anchor="middle" font-family="'Inter', sans-serif" font-size="11" font-weight="600" fill="#f1f5f9">Model Pool</text>
+        <text x="940" y="80" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="7.5" fill="#94a3b8">Gemini first</text>
 
         <!-- ========================================== -->
         <!-- LEGEND STRIP (Horizontal bottom strip)      -->

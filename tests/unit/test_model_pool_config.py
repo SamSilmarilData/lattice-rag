@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from lattice_rag.config import ModelSpec, load_config
+from lattice_rag.config import AppConfig, ModelSpec, load_config
+from lattice_rag.security import SecretStr
 from lattice_rag.vocabulary import GenerationProvider
 
 _POOL_ENV = ("LLM_POOL", "GROQ_MODEL", "GEMINI_MODEL", "GEMINI_THINKING")
@@ -16,27 +17,32 @@ def _clean_pool_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-# Last in every default pool: each has its own free daily quota (Groq cut its to 100 requests)
-_RESERVES = (
-    ModelSpec(GenerationProvider.CLOUDFLARE, "@cf/openai/gpt-oss-120b"),
-    ModelSpec(GenerationProvider.GROQ, "openai/gpt-oss-20b"),
-    ModelSpec(GenerationProvider.GEMINI, "gemini-3.1-flash-lite", thinking=None),
-)
+_CLOUDFLARE = ModelSpec(GenerationProvider.CLOUDFLARE, "@cf/openai/gpt-oss-120b")
+_GEMINI_RESERVE = ModelSpec(GenerationProvider.GEMINI, "gemini-3.1-flash-lite", thinking=None)
 
 
 def _gemini_member(pool: tuple[ModelSpec, ...], model: str) -> ModelSpec:
     return next(m for m in pool if m.model == model)
 
 
-def test_default_pool_is_the_preferred_models_then_the_reserves():
+def test_default_pool_leads_with_gemini_and_keeps_groq_as_the_backup():
+    """Groq allows 100 free requests a day per model, so its models come last."""
     cfg = load_config(require_typesafe=False)
     assert cfg.llm_pool == (
-        ModelSpec(GenerationProvider.GROQ, "qwen/qwen3.8-27b"),
-        ModelSpec(GenerationProvider.GROQ, "openai/gpt-oss-120b"),
         # Flash-Lite rejects thinking_budget=0 (400, probed 2026-10-27): send no config
         ModelSpec(GenerationProvider.GEMINI, "gemini-3.5-flash-lite", thinking=None),
-        *_RESERVES,
+        _CLOUDFLARE,
+        _GEMINI_RESERVE,
+        ModelSpec(GenerationProvider.GROQ, "qwen/qwen3.8-27b"),
+        ModelSpec(GenerationProvider.GROQ, "openai/gpt-oss-120b"),
+        ModelSpec(GenerationProvider.GROQ, "openai/gpt-oss-20b"),
     )
+
+
+def test_a_config_built_without_the_environment_has_the_same_default_pool():
+    key = SecretStr("")
+    config = AppConfig(typesafe_api_key=key, groq_api_key=key, gemini_api_key=key)
+    assert config.llm_pool == load_config(require_typesafe=False).llm_pool
 
 
 def test_groq_and_gemini_model_still_pick_the_default_pool_members(monkeypatch):
@@ -44,24 +50,13 @@ def test_groq_and_gemini_model_still_pick_the_default_pool_members(monkeypatch):
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
     cfg = load_config(require_typesafe=False)
     assert cfg.llm_pool == (
+        ModelSpec(GenerationProvider.GEMINI, "gemini-3.8-flash", thinking="low"),
+        _CLOUDFLARE,
+        _GEMINI_RESERVE,
+        # GROQ_MODEL leads the Groq members, and is not listed twice
         ModelSpec(GenerationProvider.GROQ, "openai/gpt-oss-20b"),
         ModelSpec(GenerationProvider.GROQ, "openai/gpt-oss-120b"),
-        ModelSpec(GenerationProvider.GEMINI, "gemini-3.8-flash", thinking="low"),
-        _RESERVES[0],
-        _RESERVES[2],  # gpt-oss-20b already leads this pool
     )
-
-
-def test_default_pool_does_not_list_a_model_twice(monkeypatch):
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
-    cfg = load_config(require_typesafe=False)
-    assert [m.model for m in cfg.llm_pool] == [
-        "openai/gpt-oss-120b",
-        "gemini-3.5-flash-lite",
-        "@cf/openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "gemini-3.1-flash-lite",
-    ]
 
 
 def test_gemini_thinking_env_overrides_the_default_pool_setting(monkeypatch):
