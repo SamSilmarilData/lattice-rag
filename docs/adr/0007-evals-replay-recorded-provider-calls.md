@@ -24,7 +24,7 @@ So a Live Tier run will keep each successful provider response in an **Eval Reco
 2. **A request is identified by everything sent.** The key is a hash of the whole request: model, messages or state, questions with their criteria, and every parameter. Any edit to a prompt, question or model name therefore misses the recording by itself. Route, Noul and generation keys also carry the Sample number; judgment keys do not, because judge noise is small. A Noul request is keyed with all its candidate Chunks in order, because they are judged together and one Chunk's probability may depend on the others.
 3. **Raw responses are stored, and only successful ones.** Thresholds, vetoes and scoring run again on replay, so editing them needs no new calls. Errors, fallbacks, unverified guardrail results and Degraded Answers are never recorded. An answer cut off by the length limit is recorded, because users would get it too. The first response recorded for a key is kept; a fresh draw is a new Sample or a new recording.
 4. **Published recordings are GitHub Release assets.** Each published baseline gets one pre-release. The baseline stores the asset's SHA-256, and a mismatch is an error, not a silent re-run. Recordings hold no keys or request headers.
-5. **The Decision Ledger and the baseline's prompt hashes are committed.** With them the PR gate can rebuild each prompt without keys or a download, and report **Prompt Drift**, on fork PRs too. The ledger holds hashes and numbers, never Chunk text. Prompt hashes are kept per Kernel Class, and a class with no data reports "unknown", never "unchanged".
+5. **The Decision Ledger and the baseline's prompt hashes are committed.** With them the PR gate can report **Prompt Drift** without keys or a download, on fork PRs too. It rebuilds a query's prompt when the ledger holds the Route and Noul decisions that query now needs; otherwise the query is *unresolved* and counts as affected. The ledger holds hashes and numbers, never Chunk text. Prompt hashes are kept per Kernel Class, and a class with no data reports "unknown", never "unchanged".
 6. **Evals send production's generation parameters.** No temperature is forced, so evals measure what users get.
 
 The Live Tier and Prompt Drift stay advisory (ADR-0002).
@@ -44,13 +44,14 @@ The Live Tier and Prompt Drift stay advisory (ADR-0002).
 
 Known limits:
 
-- **Recorded answers are one Sample.** Replaying a run proves nothing new about it, and we could tune against answers that are not typical. A baseline therefore takes two Samples and is confirmed by a third, independent one.
+- **A replayed run shows one Sample.** Replaying it proves nothing new, and we could tune against answers that are not typical. A baseline therefore takes two Samples and is confirmed by a third, independent one.
 - **Replay hides Noul's instability.** In production the same query can get different evidence on different requests (14 of 80 above); a replayed run always shows one outcome. Only a new Sample redraws it.
-- **Later Model Pool members are no longer judged routinely.** Users can still get their answers. Judge one as its own Experiment Arm when the pool changes (ADR-0004).
+- **Prompt Drift often cannot name the new prompt.** Most retrieval changes bring new candidate Chunks, so a new Noul request the ledger has not seen, and show as unresolved. Resolving them needs a TypeSafe key, but costs no generation calls if Noul ends up keeping the same Chunks.
+- **Later Model Pool members are no longer judged routinely.** Users can still get their answers. When the pool changes, judge one as its own Experiment Arm. It can be compared with the pinned model's arm if the model is the only difference (ADR-0004).
 - **A provider can change a model under the same name**, and replay would not notice. A small weekly check is planned for this (#88). It alerts and leaves the decision to a person.
 - **A change that rewrites every prompt still costs a full pass.** It gains only less noise and a resumable run.
 - **The noise figures are from `gpt-oss-120b`, not the pinned model.** Those 20 queries had no Noul vetoes, so real faithfulness noise is probably higher. The first recording (#83) measures it for the pinned model.
 
-ADR-0005 asks for three Live Tier runs per arm, to separate an effect from noise. Replayed runs would repeat the same answers, so that rule is met with three Samples per arm. Its decision rule does not change.
+ADR-0005 asks for three Live Tier runs per arm, to separate an effect from noise. Replayed runs would repeat the same answers, so the maintainer decided on 2026-12-18 that three Samples per arm meet that rule: each one redraws the Route, the Noul decisions and the answer. The rest of its decision rule does not change.
 
 A new pinned model, Gold Set version or Route set needs a full re-measure, and so does provider drift confirmed by the weekly check.

@@ -33,3 +33,7 @@ Faithfulness scores zeroed by a Noul contradiction veto are excluded from the co
 - **A separate Gold Set file:** keeps 3.0.0 numbers comparable, but doubles the baselines and nightly runs, and the floors move anyway once extraction changes.
 - **Fold the queries into `multihop`:** the 3.0.0 multihop queries do not depend on Entity relations and would dilute the signal.
 - **One run per arm, as in ADR-0003:** that decision came down to two vetoed queries. Three runs separate the effect from judge noise.
+
+## Amendment (2026-12-18): three runs per arm means three Samples
+
+Once evals replay recorded calls (ADR-0007, planned in #71), repeating a run would return the same answers. "Three Live Tier runs per arm" is then met by three Samples per arm, each with its own Route, Noul decisions and answer. The rest of the decision rule stays as written.

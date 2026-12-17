@@ -71,6 +71,6 @@ Planned in #71 and #74, not built; ADR-0007 has the reasons. Production is uncha
 - **A Live Tier run will use only the Pinned Eval Model**, the one its baseline names, and ignore `LLM_POOL`. If the baseline names none, that is the first member of the default pool.
 - **A rate-limited eval call will wait for that model** instead of moving to the next member. This ADR rejects waiting for production because a user is kept waiting; in an eval, moving on changes what is measured. A daily limit stops the run as incomplete.
 - **Later members are no longer judged routinely.** This narrows "judged by the Live Tier" above: their answers are still normal answers to users, but their quality is measured only when one is run as its own Experiment Arm, which should happen when the pool changes.
-- **A run's Model Mix will hold one model**, so "compare runs only when their Model Mix is similar" becomes "only when their pinned model is the same".
+- **A run's Model Mix will hold one model**, so "compare runs only when their Model Mix is similar" becomes "only when they used the same model". The one exception is a pair of Experiment Arms that differ in nothing but the model (#86), which is how a pool change is judged.
 
 Eval Jobs over the HTTP API keep the production pool. The Live Tier stays advisory (ADR-0002).
