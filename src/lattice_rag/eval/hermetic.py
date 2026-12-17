@@ -23,6 +23,7 @@ Slices are not scored for recall; they are checked for their own behavior instea
 
 from __future__ import annotations
 
+import platform
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -133,6 +134,9 @@ class HermeticReport(msgspec.Struct, frozen=True):
 
     ``cases`` breaks the scored queries down by Case (orthogonal to Slice) for diagnosis;
     the gate's floors apply only to ``overall`` and ``slices``.
+
+    ``moved`` lists every metric that differs from the thresholds file's measurement for
+    this CPU's Kernel Class; None when there is no such measurement. Reported, never gated.
     """
 
     passed: bool
@@ -141,6 +145,8 @@ class HermeticReport(msgspec.Struct, frozen=True):
     cases: list[CaseMetrics]
     queries: list[QueryOutcome]
     failures: list[str]
+    kernel_class: str | None = None
+    moved: list[str] | None = None
 
 
 class Retriever(Protocol):
@@ -192,6 +198,35 @@ def load_thresholds(path: str | Path) -> HermeticThresholds:
     if problems:
         raise HermeticError(f"Hermetic thresholds {file}: " + "; ".join(problems))
     return thresholds
+
+
+def detect_kernel_class(machine: str | None = None, cpu_flags: str | None = None) -> str | None:
+    """This CPU's Kernel Class, named as in the thresholds file; None when it is unknown."""
+    if machine is None:
+        machine = platform.machine()
+    if cpu_flags is None:
+        cpuinfo = Path("/proc/cpuinfo")
+        cpu_flags = cpuinfo.read_text(encoding="utf-8") if cpuinfo.exists() else ""
+    if machine in {"arm64", "aarch64"}:
+        return "arm"
+    return next((k for k in ("avx512_vnni", "avx2") if k in cpu_flags), None)
+
+
+def _moved_from_measurement(
+    metrics: list[SliceMetrics], thresholds: HermeticThresholds, kernel_class: str | None
+) -> list[str] | None:
+    measured = thresholds.measured and thresholds.measured.kernel_classes.get(kernel_class or "")
+    if not measured:
+        return None
+    before = {OVERALL: measured.overall, **measured.slices}
+    moved = []
+    for m in metrics:
+        if (was := before.get(m.slice)) is None:
+            continue
+        for name, old, new in (("recall", was.recall, m.recall), ("mrr", was.mrr, m.mrr)):
+            if old != new:
+                moved.append(f"{m.slice}: {name} {old:.4f} → {new:.4f}")
+    return moved
 
 
 def _floors_above_measurement(thresholds: HermeticThresholds) -> list[str]:
@@ -365,8 +400,10 @@ async def run_hermetic_tier(
     thresholds: HermeticThresholds,
     embedding_service: EmbeddingService,
     retriever_factory: RetrieverFactory = _default_retriever,
+    kernel_class: str | None = None,
 ) -> HermeticReport:
     """Seed an ephemeral store with the Gold Set corpus, run every query, apply the floors."""
+    kernel_class = kernel_class or detect_kernel_class()
     chitchat = ChitchatHandler()
     with tempfile.TemporaryDirectory(prefix="hermetic_") as tmp:
         store = LatticeStore(Path(tmp) / "hermetic.db")
@@ -405,7 +442,10 @@ async def run_hermetic_tier(
         m = _metrics(name, [o for o in scored if o.case == name], None)
         cases.append(CaseMetrics(name, m.queries, m.recall, m.mrr))
 
-    report = HermeticReport(not failures, overall, slices, cases, outcomes, failures)
+    moved = _moved_from_measurement([overall, *slices], thresholds, kernel_class)
+    report = HermeticReport(
+        not failures, overall, slices, cases, outcomes, failures, kernel_class, moved
+    )
     logger.info(
         "hermetic_tier_completed",
         passed=report.passed,

@@ -10,6 +10,7 @@ Security floors keep vulnerable transitive releases out of a fresh install (#59)
 from __future__ import annotations
 
 import tomllib
+from importlib.metadata import version
 from pathlib import Path
 from typing import NamedTuple
 
@@ -64,3 +65,15 @@ def test_vulnerable_transitive_release_is_excluded(
 ) -> None:
     assert name in dependencies, f"{name} has no security floor"
     assert not dependencies[name].specifier.contains(VULNERABLE_RELEASES[name])
+
+
+def test_installed_packages_satisfy_pyproject() -> None:
+    project = tomllib.loads(PYPROJECT.read_text())["project"]
+    specs = [*project["dependencies"], *project["optional-dependencies"]["dev"]]
+
+    stale = [
+        f"{req.name} {version(req.name)} (wants {req.specifier})"
+        for req in map(Requirement, specs)
+        if not req.specifier.contains(version(req.name), prereleases=True)
+    ]
+    assert not stale, f'run `pip install -e ".[dev]"`: {stale}'

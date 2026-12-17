@@ -1,7 +1,8 @@
-"""Diagrams agree with each other and with the Live Tier baseline.
+"""Diagrams agree with each other, the Live Tier baseline and the PR gate.
 
 Each diagram ships as four files (light/dark, html/svg) that are edited by hand, and D10
-repeats gate numbers from eval_baseline.json. Both drift silently without a check.
+repeats gate numbers from eval_baseline.json and the lint job's tools. All of it drifts
+silently without a check.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 DIAGRAMS = ROOT / "docs" / "diagrams"
@@ -64,3 +66,16 @@ def test_d10_shows_the_baseline_gate_numbers(variant: str) -> None:
     assert re.findall(r"(\d\.\d+) tolerance", description) == [
         f"{gate['max_regression_delta']:.2f}"
     ]
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_d10_shows_the_tools_the_lint_job_runs(variant: str) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/eval-gate.yml").read_text("utf-8"))
+    runs = [
+        step["run"]
+        for step in workflow["jobs"]["lint"]["steps"]
+        if "run" in step and step["name"] != "Install Dependencies"
+    ]
+    tools = " · ".join(dict.fromkeys(run.split()[0] for run in runs))
+
+    assert tools in _texts(DIAGRAMS / f"d10-cicd-pipeline-{variant}", "text")

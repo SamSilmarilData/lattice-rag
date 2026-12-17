@@ -69,6 +69,7 @@ dev = [
     "pytest-cov>=6.0.0",
     "httpx>=0.27.0",
     "packaging>=24.0",  # tests/unit/test_dependency_bounds.py parses the specifiers
+    "pyyaml>=6.0",  # tests/unit/test_diagrams.py reads the PR gate workflow
     "ruff==0.16.10",  # pinned: CI runs `ruff format --check`, which changes between releases
     "mypy>=1.13.0",
     "pip-audit>=2.10.0",  # CI audit step; accepted advisories in .github/pip-audit-ignore.txt
@@ -83,6 +84,7 @@ lattice-rag = "lattice_rag.cli:main"
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "unit: Unit tests (no external services)",
     "integration: Integration tests (requires LatticeDB, Redis)",
