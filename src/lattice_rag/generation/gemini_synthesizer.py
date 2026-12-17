@@ -8,7 +8,7 @@ from typing import Any
 
 import structlog
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 from lattice_rag.config import (
     DEFAULT_GEMINI_MODEL,
@@ -16,10 +16,57 @@ from lattice_rag.config import (
     DEFAULT_LLM_TIMEOUT_SECONDS,
 )
 from lattice_rag.generation.prompt import build_messages
-from lattice_rag.generation.provider_call import describe_failure, timed_chunks
+from lattice_rag.generation.provider_call import (
+    RateLimit,
+    describe_failure,
+    parse_duration,
+    read_count,
+    timed_chunks,
+)
 from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
+from lattice_rag.token_usage import TokenUsage
 
 logger = structlog.get_logger(__name__)
+
+
+def _read_usage(response: Any) -> TokenUsage | None:
+    """Gemini counts thinking apart from the answer; ``completion`` here includes both."""
+    meta = getattr(response, "usage_metadata", None)
+    answer = read_count(meta, "candidates_token_count")
+    thoughts = read_count(meta, "thoughts_token_count")
+    usage = TokenUsage(
+        prompt=read_count(meta, "prompt_token_count"),
+        completion=None if answer is None and thoughts is None else (answer or 0) + (thoughts or 0),
+        reasoning=thoughts,
+        total=read_count(meta, "total_token_count"),
+    )
+    return None if usage == TokenUsage() else usage
+
+
+def _read_retry_delay(error: Exception) -> RateLimit | None:
+    """Gemini sends no rate-limit headers; a refusal carries a ``RetryInfo`` detail instead."""
+    if not isinstance(error, errors.APIError) or error.code != 429:
+        return None
+    try:
+        details = error.details["error"]["details"]
+        delay = next(d["retryDelay"] for d in details if "retryDelay" in d)
+        seconds = parse_duration(delay)
+    except (KeyError, TypeError, StopIteration):
+        return None
+    return None if seconds is None else RateLimit(retry_after_seconds=seconds)
+
+
+def _record(outcome: ProviderOutcome | None, response: Any) -> None:
+    """Record the finish reason and usage of an answer, or of one stream chunk."""
+    if outcome is None:
+        return
+    for candidate in getattr(response, "candidates", None) or []:
+        reason = getattr(candidate, "finish_reason", None)
+        if reason is not None:
+            outcome.finish_reason = str(getattr(reason, "name", reason))
+            outcome.truncated = outcome.truncated or outcome.finish_reason == "MAX_TOKENS"
+    # A stream repeats usage on every chunk, so the last one covers the whole answer
+    outcome.usage = _read_usage(response) or outcome.usage
 
 
 class GeminiSynthesizer:
@@ -84,14 +131,6 @@ class GeminiSynthesizer:
             )
         return config
 
-    @staticmethod
-    def _hit_token_cap(response: Any) -> bool:
-        for cand in getattr(response, "candidates", None) or []:
-            reason = getattr(cand, "finish_reason", None)
-            if getattr(reason, "name", str(reason)) == "MAX_TOKENS":
-                return True
-        return False
-
     async def synthesize(
         self,
         query: str,
@@ -114,10 +153,11 @@ class GeminiSynthesizer:
                 ),
                 timeout=self.timeout_seconds,
             )
-            if outcome is not None and self._hit_token_cap(response):
-                outcome.truncated = True
+            _record(outcome, response)
             return response.text or ""
         except Exception as e:
+            if outcome is not None:
+                outcome.rate_limit = _read_retry_delay(e)
             sanitized_error = describe_failure(e, self.timeout_seconds)
             logger.error("gemini_synthesis_failed", error=sanitized_error)
             raise RuntimeError(f"Gemini synthesis failed: {sanitized_error}") from e
@@ -148,9 +188,10 @@ class GeminiSynthesizer:
             async for chunk in timed_chunks(stream_result, self.timeout_seconds):
                 if chunk.text:
                     yield chunk.text
-                if outcome is not None and self._hit_token_cap(chunk):
-                    outcome.truncated = True
+                _record(outcome, chunk)
         except Exception as e:
+            if outcome is not None:
+                outcome.rate_limit = _read_retry_delay(e)
             sanitized_error = describe_failure(e, self.timeout_seconds)
             logger.error("gemini_stream_synthesis_failed", error=sanitized_error)
             raise RuntimeError(f"Gemini stream synthesis failed: {sanitized_error}") from e

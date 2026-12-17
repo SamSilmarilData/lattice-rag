@@ -530,6 +530,7 @@ def run_eval(
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
     from lattice_rag.eval.gate import format_metric
+    from lattice_rag.eval.runner import token_summary
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode
 
@@ -597,6 +598,10 @@ def run_eval(
             click.echo(f"Mean Answer Relevance:   {format_metric(resp.mean_answer_relevance)}")
             click.echo(f"Mean Answer Correctness: {format_metric(resp.mean_answer_correctness)}")
             click.echo(f"Max Regression Delta:    {resp.regression_delta:+.4f}")
+            tokens, tokens_per_model = token_summary(resp)
+            click.echo(f"Tokens: {tokens}")
+            for line in tokens_per_model:
+                click.echo(f"  {line}")
 
             if resp.passed_gate:
                 click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")

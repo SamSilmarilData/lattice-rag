@@ -8,6 +8,7 @@ import msgspec
 
 # Lives in ``vocabulary`` so generation never imports the API layer; re-exported for the
 # wire DTOs that carry it.
+from lattice_rag.token_usage import TokenUsage  # noqa: TC001  (msgspec, at runtime)
 from lattice_rag.vocabulary import GenerationProvider as GenerationProvider
 from lattice_rag.vocabulary import (  # noqa: TC001  (msgspec resolves annotations at runtime)
     Route,
@@ -274,6 +275,10 @@ class EvalQueryResult(msgspec.Struct, rename="camel"):
     # The Gold Set query's id, filled by the runner; keys Known-Good Queries.
     # None only in reports written before ids were recorded.
     query_id: str | None = None
+    # Tokens per Model Pool member (``provider:model``) over every generation call this query
+    # made, failed and retried ones included. A model that reported no usage is absent, and a
+    # count its provider left out is ``None``: never zero.
+    usage_by_model: dict[str, TokenUsage] = {}
 
 
 class Misroute(msgspec.Struct, rename="camel"):
@@ -329,6 +334,10 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     # Model mix: answers per Model Pool member (``provider:model``), plus the FAQ /
     # offline fallback under its provider name. Queries with no generation are not counted.
     answers_by_model: dict[str, int] = {}
+    # Generation tokens as the providers reported them: per model, and over the whole run
+    # (``None`` when none reported any). Jev's tokens are not included.
+    usage_by_model: dict[str, TokenUsage] = {}
+    total_usage: TokenUsage | None = None
     # The per-query floor rule this run was gated on, the Gold Set query ids whose
     # floor miss failed the gate, and (known_good rule only) the ids below the floor
     # that are not Known-Good Queries: reported, never gating

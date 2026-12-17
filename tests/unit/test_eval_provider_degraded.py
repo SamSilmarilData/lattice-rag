@@ -34,6 +34,7 @@ def _state(*, degraded: bool, provider: str, model: str | None = None) -> Simple
         route_verified=True,
         provider=provider,
         model=model,
+        usage_by_model={},
     )
 
 

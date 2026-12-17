@@ -175,6 +175,16 @@ interface EvalQueryResult {
   chosenRoute: Route | null;         // Route the pipeline took; null on a pipeline error
   routeVerified: boolean;            // false when chosenRoute is the System 1 fallback (Jev could not route)
   graphRecall: number | null;        // Graph Recall; null when the query lists no expected entities or the pipeline failed
+  usageByModel: Record<string, TokenUsage>;  // Keyed "provider:model"; {} when no provider reported usage
+}
+
+// Generation tokens as the provider reported them; null where it gave no number, never 0.
+// completion includes reasoning, so prompt + completion is total.
+interface TokenUsage {
+  prompt: number | null;
+  completion: number | null;
+  reasoning: number | null;
+  total: number | null;
 }
 
 type Route = "hybrid" | "massive_context" | "chitchat";  // ADR-0003: three Routes
@@ -208,6 +218,8 @@ interface EvalRunResponse {
   graphRecall: number | null;          // Mean per-query Graph Recall; null if no query was scored
   graphRecallBySlice: Record<Slice, number>;  // Same, per Slice (only Slices with a scored query)
   graphRecallScored: number;           // Queries with expected entities whose pipeline ran
+  usageByModel: Record<string, TokenUsage>;  // Summed over results, keyed "provider:model"
+  totalUsage: TokenUsage | null;       // Over every model; null when no provider reported usage
 }
 ```
 
@@ -215,6 +227,11 @@ interface EvalRunResponse {
 Entities of its graph context (the nodes `GraphTraverser` surfaced), matched by name with
 whitespace collapsed and case folded, as `entity_key()` does. It is computed from the
 pipeline's output, not judged by Jev, and is advisory: it never affects `passedGate`.
+
+**Token usage** covers every generation call a query made: a member that failed after
+spending tokens and a retried query both count. Calls that returned no usage (a timeout, or
+a provider that leaves it out) cannot be counted; the Markdown report says how many answers
+that affects. Jev's routing, guardrail and judge calls are not included.
 
 **Route Accuracy** scores only router decisions. A query is scored when it is outside the
 `chitchat` Slice (chitchat is routed deterministically, never by Jev; this matches the 17/27

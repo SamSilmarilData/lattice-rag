@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import pybreaker
 
 from lattice_rag.config import DEFAULT_LLM_MAX_TOKENS
+from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.security import sanitize_error_detail
+from lattice_rag.token_usage import TokenUsage, UsageByModel
 from lattice_rag.vocabulary import GenerationProvider, model_label
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,8 @@ class SynthesisResult:
     """Represents the output of the generation subsystem.
 
     ``model`` names the Model Pool member that answered; ``None`` for the FAQ or offline
-    message. ``degraded`` is True only when no pool member answered.
+    message. ``degraded`` is True only when no pool member answered. ``usage_by_model``
+    covers every call made for this answer, including members that failed after spending.
     """
 
     answer: str
@@ -39,13 +42,22 @@ class SynthesisResult:
     provider: GenerationProvider
     model: str | None = None
     truncated: bool = False
+    usage_by_model: UsageByModel = field(default_factory=dict)
 
 
 @dataclass
 class ProviderOutcome:
-    """Per-call facts a provider adapter records; adapters record, the synthesizer logs."""
+    """Per-call facts a provider adapter records; adapters record, the synthesizer logs.
+
+    The caller passes it in, so it also holds what a failed call reported: ``rate_limit``
+    (with ``retry_after_seconds``) when the provider refused, ``usage`` when it spent tokens.
+    """
 
     truncated: bool = False
+    usage: TokenUsage | None = None
+    # In the provider's own words: ``stop``, ``length``, ``MAX_TOKENS``
+    finish_reason: str | None = None
+    rate_limit: RateLimit | None = None
 
 
 @dataclass
@@ -60,6 +72,8 @@ class StreamOutcome:
     degraded: bool = False
     error: str | None = None
     truncated: bool = False
+    # Every call made for this answer, as on SynthesisResult
+    usage_by_model: UsageByModel = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -141,6 +155,11 @@ class ResilientSynthesizer:
             extra={"provider": str(member.provider), "model": member.model, "route": route},
         )
 
+    @staticmethod
+    def _add_usage(spent: UsageByModel, member: PoolMember, attempt: ProviderOutcome) -> None:
+        if attempt.usage is not None:
+            spent[member.label] = spent.get(member.label, TokenUsage()) + attempt.usage
+
     async def synthesize(
         self,
         query: str,
@@ -150,6 +169,7 @@ class ResilientSynthesizer:
     ) -> SynthesisResult:
         """Answer from the first pool member that succeeds, else the Redis FAQ."""
         max_tokens = self._max_tokens(route)
+        spent: UsageByModel = {}
         for member in self.pool:
             attempt = ProviderOutcome()
             try:
@@ -163,6 +183,7 @@ class ResilientSynthesizer:
                             outcome=attempt,
                         )
                     )
+                self._add_usage(spent, member, attempt)
                 if attempt.truncated:
                     self._log_truncated(member, route)
                 return SynthesisResult(
@@ -171,15 +192,17 @@ class ResilientSynthesizer:
                     provider=member.provider,
                     model=member.model,
                     truncated=attempt.truncated,
+                    usage_by_model=spent,
                 )
             except Exception as e:
+                self._add_usage(spent, member, attempt)
                 logger.warning(
                     "%s synthesis failed, trying the next pool member: %s",
                     member.label,
                     sanitize_error_detail(str(e)),
                 )
 
-        return await self._offline_result(query)
+        return await self._offline_result(query, spent)
 
     async def stream(
         self,
@@ -218,8 +241,10 @@ class ResilientSynthesizer:
                 outcome.model = member.model
                 outcome.degraded = False
                 outcome.truncated = attempt.truncated
+                self._add_usage(outcome.usage_by_model, member, attempt)
                 return
             except Exception as e:
+                self._add_usage(outcome.usage_by_model, member, attempt)
                 detail = sanitize_error_detail(str(e))
                 if emitted:
                     logger.warning("%s stream failed mid-answer: %s", member.label, detail)
@@ -234,13 +259,13 @@ class ResilientSynthesizer:
                     detail,
                 )
 
-        fallback = await self._offline_result(query)
+        fallback = await self._offline_result(query, outcome.usage_by_model)
         outcome.provider = fallback.provider
         outcome.model = None
         outcome.degraded = True
         yield fallback.answer
 
-    async def _offline_result(self, query: str) -> SynthesisResult:
+    async def _offline_result(self, query: str, spent: UsageByModel) -> SynthesisResult:
         answer = await self._get_offline_fallback(query)
         return SynthesisResult(
             answer=answer,
@@ -248,6 +273,7 @@ class ResilientSynthesizer:
             provider=(
                 GenerationProvider.REDIS_FAQ if self.fallback_cache else GenerationProvider.OFFLINE
             ),
+            usage_by_model=spent,
         )
 
     async def _get_offline_fallback(self, query: str) -> str:

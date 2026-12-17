@@ -15,6 +15,7 @@ from click.testing import CliRunner
 
 from lattice_rag import cli
 from lattice_rag.api.dtos import EvalQueryError, EvalQueryResult, EvalRunResponse
+from lattice_rag.token_usage import TokenUsage
 
 
 def _report(passed: bool = True) -> EvalRunResponse:
@@ -443,3 +444,15 @@ async def test_harness_without_an_arm_follows_the_environment(offline_services, 
     assert h["pipeline"].forced_hops is None
     assert h["orchestrator"].graph_context_in_prompt is GraphContextMode.RELATIONAL
     assert h["pipeline"].guardrails.for_route("massive_context") is None
+
+
+def test_eval_prints_the_tokens_the_run_spent_per_model(mocked_live_eval):
+    usage = TokenUsage(prompt=1200, completion=300, total=1500)
+    mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
+        _report(), usage_by_model={"groq:m": usage}, total_usage=usage
+    )
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert "Tokens: 1,500" in result.output
+    assert "groq:m: 1,500 (prompt 1,200, completion 300)" in result.output

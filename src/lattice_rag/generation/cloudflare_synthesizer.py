@@ -11,7 +11,12 @@ import structlog
 
 from lattice_rag.config import DEFAULT_LLM_MAX_TOKENS, DEFAULT_LLM_TIMEOUT_SECONDS
 from lattice_rag.generation.prompt import build_messages
-from lattice_rag.generation.provider_call import describe_failure, timed_chunks
+from lattice_rag.generation.provider_call import (
+    describe_failure,
+    read_openai_usage,
+    read_rate_limit,
+    timed_chunks,
+)
 from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
 
 logger = structlog.get_logger(__name__)
@@ -27,6 +32,17 @@ def _error_message(body: bytes) -> str:
         return "; ".join(str(e["message"]) for e in errors)
     except (ValueError, AttributeError, KeyError, TypeError):
         return ""
+
+
+def _record(outcome: ProviderOutcome | None, body: dict[str, Any]) -> None:
+    """Record the finish reason and usage of an answer, or of one stream event."""
+    if outcome is None:
+        return
+    for choice in body.get("choices") or []:
+        if reason := choice.get("finish_reason"):
+            outcome.finish_reason = str(reason)
+            outcome.truncated = outcome.truncated or reason == "length"
+    outcome.usage = read_openai_usage(body.get("usage")) or outcome.usage
 
 
 class CloudflareSynthesizer:
@@ -109,7 +125,8 @@ class CloudflareSynthesizer:
     ) -> str:
         """Non-streaming synthesis of a grounded answer.
 
-        A length stop is recorded on ``outcome``; the caller decides how to report it.
+        ``outcome`` receives the finish reason, token usage and rate-limit state; the caller
+        decides how to report them.
         """
         logger.info("cloudflare_synthesizing_answer", model=self.model)
         request = self._request(query, context_chunks, graph_context, max_tokens, stream=False)
@@ -117,17 +134,19 @@ class CloudflareSynthesizer:
             response = await asyncio.wait_for(
                 self.client.send(request), timeout=self.timeout_seconds
             )
+            if outcome is not None:
+                outcome.rate_limit = read_rate_limit(response.headers)
             await self._raise_for_status(response)
-            choice = response.json()["choices"][0]
-            answer: str = choice["message"].get("content") or ""
+            body = response.json()
+            # Before the text check: an answer that only reasoned spent its tokens too
+            _record(outcome, body)
+            answer: str = body["choices"][0]["message"].get("content") or ""
             if not answer.strip():
                 raise RuntimeError(_NO_TEXT)
         except Exception as e:
             sanitized_error = describe_failure(e, self.timeout_seconds)
             logger.error("cloudflare_synthesis_failed", model=self.model, error=sanitized_error)
             raise RuntimeError(f"Cloudflare synthesis failed: {sanitized_error}") from e
-        if choice.get("finish_reason") == "length" and outcome is not None:
-            outcome.truncated = True
         return answer
 
     async def stream(
@@ -140,7 +159,8 @@ class CloudflareSynthesizer:
     ) -> AsyncGenerator[str, None]:
         """Streaming synthesis of a grounded answer yielding delta text tokens.
 
-        A length stop is recorded on ``outcome``; the caller decides how to report it.
+        ``outcome`` receives the finish reason, token usage and rate-limit state; the caller
+        decides how to report them.
         """
         logger.info("cloudflare_streaming_synthesis", model=self.model)
         request = self._request(query, context_chunks, graph_context, max_tokens, stream=True)
@@ -150,6 +170,8 @@ class CloudflareSynthesizer:
             response = await asyncio.wait_for(
                 self.client.send(request, stream=True), timeout=self.timeout_seconds
             )
+            if outcome is not None:
+                outcome.rate_limit = read_rate_limit(response.headers)
             await self._raise_for_status(response)
             async for line in timed_chunks(response.aiter_lines(), self.timeout_seconds):
                 data = line.removeprefix("data:").strip()
@@ -158,12 +180,11 @@ class CloudflareSynthesizer:
                 event = json.loads(data)
                 if event.get("errors"):
                     raise RuntimeError(_error_message(data.encode()) or "stream error")
+                _record(outcome, event)
                 for choice in event.get("choices") or []:
                     if text := choice.get("delta", {}).get("content"):
                         answered = True
                         yield text
-                    if choice.get("finish_reason") == "length" and outcome is not None:
-                        outcome.truncated = True
             if not answered:
                 raise RuntimeError(_NO_TEXT)
         except Exception as e:

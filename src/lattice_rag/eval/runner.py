@@ -33,6 +33,7 @@ from lattice_rag.retrieval.embeddings import EmbeddingService
 from lattice_rag.security import query_fingerprint, sanitize_error_detail
 from lattice_rag.storage.db import LatticeStore, normalize_entity_name
 from lattice_rag.storage.extract import EntityExtractor
+from lattice_rag.token_usage import TokenUsage, UsageByModel, merge_usage, total_usage
 from lattice_rag.vocabulary import Route, answered_by
 
 logger = structlog.get_logger(__name__)
@@ -130,11 +131,13 @@ class EvalRunner:
                         await asyncio.sleep(1.8)
 
                     query = item.query
+                    usage: UsageByModel = {}
 
                     try:
                         # Bypass Tier 1 so every query is freshly evaluated and eval
                         # answers (possibly from the ephemeral corpus) never reach users
                         pipeline_state = await active_orchestrator.run(query, use_cache=False)
+                        usage = pipeline_state.usage_by_model
                         if pipeline_state.degraded:
                             # No pool member answered: one retry after a pause; a still
                             # degraded answer fails the query.
@@ -143,6 +146,7 @@ class EvalRunner:
                             # the pause is waiting out.
                             await self._sleep(self.degraded_retry_delay)
                             pipeline_state = await active_orchestrator.run(query, use_cache=False)
+                            usage = merge_usage([usage, pipeline_state.usage_by_model])
                     except Exception as e:
                         # A pipeline error fails the query; it is never judged as an answer
                         logger.error(
@@ -150,7 +154,12 @@ class EvalRunner:
                             **query_fingerprint(query),
                             error=sanitize_error_detail(str(e)),
                         )
-                        return EvalQueryResult(query=query, passed=False, error=PIPELINE_ERROR)
+                        return EvalQueryResult(
+                            query=query,
+                            passed=False,
+                            error=PIPELINE_ERROR,
+                            usage_by_model=usage,
+                        )
 
                     chosen_route = cast("Route", pipeline_state.route)
                     route_verified = pipeline_state.route_verified
@@ -175,6 +184,7 @@ class EvalRunner:
                             provider=provider,
                             model=model,
                             graph_recall=graph_recall,
+                            usage_by_model=usage,
                         )
 
                     try:
@@ -195,6 +205,7 @@ class EvalRunner:
                             provider=provider,
                             model=model,
                             graph_recall=graph_recall,
+                            usage_by_model=usage,
                         )
                     except Exception as e:
                         # Fail the query rather than aborting the run
@@ -212,6 +223,7 @@ class EvalRunner:
                             provider=provider,
                             model=model,
                             graph_recall=graph_recall,
+                            usage_by_model=usage,
                         )
 
             logger.info("running_eval_suite", total_queries=len(queries_data))
@@ -250,14 +262,15 @@ class EvalRunner:
             *_route_accuracy_lines(report),
             *_graph_recall_lines(report),
             *_model_mix_lines(report),
+            *_token_lines(report),
             f"- **Regression Delta**: {report.regression_delta:+.4f}",
             *_floor_lines(report),
             f"- **Gate Status**: {'PASSED' if report.passed_gate else 'FAILED'}",
             "",
             "## Query Breakdown",
             "",
-            "| Query | Model | Faithfulness | Precision | Relevance | Correctness | Passed |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Query | Model | Faithfulness | Precision | Relevance | Correctness | Tokens | Passed |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
         for res in report.results:
             q_short = (res.query[:50] + "...") if len(res.query) > 50 else res.query
@@ -265,7 +278,8 @@ class EvalRunner:
             lines.append(
                 f"| {q_short} | {answered_by(res.provider, res.model) or '-'} "
                 f"| {_fmt(res.faithfulness, 3)} | {_fmt(res.context_precision, 3)} "
-                f"| {_fmt(res.answer_relevance, 3)} | {_fmt(res.answer_correctness, 3)} | {status} |"
+                f"| {_fmt(res.answer_relevance, 3)} | {_fmt(res.answer_correctness, 3)} "
+                f"| {_total(total_usage(res.usage_by_model), '-')} | {status} |"
             )
         return "\n".join(lines)
 
@@ -340,6 +354,7 @@ def _apply_gate(
         known_weak=len(known_weak),
     )
 
+    usage_by_model = merge_usage(r.usage_by_model for r in results)
     return EvalRunResponse(
         total_queries=len(results),
         passed_gate=passed_gate,
@@ -354,6 +369,8 @@ def _apply_gate(
         **_route_accuracy(queries, results),
         **_graph_recall(queries, results),
         answers_by_model=model_mix(results),
+        usage_by_model=usage_by_model,
+        total_usage=total_usage(usage_by_model),
         floor_rule=floor_rule,
         floor_failures=floor_failures,
         known_weak=known_weak,
@@ -444,6 +461,35 @@ def _model_mix_lines(report: EvalRunResponse) -> list[str]:
     return ["- **Model Mix** (answers per model):"] + [
         f"  - {who}: {n}" for who, n in report.answers_by_model.items()
     ]
+
+
+def _count(tokens: int | None) -> str:
+    return "n/a" if tokens is None else f"{tokens:,}"
+
+
+def _total(usage: TokenUsage | None, missing: str = "n/a") -> str:
+    return _count(usage.total) if usage else missing
+
+
+def token_summary(report: EvalRunResponse) -> tuple[str, list[str]]:
+    """The run's total tokens and one line per model, naming answers the total leaves out."""
+    unreported = sum(
+        r.model is not None and answered_by(r.provider, r.model) not in r.usage_by_model
+        for r in report.results
+    )
+    note = f" ({_plural(unreported, 'answer')} reported no usage)" if unreported else ""
+    per_model = []
+    for who, usage in report.usage_by_model.items():
+        detail = f"prompt {_count(usage.prompt)}, completion {_count(usage.completion)}"
+        if usage.reasoning is not None:
+            detail += f", of which reasoning {_count(usage.reasoning)}"
+        per_model.append(f"{who}: {_total(usage)} ({detail})")
+    return f"{_total(report.total_usage)}{note}", per_model
+
+
+def _token_lines(report: EvalRunResponse) -> list[str]:
+    total, per_model = token_summary(report)
+    return [f"- **Tokens**: {total}", *(f"  - {line}" for line in per_model)]
 
 
 def _plural(n: int, noun: str, plural: str | None = None) -> str:
