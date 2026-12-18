@@ -197,13 +197,14 @@ export interface EvalRunResponse {
   // The Pinned Eval Model ('provider:model') of a `lattice-rag eval` run; null for Eval
   // Jobs, which use the production Model Pool
   pinnedModel: string | null;
-  // 'daily_limit' or 'short_of_requests' (fewer requests left than the rest needed): the
+  // 'daily_limit', 'short_of_requests' (fewer requests left than the rest needed) or
+  // 'provider_down' (three provider_degraded queries in a row): the
   // run stopped; notReached lists the Gold Set ids it never answered, in no result or mean
   completion: EvalCompletion;
   notReached: string[];
 }
 
-export type EvalCompletion = 'complete' | 'daily_limit' | 'short_of_requests';
+export type EvalCompletion = 'complete' | 'daily_limit' | 'short_of_requests' | 'provider_down';
 
 export type FloorRule = 'known_good' | 'any_query';
 

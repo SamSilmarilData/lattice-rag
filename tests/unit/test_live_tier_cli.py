@@ -190,18 +190,26 @@ def test_eval_runs_without_the_credentials_of_other_pool_members(
     assert CliRunner().invoke(cli.main, ["eval", "--baseline", baseline]).exit_code == 0
 
 
-def test_a_run_stopped_by_the_daily_limit_exits_incomplete_and_names_what_it_missed(
-    mocked_live_eval, tmp_path: Path
+@pytest.mark.parametrize(
+    ("completion", "reason"),
+    [
+        (EvalCompletion.DAILY_LIMIT, "daily limit"),
+        (EvalCompletion.SHORT_OF_REQUESTS, "too few requests left"),
+        (EvalCompletion.PROVIDER_DOWN, "provider down"),
+    ],
+)
+def test_a_stopped_run_exits_incomplete_and_says_why_and_what_it_missed(
+    mocked_live_eval, tmp_path: Path, completion, reason
 ):
     mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
-        _report(), completion=EvalCompletion.DAILY_LIMIT, not_reached=["eval_02", "eval_03"]
+        _report(), completion=completion, not_reached=["eval_02", "eval_03"]
     )
     baseline = _baseline_naming(tmp_path, "groq:some-model")
 
     result = CliRunner().invoke(cli.main, ["eval", "--baseline", baseline])
 
     assert result.exit_code == 3
-    assert "INCOMPLETE" in result.output
+    assert f"INCOMPLETE (groq:some-model: {reason}): 2 queries not reached" in result.output
     assert "eval_02, eval_03" in result.output
 
 

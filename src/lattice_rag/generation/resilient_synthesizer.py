@@ -169,6 +169,12 @@ class ResilientSynthesizer:
     def _max_tokens(self, route: str) -> int | None:
         return self._massive_context_max_tokens if route == "massive_context" else None
 
+    def _next_step(self, member: PoolMember) -> str:
+        """What follows a member's failure, for its log line."""
+        if member is self.pool[-1]:
+            return "no pool member left, using the fallback"
+        return "trying the next pool member"
+
     @staticmethod
     def _log_truncated(member: PoolMember, route: str) -> None:
         logger.warning(
@@ -215,8 +221,9 @@ class ResilientSynthesizer:
             except Exception as e:
                 add_usage(spent, member.label, attempt.usage)
                 logger.warning(
-                    "%s synthesis failed, trying the next pool member: %s",
+                    "%s synthesis failed, %s: %s",
                     member.label,
+                    self._next_step(member),
                     sanitize_error_detail(str(e)),
                 )
 
@@ -281,8 +288,9 @@ class ResilientSynthesizer:
                     outcome.error = "Generation was interrupted before the answer completed."
                     return
                 logger.warning(
-                    "%s stream failed before first token, trying the next pool member: %s",
+                    "%s stream failed before first token, %s: %s",
                     member.label,
+                    self._next_step(member),
                     detail,
                 )
 

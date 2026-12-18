@@ -5,6 +5,7 @@ import contextlib
 import tempfile
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,7 +37,7 @@ from lattice_rag.security import query_fingerprint, sanitize_error_detail
 from lattice_rag.storage.db import LatticeStore, normalize_entity_name
 from lattice_rag.storage.extract import EntityExtractor
 from lattice_rag.token_usage import TokenUsage, UsageByModel, merge_usage, total_usage
-from lattice_rag.vocabulary import Route, answered_by
+from lattice_rag.vocabulary import GenerationProvider, Route, answered_by
 
 logger = structlog.get_logger(__name__)
 
@@ -47,7 +48,10 @@ JUDGE_ERROR = EvalQueryError.JUDGE_ERROR
 INCOMPLETE_REASONS: dict[EvalCompletion, str] = {
     EvalCompletion.DAILY_LIMIT: "daily limit",
     EvalCompletion.SHORT_OF_REQUESTS: "too few requests left",
+    EvalCompletion.PROVIDER_DOWN: "provider down",
 }
+# A pinned run stops as PROVIDER_DOWN after this many provider_degraded queries in a row
+PROVIDER_DOWN_AFTER = 3
 # Failures that leave a pinned run's query without an answer from the pinned model
 _NOT_ANSWERS = frozenset({EvalQueryError.PROVIDER_DEGRADED, EvalQueryError.NO_ANSWER_TEXT})
 
@@ -144,14 +148,15 @@ class EvalRunner:
             semaphore = asyncio.Semaphore(effective_concurrency)
 
             # Generation calls the queries from each index on need at least: chitchat none
-            calls_left = [
-                sum(q.slice != "chitchat" for q in queries_data[i:])
-                for i in range(len(queries_data))
+            calls_left = list(accumulate(q.slice != "chitchat" for q in reversed(queries_data)))[
+                ::-1
             ]
+            degraded_in_a_row = 0
 
             async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
-                """The query's result; ``None`` when the pinned model's daily limit stopped
-                the run before this query was answered."""
+                """The query's result; ``None`` when the pinned run stopped before this query
+                was answered."""
+                nonlocal degraded_in_a_row
                 async with semaphore:
                     if pinned is None:
                         if idx > 0 and len(queries_data) > 5:
@@ -162,7 +167,13 @@ class EvalRunner:
                         return None
                     with pinned.watch() as watch:
                         result = await _evaluate(item, watch)
-                    return None if watch.stopped else result
+                    if watch.stopped:
+                        return None
+                    degraded = result.error == EvalQueryError.PROVIDER_DEGRADED
+                    degraded_in_a_row = degraded_in_a_row + 1 if degraded else 0
+                    if degraded_in_a_row >= PROVIDER_DOWN_AFTER:
+                        pinned.stop(EvalCompletion.PROVIDER_DOWN)
+                    return result
 
             async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult:
                 query = item.query
@@ -201,22 +212,30 @@ class EvalRunner:
                 provider = pipeline_state.provider
                 model = pipeline_state.model
                 graph_recall = graph_recall_of(item.expected_entities, pipeline_state.graph_context)
+
+                def failed(
+                    error: EvalQueryError,
+                    by: tuple[GenerationProvider | None, str | None] = (provider, model),
+                ) -> EvalQueryResult:
+                    """A failed, unjudged result for a query whose pipeline ran."""
+                    return EvalQueryResult(
+                        query=query,
+                        passed=False,
+                        error=error,
+                        chosen_route=chosen_route,
+                        route_verified=route_verified,
+                        provider=by[0],
+                        model=by[1],
+                        graph_recall=graph_recall,
+                        usage_by_model=usage,
+                    )
+
                 if pipeline_state.degraded and watch is not None and watch.no_answer_text:
                     # The pinned model answered, without text: not the provider being down
                     logger.error(
                         "eval_query_no_answer_text", **query_fingerprint(query), model=model
                     )
-                    return EvalQueryResult(
-                        query=query,
-                        passed=False,
-                        error=EvalQueryError.NO_ANSWER_TEXT,
-                        chosen_route=chosen_route,
-                        route_verified=route_verified,
-                        provider=watch.provider,
-                        model=watch.model,
-                        graph_recall=graph_recall,
-                        usage_by_model=usage,
-                    )
+                    return failed(EvalQueryError.NO_ANSWER_TEXT, by=(watch.provider, watch.model))
                 if pipeline_state.degraded:
                     logger.error(
                         "eval_query_provider_degraded",
@@ -224,17 +243,7 @@ class EvalRunner:
                         provider=provider,
                         model=model,
                     )
-                    return EvalQueryResult(
-                        query=query,
-                        passed=False,
-                        error=EvalQueryError.PROVIDER_DEGRADED,
-                        chosen_route=chosen_route,
-                        route_verified=route_verified,
-                        provider=provider,
-                        model=model,
-                        graph_recall=graph_recall,
-                        usage_by_model=usage,
-                    )
+                    return failed(EvalQueryError.PROVIDER_DEGRADED)
 
                 try:
                     judged = await self.evaluator.evaluate_query(
@@ -263,17 +272,7 @@ class EvalRunner:
                         **query_fingerprint(query),
                         error=sanitize_error_detail(str(e)),
                     )
-                    return EvalQueryResult(
-                        query=query,
-                        passed=False,
-                        error=JUDGE_ERROR,
-                        chosen_route=chosen_route,
-                        route_verified=route_verified,
-                        provider=provider,
-                        model=model,
-                        graph_recall=graph_recall,
-                        usage_by_model=usage,
-                    )
+                    return failed(JUDGE_ERROR)
 
             logger.info("running_eval_suite", total_queries=len(queries_data))
             eval_tasks = [_eval_single(q, idx) for idx, q in enumerate(queries_data)]

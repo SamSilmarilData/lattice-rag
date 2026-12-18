@@ -495,3 +495,29 @@ async def test_chitchat_queries_need_no_request_so_they_do_not_stop_the_run(file
 
     assert report.completion == "complete"
     assert [r.query_id for r in report.results] == ["q1", "q2", "q3"]
+
+
+async def test_three_degraded_queries_in_a_row_stop_the_run_as_provider_down(files):
+    """A hung provider costs each query two full timeouts; with the breaker never opening,
+    83 of them would outlast the Live Tier job. Three in a row is enough to know."""
+    down = failing("timed out after 30s")
+    provider = FakeProvider(*[down] * 6, "An answer.")
+
+    report = await _run(_pinned(provider, Sleeps(), fixed_pace_seconds=0), files, queries=5)
+
+    assert len(provider.calls) == 6  # three queries, each with the runner's one retry
+    assert [r.error for r in report.results] == [EvalQueryError.PROVIDER_DEGRADED] * 3
+    assert report.completion == "provider_down"
+    assert report.not_reached == ["q4", "q5"]
+    markdown = EvalRunner.format_markdown_report(report)
+    assert "**Incomplete** (provider down): 2 queries not reached: q4, q5" in markdown
+
+
+async def test_an_answer_between_degraded_queries_starts_the_count_again(files):
+    down = failing("timed out after 30s")
+    provider = FakeProvider(down, down, down, down, "An answer.", down, down, down, down)
+
+    report = await _run(_pinned(provider, Sleeps(), fixed_pace_seconds=0), files, queries=5)
+
+    assert report.completion == "complete"
+    assert [r.error is None for r in report.results] == [False, False, True, False, False]

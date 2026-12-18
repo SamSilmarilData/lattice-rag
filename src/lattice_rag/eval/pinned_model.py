@@ -168,14 +168,21 @@ class PinnedModel:
         limit (see :meth:`_plan_next_call`)."""
         if not self.remaining_requests or self.remaining_requests >= calls:
             return False
-        logger.error(
+        logger.warning(
             "pinned_model_short_of_requests",
             model=self.model,
             remaining=self.remaining_requests,
             needed=calls,
         )
-        self.stopped_for = EvalCompletion.SHORT_OF_REQUESTS
+        self.stop(EvalCompletion.SHORT_OF_REQUESTS)
         return True
+
+    def stop(self, reason: EvalCompletion) -> None:
+        """Stop the run: from now on every call raises :class:`RunStoppedError`."""
+        logger.error(
+            "pinned_run_stopped", reason=str(reason), provider=str(self.provider), model=self.model
+        )
+        self.stopped_for = reason
 
     async def _pace(self) -> None:
         """Wait out the fixed pace and whatever the last answer's limits asked for."""
@@ -205,8 +212,7 @@ class PinnedModel:
         """Wait before the next call, or stop the run at the daily limit: when the wait, on
         top of the assumed waits already ``waited`` for this call, passes two minutes."""
         if waited + seconds > DAILY_LIMIT_WAIT_SECONDS:
-            logger.error("pinned_model_daily_limit", provider=str(self.provider), model=self.model)
-            self.stopped_for = EvalCompletion.DAILY_LIMIT
+            self.stop(EvalCompletion.DAILY_LIMIT)
             self._refuse()
         await self._sleep(seconds)
 

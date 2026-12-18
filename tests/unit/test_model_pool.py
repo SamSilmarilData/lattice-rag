@@ -405,3 +405,21 @@ async def test_a_hung_first_member_times_out_and_falls_through_on_both_paths():
     text = await asyncio.wait_for(_drain(synth, outcome), timeout=2)
     assert text == "Gemini answer."
     assert (outcome.model, outcome.degraded, outcome.error) == ("g", False, None)
+
+
+@pytest.mark.parametrize("entry_point", ["synthesize", "stream"])
+async def test_the_failure_log_says_what_happens_next(caplog, entry_point):
+    """The last member's failure goes to the fallback, not to a next member."""
+    synth = ResilientSynthesizer(
+        pool=_pool((GROQ, "a", FakeModel(throttled=True)), (GEMINI, "b", FakeModel(throttled=True)))
+    )
+
+    with caplog.at_level("WARNING", logger="lattice_rag.generation.resilient_synthesizer"):
+        if entry_point == "synthesize":
+            await synth.synthesize("q", [])
+        else:
+            await _drain(synth, StreamOutcome())
+
+    first, last = (r.getMessage() for r in caplog.records)
+    assert first.startswith("groq:a") and "trying the next pool member" in first
+    assert last.startswith("gemini:b") and "no pool member left, using the fallback" in last

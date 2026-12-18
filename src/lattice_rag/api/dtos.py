@@ -304,6 +304,9 @@ class EvalCompletion(StrEnum):
     # The provider reported fewer requests left than the remaining queries need: the run
     # stopped before spending them on a run that could not finish
     SHORT_OF_REQUESTS = "short_of_requests"
+    # Several queries in a row got no answer from the pinned model (timeouts, 5xx): the
+    # provider is down, and waiting out every query's timeouts would outlast the run's job
+    PROVIDER_DOWN = "provider_down"
 
 
 class FloorRule(StrEnum):
