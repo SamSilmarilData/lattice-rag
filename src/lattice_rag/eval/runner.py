@@ -43,6 +43,11 @@ logger = structlog.get_logger(__name__)
 # Fixed failure codes on EvalQueryResult.error; exception text stays in the logs
 PIPELINE_ERROR = EvalQueryError.PIPELINE_ERROR
 JUDGE_ERROR = EvalQueryError.JUDGE_ERROR
+# Why an incomplete pinned run stopped, in the words of its reports
+INCOMPLETE_REASONS: dict[EvalCompletion, str] = {
+    EvalCompletion.DAILY_LIMIT: "daily limit",
+    EvalCompletion.SHORT_OF_REQUESTS: "too few requests left",
+}
 # Failures that leave a pinned run's query without an answer from the pinned model
 _NOT_ANSWERS = frozenset({EvalQueryError.PROVIDER_DEGRADED, EvalQueryError.NO_ANSWER_TEXT})
 
@@ -153,11 +158,11 @@ class EvalRunner:
                             await asyncio.sleep(1.8)
                         return await _evaluate(item, None)
                     # The pinned model paces its own calls
-                    if pinned.daily_limit_reached or pinned.short_of_requests(calls_left[idx]):
+                    if pinned.stopped_for is not None or pinned.short_of_requests(calls_left[idx]):
                         return None
                     with pinned.watch() as watch:
                         result = await _evaluate(item, watch)
-                    return None if watch.daily_limit else result
+                    return None if watch.stopped else result
 
             async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult:
                 query = item.query
@@ -289,15 +294,15 @@ class EvalRunner:
         report = _apply_gate([item for item, _ in reached], results, baseline)
         if pinned is None:
             return report
-        incomplete = bool(not_reached)
+        completion = pinned.stopped_for or EvalCompletion.COMPLETE
         return msgspec.structs.replace(
             report,
             # Only answers: a blank one or the FAQ/offline fallback is no model's answer
             answers_by_model=model_mix([r for r in results if r.error not in _NOT_ANSWERS]),
             pinned_model=pinned.member.label,
-            completion=EvalCompletion.DAILY_LIMIT if incomplete else EvalCompletion.COMPLETE,
+            completion=completion,
             not_reached=not_reached,
-            passed_gate=report.passed_gate and not incomplete,
+            passed_gate=report.passed_gate and completion is EvalCompletion.COMPLETE,
         )
 
     @staticmethod
@@ -516,8 +521,9 @@ def _pinned_lines(report: EvalRunResponse) -> list[str]:
     lines = [f"- **Pinned Eval Model**: {report.pinned_model}"]
     if report.completion != EvalCompletion.COMPLETE:
         lines.append(
-            f"- **Incomplete** (daily limit): {_plural(len(report.not_reached), 'query', 'queries')}"
-            f" not reached: {', '.join(report.not_reached)}"
+            f"- **Incomplete** ({INCOMPLETE_REASONS[report.completion]}): "
+            f"{_plural(len(report.not_reached), 'query', 'queries')} not reached: "
+            f"{', '.join(report.not_reached)}"
         )
     return lines
 

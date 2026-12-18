@@ -20,6 +20,7 @@ from typing import Any, Final
 
 import structlog
 
+from lattice_rag.api.dtos import EvalCompletion
 from lattice_rag.config import (
     DEFAULT_LLM_MAX_TOKENS,
     ModelSpec,
@@ -53,11 +54,11 @@ FIXED_PACE_SECONDS: Final[dict[GenerationProvider, float]] = {GenerationProvider
 DEFAULT_FIXED_PACE_SECONDS: Final = 4.0
 
 
-class DailyLimitError(RuntimeError):
-    """The pinned model's provider will not answer again within ``DAILY_LIMIT_WAIT_SECONDS``."""
+class RunStoppedError(RuntimeError):
+    """The pinned run has stopped (see :attr:`PinnedModel.stopped_for`): no more calls."""
 
     def __init__(self) -> None:
-        super().__init__("daily limit reached")
+        super().__init__("pinned run stopped")
 
 
 @dataclass
@@ -66,14 +67,16 @@ class QueryWatch:
 
     provider: GenerationProvider
     model: str
-    daily_limit: bool = False
+    # The run stopped during this query, which therefore was not answered
+    stopped: bool = False
     # The model answered without text; the Resilient Synthesizer counts that as a failure
     no_answer_text: bool = False
 
     @property
     def retryable(self) -> bool:
-        """Whether asking again could help: not after a daily limit or an answer without text."""
-        return not (self.daily_limit or self.no_answer_text)
+        """Whether asking again could help: not once the run stopped or after an answer
+        without text."""
+        return not (self.stopped or self.no_answer_text)
 
 
 _watching: ContextVar[QueryWatch | None] = ContextVar("pinned_query_watch", default=None)
@@ -93,7 +96,8 @@ def pinned_eval_model(baseline: Baseline, env: Mapping[str, str]) -> ModelSpec:
         spec = parse_model_spec(baseline.pinned_model)
     except ValueError as e:
         raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
-    if "@" in baseline.pinned_model.removeprefix(f"{spec.provider}:@"):
+    # Only Gemini members take ``@thinking``, and Gemini model names hold no "@"
+    if spec.provider is GenerationProvider.GEMINI and "@" in baseline.pinned_model:
         return spec
     return next((d for d in defaults if d.label == spec.label), spec)
 
@@ -106,13 +110,6 @@ def _is_rate_limit(error: BaseException) -> bool:
             return True
         cause = cause.__cause__
     return False
-
-
-def _retry_delay(error: Exception, attempt: ProviderOutcome) -> float | None:
-    """How long to wait before asking again; ``None`` when the failure is not a rate limit."""
-    if attempt.rate_limit is not None and attempt.rate_limit.retry_after_seconds is not None:
-        return attempt.rate_limit.retry_after_seconds
-    return UNSTATED_RETRY_SECONDS if _is_rate_limit(error) else None
 
 
 def _hand_over(attempt: ProviderOutcome, outcome: ProviderOutcome | None) -> None:
@@ -146,7 +143,8 @@ class PinnedModel:
         )
         self._sleep = sleep
         self._clock = clock
-        self.daily_limit_reached = False
+        # Why the run stopped; None while it goes on
+        self.stopped_for: EvalCompletion | None = None
         self._last_call_at: float | None = None
         # What the last answer's reported limits ask the next call to wait
         self._limit_wait = 0.0
@@ -165,9 +163,10 @@ class PinnedModel:
 
     def short_of_requests(self, calls: int) -> bool:
         """Whether the provider said fewer requests are left than ``calls``; if so the run
-        stops here, as at its daily limit, instead of spending them on a run that cannot
-        finish."""
-        if self.remaining_requests is None or self.remaining_requests >= calls:
+        stops here (``SHORT_OF_REQUESTS``) instead of spending them on a run that cannot
+        finish. With none left the reset time decides instead: a short wait, or the daily
+        limit (see :meth:`_plan_next_call`)."""
+        if not self.remaining_requests or self.remaining_requests >= calls:
             return False
         logger.error(
             "pinned_model_short_of_requests",
@@ -175,7 +174,7 @@ class PinnedModel:
             remaining=self.remaining_requests,
             needed=calls,
         )
-        self.daily_limit_reached = True
+        self.stopped_for = EvalCompletion.SHORT_OF_REQUESTS
         return True
 
     async def _pace(self) -> None:
@@ -202,19 +201,20 @@ class PinnedModel:
             waits.append(limits.reset_tokens_seconds or 0.0)
         self._limit_wait = max(waits)
 
-    async def _wait(self, seconds: float) -> None:
-        """Wait before the next call, or stop the run when the wait is a daily limit."""
-        if seconds > DAILY_LIMIT_WAIT_SECONDS:
-            self._stop()
+    async def _wait(self, seconds: float, *, waited: float = 0.0) -> None:
+        """Wait before the next call, or stop the run at the daily limit: when the wait, on
+        top of the assumed waits already ``waited`` for this call, passes two minutes."""
+        if waited + seconds > DAILY_LIMIT_WAIT_SECONDS:
+            logger.error("pinned_model_daily_limit", provider=str(self.provider), model=self.model)
+            self.stopped_for = EvalCompletion.DAILY_LIMIT
+            self._refuse()
         await self._sleep(seconds)
 
-    def _stop(self) -> None:
-        if not self.daily_limit_reached:
-            logger.error("pinned_model_daily_limit", provider=str(self.provider), model=self.model)
-        self.daily_limit_reached = True
+    @staticmethod
+    def _refuse() -> None:
         if (watch := _watching.get()) is not None:
-            watch.daily_limit = True
-        raise DailyLimitError()
+            watch.stopped = True
+        raise RunStoppedError()
 
     @property
     def member(self) -> PoolMember:
@@ -246,15 +246,16 @@ class PinnedModel:
     ) -> str:
         """Answer from the pinned model, waiting out every per-minute rate limit.
 
-        Raises :class:`DailyLimitError` once waiting for this call passes
-        ``DAILY_LIMIT_WAIT_SECONDS`` (the daily limit), and the adapter's error at once for
-        anything but a 429 (a timeout, a 5xx). ``outcome`` gets the
-        last call's facts, as an adapter's would.
+        A stated retry delay over two minutes is the daily limit; a 429 that states none
+        waits ``UNSTATED_RETRY_SECONDS``, and those assumed waits add up toward the same two
+        minutes. Raises :class:`RunStoppedError` once the run has stopped, and the adapter's
+        error at once for anything but a 429 (a timeout, a 5xx). ``outcome`` gets the last
+        call's facts, as an adapter's would.
         """
-        waited = 0.0
+        assumed = 0.0
         while True:
-            if self.daily_limit_reached:
-                self._stop()
+            if self.stopped_for is not None:
+                self._refuse()
             await self._pace()
             attempt = ProviderOutcome()
             try:
@@ -262,15 +263,17 @@ class PinnedModel:
                     query, context_chunks, graph_context, max_tokens=max_tokens, outcome=attempt
                 )
             except Exception as e:
-                wait = _retry_delay(e, attempt)
-                if wait is None:
+                stated = attempt.rate_limit.retry_after_seconds if attempt.rate_limit else None
+                if stated is None and not _is_rate_limit(e):
                     _hand_over(attempt, outcome)
                     raise
+                wait = UNSTATED_RETRY_SECONDS if stated is None else stated
                 logger.info("pinned_model_rate_limited", wait_seconds=wait, model=self.model)
-                waited += wait
-                if waited > DAILY_LIMIT_WAIT_SECONDS:
-                    self._stop()
-                await self._sleep(wait)
+                if stated is None:
+                    await self._wait(wait, waited=assumed)
+                    assumed += wait
+                else:
+                    await self._wait(wait)
                 continue
             self._plan_next_call(attempt)
             _hand_over(attempt, outcome)

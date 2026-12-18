@@ -97,8 +97,18 @@ class QuotaExceededError(Exception):
     code = 429
 
 
+class TooManyRequestsError(Exception):
+    """An OpenAI-style SDK's 429 (Groq, Cloudflare) that carries no retry delay."""
+
+    status_code = 429
+
+
 def refused_without_a_delay(outcome: ProviderOutcome) -> None:
     raise ProviderError("429 RESOURCE_EXHAUSTED") from QuotaExceededError()
+
+
+def refused_by_status_without_a_delay(outcome: ProviderOutcome) -> None:
+    raise ProviderError("429 Too Many Requests") from TooManyRequestsError()
 
 
 class Sleeps(list[float]):
@@ -169,14 +179,14 @@ def _evaluator() -> AsyncMock:
 
 @pytest.fixture
 def files(tmp_path: Path) -> Any:
-    def write(queries: int = 1) -> tuple[Path, Path]:
+    def write(queries: int = 1, chitchat: frozenset[int] = frozenset()) -> tuple[Path, Path]:
         items = [
             {
                 "id": f"q{i}",
                 "query": f"Question {i}",
-                "slice": "unanswerable",
+                "slice": "chitchat" if i in chitchat else "unanswerable",
                 "case": "direct",
-                "expected_route": "hybrid",
+                "expected_route": "chitchat" if i in chitchat else "hybrid",
                 "reference_answer": "R",
                 "gold_passages": [],
             }
@@ -219,7 +229,11 @@ def _pinned(
 
 
 async def _run(
-    pinned: PinnedModel, files: Any, queries: int = 1, runner_sleeps: Sleeps | None = None
+    pinned: PinnedModel,
+    files: Any,
+    queries: int = 1,
+    runner_sleeps: Sleeps | None = None,
+    chitchat: frozenset[int] = frozenset(),
 ) -> Any:
     runner = EvalRunner(
         _orchestrator(pinned),
@@ -228,7 +242,7 @@ async def _run(
         degraded_retry_delay=5.0,
         sleep=runner_sleeps if runner_sleeps is not None else Sleeps(),
     )
-    return await runner.run_evaluation(*files(queries))
+    return await runner.run_evaluation(*files(queries, chitchat))
 
 
 async def test_a_short_rate_limit_waits_and_asks_the_same_model_again(files):
@@ -407,8 +421,9 @@ async def test_a_wait_of_exactly_two_minutes_is_still_waited_out(files):
     assert report.results[0].error is None
 
 
-async def test_a_rate_limit_without_a_retry_delay_waits_a_minute_and_asks_again(files):
-    provider = FakeProvider(refused_without_a_delay, "An answer.")
+@pytest.mark.parametrize("refusal", [refused_without_a_delay, refused_by_status_without_a_delay])
+async def test_a_rate_limit_without_a_retry_delay_waits_a_minute_and_asks_again(files, refusal):
+    provider = FakeProvider(refusal, "An answer.")
     sleeps = Sleeps()
 
     report = await _run(_pinned(provider, sleeps, fixed_pace_seconds=0), files)
@@ -452,5 +467,31 @@ async def test_the_run_stops_before_a_query_when_too_few_requests_remain_for_the
     assert [r.query_id for r in report.results] == reached
     assert len(provider.calls) == len(reached)
     if reached != ["q1", "q2", "q3"]:
-        assert report.completion == "daily_limit"
+        # Not the daily limit: the provider would still answer, but not every query
+        assert report.completion == "short_of_requests"
         assert report.not_reached == ["q2", "q3"]
+        markdown = EvalRunner.format_markdown_report(report)
+        assert "**Incomplete** (too few requests left): 2 queries not reached" in markdown
+
+
+async def test_stated_per_minute_waits_are_each_waited_out_however_many_in_a_row(files):
+    """Only one wait over two minutes is the daily limit; three of 50 s are not."""
+    provider = FakeProvider(*[rate_limited(50.0)] * 3, "An answer.")
+    sleeps = Sleeps()
+
+    report = await _run(_pinned(provider, sleeps, fixed_pace_seconds=0), files)
+
+    assert sleeps == [50.0, 50.0, 50.0]
+    assert report.results[0].error is None
+
+
+async def test_chitchat_queries_need_no_request_so_they_do_not_stop_the_run(files):
+    """After q1, one request is left: q2 needs it and q3 is chitchat, which never generates."""
+    provider = FakeProvider(("An answer.", groq_limits(requests=1, tokens=7000)))
+
+    report = await _run(
+        _pinned(provider, Sleeps(), fixed_pace_seconds=0), files, 3, chitchat=frozenset({3})
+    )
+
+    assert report.completion == "complete"
+    assert [r.query_id for r in report.results] == ["q1", "q2", "q3"]

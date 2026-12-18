@@ -554,7 +554,7 @@ def run_eval(
     from lattice_rag.eval import EvalRunner, JevEvaluator
     from lattice_rag.eval.gate import BaselineError, format_metric, load_baseline
     from lattice_rag.eval.pinned_model import pinned_eval_model
-    from lattice_rag.eval.runner import token_summary
+    from lattice_rag.eval.runner import INCOMPLETE_REASONS, token_summary
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode
 
@@ -637,7 +637,7 @@ def run_eval(
 
             if resp.completion != EvalCompletion.COMPLETE:
                 click.echo(
-                    f"\n✗ INCOMPLETE: {pinned.label} reached its daily limit; "
+                    f"\n✗ INCOMPLETE ({pinned.label}: {INCOMPLETE_REASONS[resp.completion]}): "
                     f"{len(resp.not_reached)} queries not reached: {', '.join(resp.not_reached)}"
                 )
             elif resp.passed_gate:

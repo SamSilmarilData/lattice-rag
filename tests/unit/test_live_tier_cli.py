@@ -642,3 +642,18 @@ async def test_harness_for_a_pinned_run_never_opens_the_breaker(offline_services
         await synthesizer.synthesize("q", [])
 
     assert synthesizer.circuit_status == "closed"
+
+
+async def test_harness_gives_the_pinned_run_productions_answer_budget(
+    offline_services, monkeypatch
+):
+    """massive_context gets max(1536, LLM_MAX_TOKENS), as in production."""
+    monkeypatch.setattr("lattice_rag.eval.pinned_model.DEFAULT_FIXED_PACE_SECONDS", 0.0)
+    monkeypatch.setenv("LLM_MAX_TOKENS", "2000")
+    h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
+    adapter = h["pinned"].client
+    adapter.synthesize = AsyncMock(return_value="An answer.")
+
+    await h["orchestrator"].synthesizer.synthesize("q", [], route="massive_context")
+
+    assert adapter.synthesize.await_args.kwargs["max_tokens"] == 2000

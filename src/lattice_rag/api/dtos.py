@@ -301,6 +301,9 @@ class EvalCompletion(StrEnum):
     # The Pinned Eval Model's provider refused for longer than a per-minute wait: the run
     # stopped, and ``not_reached`` lists the queries it never answered
     DAILY_LIMIT = "daily_limit"
+    # The provider reported fewer requests left than the remaining queries need: the run
+    # stopped before spending them on a run that could not finish
+    SHORT_OF_REQUESTS = "short_of_requests"
 
 
 class FloorRule(StrEnum):
