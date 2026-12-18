@@ -44,7 +44,11 @@ UNSTATED_RETRY_SECONDS: Final = 60.0
 
 # The least time between two calls' starts, for request-per-minute limits no header reports.
 # Groq allows 10 requests a minute per model (confirmed 2026-12-17). Gemini and Cloudflare
-# report no limits at all (checked 2026-12-18): 4 s keeps under 15 requests a minute.
+# report no limits at all (checked 2026-12-18), and Google publishes no per-minute figure
+# for gemini-3.5-flash-lite (checked 2026-12-19; AI Studio shows a project's own limits):
+# 4 s, under 15 requests a minute, is an assumption, and a 429 is waited out if it is wrong.
+# Gemini's daily refusal carries a RetryInfo of hours (reported as about 86,000 s), which
+# DAILY_LIMIT_WAIT_SECONDS already reads as the daily limit.
 FIXED_PACE_SECONDS: Final[dict[GenerationProvider, float]] = {GenerationProvider.GROQ: 6.0}
 DEFAULT_FIXED_PACE_SECONDS: Final = 4.0
 
@@ -146,6 +150,8 @@ class PinnedModel:
         self._last_call_at: float | None = None
         # What the last answer's reported limits ask the next call to wait
         self._limit_wait = 0.0
+        # Requests the provider said were left after the last answer; None when it said nothing
+        self.remaining_requests: int | None = None
 
     @contextmanager
     def watch(self) -> Iterator[QueryWatch]:
@@ -156,6 +162,21 @@ class PinnedModel:
             yield watch
         finally:
             _watching.reset(token)
+
+    def short_of_requests(self, calls: int) -> bool:
+        """Whether the provider said fewer requests are left than ``calls``; if so the run
+        stops here, as at its daily limit, instead of spending them on a run that cannot
+        finish."""
+        if self.remaining_requests is None or self.remaining_requests >= calls:
+            return False
+        logger.error(
+            "pinned_model_short_of_requests",
+            model=self.model,
+            remaining=self.remaining_requests,
+            needed=calls,
+        )
+        self.daily_limit_reached = True
+        return True
 
     async def _pace(self) -> None:
         """Wait out the fixed pace and whatever the last answer's limits asked for."""
@@ -170,6 +191,7 @@ class PinnedModel:
         """Read the answer's rate limits: with no requests left, or fewer tokens left than
         this call spent, the next call waits for that window to reset."""
         limits = attempt.rate_limit
+        self.remaining_requests = None if limits is None else limits.remaining_requests
         if limits is None:
             return
         waits = [0.0]

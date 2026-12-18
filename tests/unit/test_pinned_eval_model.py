@@ -437,3 +437,20 @@ async def test_failures_in_a_row_never_skip_the_only_model(files):
 
     assert len(provider.calls) == 5
     assert [r.error for r in report.results] == [EvalQueryError.NO_ANSWER_TEXT] * 4 + [None]
+
+
+@pytest.mark.parametrize(("left", "reached"), [(1, ["q1"]), (2, ["q1", "q2", "q3"])])
+async def test_the_run_stops_before_a_query_when_too_few_requests_remain_for_the_rest(
+    files, left, reached
+):
+    """A partial run cannot be resumed, so the requests it would spend are wasted: with
+    fewer requests left than the remaining queries need, it stops before spending them."""
+    provider = FakeProvider(("An answer.", groq_limits(requests=left, tokens=7000)))
+
+    report = await _run(_pinned(provider, Sleeps(), fixed_pace_seconds=0), files, queries=3)
+
+    assert [r.query_id for r in report.results] == reached
+    assert len(provider.calls) == len(reached)
+    if reached != ["q1", "q2", "q3"]:
+        assert report.completion == "daily_limit"
+        assert report.not_reached == ["q2", "q3"]

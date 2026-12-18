@@ -138,6 +138,12 @@ class EvalRunner:
             effective_concurrency = 1 if sequential else max_concurrency
             semaphore = asyncio.Semaphore(effective_concurrency)
 
+            # Generation calls the queries from each index on need at least: chitchat none
+            calls_left = [
+                sum(q.slice != "chitchat" for q in queries_data[i:])
+                for i in range(len(queries_data))
+            ]
+
             async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
                 """The query's result; ``None`` when the pinned model's daily limit stopped
                 the run before this query was answered."""
@@ -147,7 +153,7 @@ class EvalRunner:
                             await asyncio.sleep(1.8)
                         return await _evaluate(item, None)
                     # The pinned model paces its own calls
-                    if pinned.daily_limit_reached:
+                    if pinned.daily_limit_reached or pinned.short_of_requests(calls_left[idx]):
                         return None
                     with pinned.watch() as watch:
                         result = await _evaluate(item, watch)
