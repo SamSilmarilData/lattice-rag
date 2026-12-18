@@ -290,9 +290,9 @@ async def test_a_stream_of_only_whitespace_falls_through_like_a_blank_answer():
     assert (outcome.model, outcome.degraded) == ("b", False)
 
 
-async def test_leading_whitespace_is_kept_once_answer_text_arrives():
+async def test_whitespace_is_streamed_unchanged_once_answer_text_arrives():
     async def leading(q, c, g=None, **_kw):
-        for tok in ("\n", " ", "Answer."):
+        for tok in ("\n", " ", "Answer", " ", "continues.", "\n"):
             yield tok
 
     first = MagicMock()
@@ -300,26 +300,24 @@ async def test_leading_whitespace_is_kept_once_answer_text_arrives():
     synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", first)))
 
     outcome = StreamOutcome()
-    assert await _drain(synth, outcome) == "\n Answer."
+    assert await _drain(synth, outcome) == "\n Answer continues.\n"
     assert (outcome.model, outcome.degraded) == ("g", False)
 
 
-async def test_a_member_with_no_answer_text_counts_against_its_breaker_on_both_paths():
-    for path in ("buffered", "stream"):
-        first = FakeModel("")
-        second = FakeModel("Answer from the second member.")
-        synth = ResilientSynthesizer(
-            pool=_pool((GEMINI, "g", first), (GROQ, "b", second)), fail_max=2
-        )
-        for _ in range(3):
-            if path == "buffered":
-                await synth.synthesize("q", [])
-            else:
-                await _drain(synth, StreamOutcome())
+@pytest.mark.parametrize("path", ["buffered", "stream"])
+async def test_a_member_with_no_answer_text_counts_against_its_breaker(path):
+    first = FakeModel("")
+    second = FakeModel("Answer from the second member.")
+    synth = ResilientSynthesizer(pool=_pool((GEMINI, "g", first), (GROQ, "b", second)), fail_max=2)
+    for _ in range(3):
+        if path == "buffered":
+            await synth.synthesize("q", [])
+        else:
+            await _drain(synth, StreamOutcome())
 
-        assert synth.circuit_states["gemini:g"] == "open", path
-        # The open breaker skips the member on the third request
-        assert first.calls == 2, path
+    assert synth.circuit_states["gemini:g"] == "open"
+    # The open breaker skips the member on the third request
+    assert first.calls == 2
 
 
 async def test_a_failed_members_usage_is_not_billed_to_the_next_member():
