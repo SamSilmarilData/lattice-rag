@@ -8,6 +8,7 @@ and waits go to a recording ``sleep`` so nothing really waits.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
 from lattice_rag.orchestration.graph import RAGOrchestrator
 from lattice_rag.routing.router import RouteDecision
+from lattice_rag.security import configure_structlog
 from lattice_rag.storage.db import SubgraphResult
 from lattice_rag.token_usage import TokenUsage
 from lattice_rag.vocabulary import GenerationProvider
@@ -547,3 +549,14 @@ async def test_the_requests_still_needed_are_counted_from_the_next_query_to_the_
     assert len(provider.calls) == 1
     assert report.completion == "short_of_requests"
     assert report.not_reached == ["q2", "q3", "q4"]
+
+
+async def test_an_answer_without_text_is_logged_against_the_pinned_model(files, caplog):
+    """The synthesizer has fallen back by then, so the pipeline names no model."""
+    configure_structlog()  # structlog through stdlib, as in the app and CLI
+    caplog.set_level(logging.ERROR)
+
+    await _run(_pinned(FakeProvider(" "), Sleeps(), fixed_pace_seconds=0), files)
+
+    (line,) = [m for r in caplog.records if "eval_query_no_answer_text" in (m := r.getMessage())]
+    assert "model='gemini-3.5-flash-lite'" in line

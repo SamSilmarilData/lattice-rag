@@ -235,7 +235,7 @@ class EvalRunner:
                 if pipeline_state.degraded and watch is not None and watch.no_answer_text:
                     # The pinned model answered, without text: not the provider being down
                     logger.error(
-                        "eval_query_no_answer_text", **query_fingerprint(query), model=model
+                        "eval_query_no_answer_text", **query_fingerprint(query), model=watch.model
                     )
                     return failed(
                         EvalQueryError.NO_ANSWER_TEXT,
