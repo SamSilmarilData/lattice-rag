@@ -214,18 +214,20 @@ class EvalRunner:
 
                 def failed(
                     error: EvalQueryError,
-                    provider: GenerationProvider | None = provider,
-                    model: str | None = model,
+                    *,
+                    by_provider: GenerationProvider | None = provider,
+                    by_model: str | None = model,
                 ) -> EvalQueryResult:
-                    """A failed, unjudged result for a query whose pipeline ran."""
+                    """A failed, unjudged result for a query whose pipeline ran, attributed to
+                    the pipeline's provider and model unless ``by_provider``/``by_model`` say."""
                     return EvalQueryResult(
                         query=query,
                         passed=False,
                         error=error,
                         chosen_route=chosen_route,
                         route_verified=route_verified,
-                        provider=provider,
-                        model=model,
+                        provider=by_provider,
+                        model=by_model,
                         graph_recall=graph_recall,
                         usage_by_model=usage,
                     )
@@ -236,7 +238,9 @@ class EvalRunner:
                         "eval_query_no_answer_text", **query_fingerprint(query), model=model
                     )
                     return failed(
-                        EvalQueryError.NO_ANSWER_TEXT, provider=watch.provider, model=watch.model
+                        EvalQueryError.NO_ANSWER_TEXT,
+                        by_provider=watch.provider,
+                        by_model=watch.model,
                     )
                 if pipeline_state.degraded:
                     logger.error(

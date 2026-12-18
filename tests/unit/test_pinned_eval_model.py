@@ -535,3 +535,15 @@ async def test_a_run_whose_last_queries_were_degraded_is_still_complete(files):
     assert report.failed_queries == 3
     assert report.passed_gate is False
     assert "**Incomplete**" not in EvalRunner.format_markdown_report(report)
+
+
+async def test_the_requests_still_needed_are_counted_from_the_next_query_to_the_end(files):
+    """After q1, two requests are left and q2, q3 and q4 still need three: the run stops.
+    Counting from the start instead would say q2 needs two and carry on."""
+    provider = FakeProvider(("An answer.", groq_limits(requests=2, tokens=7000)))
+
+    report = await _run(_pinned(provider, Sleeps(), fixed_pace_seconds=0), files, queries=4)
+
+    assert len(provider.calls) == 1
+    assert report.completion == "short_of_requests"
+    assert report.not_reached == ["q2", "q3", "q4"]
