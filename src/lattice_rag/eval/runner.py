@@ -12,6 +12,7 @@ import msgspec
 import structlog
 
 from lattice_rag.api.dtos import (
+    EvalCompletion,
     EvalQueryError,
     EvalQueryResult,
     EvalRunResponse,
@@ -27,6 +28,7 @@ from lattice_rag.eval.gate import (
 )
 from lattice_rag.eval.gate import format_metric as _fmt
 from lattice_rag.eval.gold_set import GoldQuery, load_gold_set
+from lattice_rag.eval.pinned_model import PinnedModel, QueryWatch
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.orchestration.graph import RAGOrchestrator
 from lattice_rag.retrieval.embeddings import EmbeddingService
@@ -54,14 +56,20 @@ class EvalRunner:
         extractor: EntityExtractor | None = None,
         degraded_retry_delay: float = 5.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        pinned: PinnedModel | None = None,
     ) -> None:
-        """Initialize EvalRunner with orchestrator, Jev evaluator, and optional support services."""
+        """Initialize EvalRunner with orchestrator, Jev evaluator, and optional support services.
+
+        ``pinned`` is the Pinned Eval Model the orchestrator's one-member pool wraps
+        (``lattice-rag eval``); ``None`` keeps the production pool (Eval Jobs).
+        """
         self.orchestrator = orchestrator
         self.evaluator = evaluator
         self.embedding_service = embedding_service
         self.extractor = extractor
         self.degraded_retry_delay = degraded_retry_delay
         self._sleep = sleep
+        self.pinned = pinned
 
     async def run_evaluation(
         self,
@@ -89,6 +97,7 @@ class EvalRunner:
         if limit is not None and limit > 0:
             queries_data = queries_data[:limit]
 
+        pinned = self.pinned
         active_orchestrator = self.orchestrator
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         temp_store: LatticeStore | None = None
@@ -122,118 +131,143 @@ class EvalRunner:
                 )
 
             # For suites with >5 queries, enforce concurrency 1 and inter-query pacing to avoid Groq 1000 OTPM rate limits
-            effective_concurrency = 1 if len(queries_data) > 5 else max_concurrency
+            # A pinned run goes one query at a time, so its pacing sees every call in order
+            sequential = pinned is not None or len(queries_data) > 5
+            effective_concurrency = 1 if sequential else max_concurrency
             semaphore = asyncio.Semaphore(effective_concurrency)
 
-            async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult:
+            async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
+                """The query's result; ``None`` when the pinned model's daily limit stopped
+                the run before this query was answered."""
                 async with semaphore:
-                    if idx > 0 and len(queries_data) > 5:
-                        await asyncio.sleep(1.8)
+                    if pinned is None:
+                        if idx > 0 and len(queries_data) > 5:
+                            await asyncio.sleep(1.8)
+                        return await _evaluate(item, None)
+                    # The pinned model paces its own calls
+                    if pinned.daily_limit_reached:
+                        return None
+                    with pinned.watch() as watch:
+                        result = await _evaluate(item, watch)
+                    return None if watch.daily_limit else result
 
-                    query = item.query
-                    usage: UsageByModel = {}
+            async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult:
+                query = item.query
+                usage: UsageByModel = {}
 
-                    try:
-                        # Bypass Tier 1 so every query is freshly evaluated and eval
-                        # answers (possibly from the ephemeral corpus) never reach users
+                try:
+                    # Bypass Tier 1 so every query is freshly evaluated and eval
+                    # answers (possibly from the ephemeral corpus) never reach users
+                    pipeline_state = await active_orchestrator.run(query, use_cache=False)
+                    usage = pipeline_state.usage_by_model
+                    if pipeline_state.degraded and (watch is None or watch.retryable):
+                        # No pool member answered: one retry after a pause; a still
+                        # degraded answer fails the query.
+                        # The pause keeps the semaphore slot on purpose: releasing it would
+                        # let the next query call Groq inside the same rate-limit window
+                        # the pause is waiting out.
+                        await self._sleep(self.degraded_retry_delay)
                         pipeline_state = await active_orchestrator.run(query, use_cache=False)
-                        usage = pipeline_state.usage_by_model
-                        if pipeline_state.degraded:
-                            # No pool member answered: one retry after a pause; a still
-                            # degraded answer fails the query.
-                            # The pause keeps the semaphore slot on purpose: releasing it would
-                            # let the next query call Groq inside the same rate-limit window
-                            # the pause is waiting out.
-                            await self._sleep(self.degraded_retry_delay)
-                            pipeline_state = await active_orchestrator.run(query, use_cache=False)
-                            usage = merge_usage([usage, pipeline_state.usage_by_model])
-                    except Exception as e:
-                        # A pipeline error fails the query; it is never judged as an answer
-                        logger.error(
-                            "eval_query_execution_failed",
-                            **query_fingerprint(query),
-                            error=sanitize_error_detail(str(e)),
-                        )
-                        return EvalQueryResult(
-                            query=query,
-                            passed=False,
-                            error=PIPELINE_ERROR,
-                            usage_by_model=usage,
-                        )
-
-                    chosen_route = cast("Route", pipeline_state.route)
-                    route_verified = pipeline_state.route_verified
-                    provider = pipeline_state.provider
-                    model = pipeline_state.model
-                    graph_recall = graph_recall_of(
-                        item.expected_entities, pipeline_state.graph_context
+                        usage = merge_usage([usage, pipeline_state.usage_by_model])
+                except Exception as e:
+                    # A pipeline error fails the query; it is never judged as an answer
+                    logger.error(
+                        "eval_query_execution_failed",
+                        **query_fingerprint(query),
+                        error=sanitize_error_detail(str(e)),
                     )
-                    if pipeline_state.degraded:
-                        logger.error(
-                            "eval_query_provider_degraded",
-                            **query_fingerprint(query),
-                            provider=provider,
-                            model=model,
-                        )
-                        return EvalQueryResult(
-                            query=query,
-                            passed=False,
-                            error=EvalQueryError.PROVIDER_DEGRADED,
-                            chosen_route=chosen_route,
-                            route_verified=route_verified,
-                            provider=provider,
-                            model=model,
-                            graph_recall=graph_recall,
-                            usage_by_model=usage,
-                        )
+                    return EvalQueryResult(
+                        query=query,
+                        passed=False,
+                        error=PIPELINE_ERROR,
+                        usage_by_model=usage,
+                    )
 
-                    try:
-                        judged = await self.evaluator.evaluate_query(
-                            query=query,
-                            retrieved_chunks=pipeline_state.filtered_chunks,
-                            generated_answer=pipeline_state.answer,
-                            ground_truth=item.reference_answer,
-                            metrics=metrics_for_slice(item.slice),
-                            thresholds=pass_thresholds,
-                            # Judge the graph the generator received, not the whole traversal
-                            graph_context=pipeline_state.prompt_graph_context,
-                        )
-                        return msgspec.structs.replace(
-                            judged,
-                            chosen_route=chosen_route,
-                            route_verified=route_verified,
-                            provider=provider,
-                            model=model,
-                            graph_recall=graph_recall,
-                            usage_by_model=usage,
-                        )
-                    except Exception as e:
-                        # Fail the query rather than aborting the run
-                        logger.error(
-                            "eval_query_scoring_failed",
-                            **query_fingerprint(query),
-                            error=sanitize_error_detail(str(e)),
-                        )
-                        return EvalQueryResult(
-                            query=query,
-                            passed=False,
-                            error=JUDGE_ERROR,
-                            chosen_route=chosen_route,
-                            route_verified=route_verified,
-                            provider=provider,
-                            model=model,
-                            graph_recall=graph_recall,
-                            usage_by_model=usage,
-                        )
+                chosen_route = cast("Route", pipeline_state.route)
+                route_verified = pipeline_state.route_verified
+                provider = pipeline_state.provider
+                model = pipeline_state.model
+                graph_recall = graph_recall_of(item.expected_entities, pipeline_state.graph_context)
+                if pipeline_state.degraded and watch is not None and watch.no_answer_text:
+                    # The pinned model answered, without text: not the provider being down
+                    logger.error(
+                        "eval_query_no_answer_text", **query_fingerprint(query), model=model
+                    )
+                    return EvalQueryResult(
+                        query=query,
+                        passed=False,
+                        error=EvalQueryError.NO_ANSWER_TEXT,
+                        chosen_route=chosen_route,
+                        route_verified=route_verified,
+                        provider=watch.provider,
+                        model=watch.model,
+                        graph_recall=graph_recall,
+                        usage_by_model=usage,
+                    )
+                if pipeline_state.degraded:
+                    logger.error(
+                        "eval_query_provider_degraded",
+                        **query_fingerprint(query),
+                        provider=provider,
+                        model=model,
+                    )
+                    return EvalQueryResult(
+                        query=query,
+                        passed=False,
+                        error=EvalQueryError.PROVIDER_DEGRADED,
+                        chosen_route=chosen_route,
+                        route_verified=route_verified,
+                        provider=provider,
+                        model=model,
+                        graph_recall=graph_recall,
+                        usage_by_model=usage,
+                    )
+
+                try:
+                    judged = await self.evaluator.evaluate_query(
+                        query=query,
+                        retrieved_chunks=pipeline_state.filtered_chunks,
+                        generated_answer=pipeline_state.answer,
+                        ground_truth=item.reference_answer,
+                        metrics=metrics_for_slice(item.slice),
+                        thresholds=pass_thresholds,
+                        # Judge the graph the generator received, not the whole traversal
+                        graph_context=pipeline_state.prompt_graph_context,
+                    )
+                    return msgspec.structs.replace(
+                        judged,
+                        chosen_route=chosen_route,
+                        route_verified=route_verified,
+                        provider=provider,
+                        model=model,
+                        graph_recall=graph_recall,
+                        usage_by_model=usage,
+                    )
+                except Exception as e:
+                    # Fail the query rather than aborting the run
+                    logger.error(
+                        "eval_query_scoring_failed",
+                        **query_fingerprint(query),
+                        error=sanitize_error_detail(str(e)),
+                    )
+                    return EvalQueryResult(
+                        query=query,
+                        passed=False,
+                        error=JUDGE_ERROR,
+                        chosen_route=chosen_route,
+                        route_verified=route_verified,
+                        provider=provider,
+                        model=model,
+                        graph_recall=graph_recall,
+                        usage_by_model=usage,
+                    )
 
             logger.info("running_eval_suite", total_queries=len(queries_data))
             eval_tasks = [_eval_single(q, idx) for idx, q in enumerate(queries_data)]
-            results = [
-                msgspec.structs.replace(result, query_id=item.id)
-                for item, result in zip(
-                    queries_data, await asyncio.gather(*eval_tasks), strict=True
-                )
-            ]
+            outcomes = list(zip(queries_data, await asyncio.gather(*eval_tasks), strict=True))
+            reached = [(item, r) for item, r in outcomes if r is not None]
+            not_reached = [item.id for item, r in outcomes if r is None]
+            results = [msgspec.structs.replace(r, query_id=item.id) for item, r in reached]
         finally:
             # Clean up ephemeral resources
             if temp_store is not None:
@@ -244,7 +278,17 @@ class EvalRunner:
                 with contextlib.suppress(Exception):
                     temp_dir_obj.cleanup()
 
-        return _apply_gate(queries_data, list(results), baseline)
+        report = _apply_gate([item for item, _ in reached], results, baseline)
+        if pinned is None:
+            return report
+        incomplete = bool(not_reached)
+        return msgspec.structs.replace(
+            report,
+            pinned_model=pinned.member.label,
+            completion=EvalCompletion.DAILY_LIMIT if incomplete else EvalCompletion.COMPLETE,
+            not_reached=not_reached,
+            passed_gate=report.passed_gate and not incomplete,
+        )
 
     @staticmethod
     def format_markdown_report(report: EvalRunResponse) -> str:
@@ -261,6 +305,7 @@ class EvalRunner:
             f"- **Mean Answer Correctness**: {_fmt(report.mean_answer_correctness)}",
             *_route_accuracy_lines(report),
             *_graph_recall_lines(report),
+            *_pinned_lines(report),
             *_model_mix_lines(report),
             *_token_lines(report),
             f"- **Regression Delta**: {report.regression_delta:+.4f}",
@@ -453,6 +498,18 @@ def model_mix(results: list[EvalQueryResult]) -> dict[str, int]:
     """Answers per model (see :func:`lattice_rag.vocabulary.answered_by`), most answers first."""
     counts = Counter(who for r in results if (who := answered_by(r.provider, r.model)) is not None)
     return dict(counts.most_common())
+
+
+def _pinned_lines(report: EvalRunResponse) -> list[str]:
+    if report.pinned_model is None:
+        return []
+    lines = [f"- **Pinned Eval Model**: {report.pinned_model}"]
+    if report.completion != EvalCompletion.COMPLETE:
+        lines.append(
+            f"- **Incomplete** (daily limit): {_plural(len(report.not_reached), 'query', 'queries')}"
+            f" not reached: {', '.join(report.not_reached)}"
+        )
+    return lines
 
 
 def _model_mix_lines(report: EvalRunResponse) -> list[str]:

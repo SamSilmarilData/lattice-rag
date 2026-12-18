@@ -98,7 +98,12 @@ export interface HealthResponse {
 
 // A metric is null when it was not judged: it does not apply to the query's
 // Slice, or the query failed (error is set) and was never sent to the judge.
-export type EvalQueryError = 'pipeline_error' | 'judge_error' | 'provider_degraded';
+export type EvalQueryError =
+  | 'pipeline_error'
+  | 'judge_error'
+  | 'provider_degraded'
+  // The Pinned Eval Model answered without text (e.g. a prompt it blocked)
+  | 'no_answer_text';
 
 export type GenerationProvider = 'groq' | 'gemini' | 'cloudflare' | 'redis_faq' | 'offline';
 
@@ -189,7 +194,16 @@ export interface EvalRunResponse {
   floorFailures: string[];
   // Gold Set ids below the floor that are not Known-Good Queries: reported, never gating
   knownWeak: string[];
+  // The Pinned Eval Model ('provider:model') of a `lattice-rag eval` run; null for Eval
+  // Jobs, which use the production Model Pool
+  pinnedModel?: string | null;
+  // 'daily_limit': the pinned model's provider stopped the run; notReached lists the Gold
+  // Set ids it never answered, which are in no result or mean
+  completion?: EvalCompletion;
+  notReached?: string[];
 }
+
+export type EvalCompletion = 'complete' | 'daily_limit';
 
 export type FloorRule = 'known_good' | 'any_query';
 

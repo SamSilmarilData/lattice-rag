@@ -1,0 +1,215 @@
+"""The Pinned Eval Model: the one Model Pool member that answers every Live Tier query (#74).
+
+Production never uses it; only ``lattice-rag eval`` wraps the pinned member's adapter in a
+:class:`PinnedModel`. A rate-limited call waits and asks the same model again, so timing
+never decides which model is measured. The waits happen here, between adapter calls, so
+they neither open the Resilient Synthesizer's circuit breaker nor count against the
+per-call timeout (``LLM_TIMEOUT_SECONDS``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Final
+
+import structlog
+
+from lattice_rag.config import ModelSpec, default_llm_pool, parse_model_spec
+from lattice_rag.eval.gate import Baseline, BaselineError
+from lattice_rag.generation.resilient_synthesizer import PoolMember, ProviderOutcome
+from lattice_rag.vocabulary import GenerationProvider
+
+logger = structlog.get_logger(__name__)
+
+# A longer wait than this is the provider's daily limit, not its per-minute one (#74)
+DAILY_LIMIT_WAIT_SECONDS: Final = 120.0
+
+# The least time between two calls' starts, for request-per-minute limits no header reports.
+# Groq allows 10 requests a minute per model (confirmed 2026-12-17). Gemini and Cloudflare
+# report no limits at all (checked 2026-12-18): 4 s keeps under 15 requests a minute.
+FIXED_PACE_SECONDS: Final[dict[GenerationProvider, float]] = {GenerationProvider.GROQ: 6.0}
+DEFAULT_FIXED_PACE_SECONDS: Final = 4.0
+
+
+class DailyLimitError(RuntimeError):
+    """The pinned model's provider will not answer again within ``DAILY_LIMIT_WAIT_SECONDS``."""
+
+    def __init__(self) -> None:
+        super().__init__("daily limit reached")
+
+
+@dataclass
+class QueryWatch:
+    """What happened to the pinned model's calls while one query ran."""
+
+    provider: GenerationProvider
+    model: str
+    daily_limit: bool = False
+    # The model answered without text; the Resilient Synthesizer counts that as a failure
+    no_answer_text: bool = False
+
+    @property
+    def retryable(self) -> bool:
+        """Whether asking again could help: not after a daily limit or an answer without text."""
+        return not (self.daily_limit or self.no_answer_text)
+
+
+_watching: ContextVar[QueryWatch | None] = ContextVar("pinned_query_watch", default=None)
+
+
+def pinned_eval_model(baseline: Baseline, env: Mapping[str, str]) -> ModelSpec:
+    """The model the baseline pins; without one, the default Model Pool's first member.
+
+    LLM_POOL never decides it: a run measures the baseline's model, whatever the pool.
+    """
+    if baseline.pinned_model is None:
+        return default_llm_pool(env)[0]
+    try:
+        return parse_model_spec(baseline.pinned_model)
+    except ValueError as e:
+        raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
+
+
+def _hand_over(attempt: ProviderOutcome, outcome: ProviderOutcome | None) -> None:
+    if outcome is not None:
+        outcome.truncated = attempt.truncated
+        outcome.usage = attempt.usage
+        outcome.finish_reason = attempt.finish_reason
+        outcome.rate_limit = attempt.rate_limit
+
+
+class PinnedModel:
+    """Provider-adapter shape over the pinned member's adapter, with waiting and pacing."""
+
+    def __init__(
+        self,
+        provider: GenerationProvider,
+        model: str,
+        client: Any,
+        *,
+        fixed_pace_seconds: float | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.provider = provider
+        self.model = model
+        self.client = client
+        self.fixed_pace_seconds = (
+            FIXED_PACE_SECONDS.get(provider, DEFAULT_FIXED_PACE_SECONDS)
+            if fixed_pace_seconds is None
+            else fixed_pace_seconds
+        )
+        self._sleep = sleep
+        self._clock = clock
+        self.daily_limit_reached = False
+        self._last_call_at: float | None = None
+        # What the last answer's reported limits ask the next call to wait
+        self._limit_wait = 0.0
+
+    @contextmanager
+    def watch(self) -> Iterator[QueryWatch]:
+        """Collect what the pinned model's calls report while one query runs in this task."""
+        watch = QueryWatch(self.provider, self.model)
+        token = _watching.set(watch)
+        try:
+            yield watch
+        finally:
+            _watching.reset(token)
+
+    async def _pace(self) -> None:
+        """Wait out the fixed pace and whatever the last answer's limits asked for."""
+        since = None if self._last_call_at is None else self._clock() - self._last_call_at
+        pace = 0.0 if since is None else self.fixed_pace_seconds - since
+        wait, self._limit_wait = max(pace, self._limit_wait), 0.0
+        if wait > 0:
+            await self._wait(wait)
+        self._last_call_at = self._clock()
+
+    def _plan_next_call(self, attempt: ProviderOutcome) -> None:
+        """Read the answer's rate limits: with no requests left, or fewer tokens left than
+        this call spent, the next call waits for that window to reset."""
+        limits = attempt.rate_limit
+        if limits is None:
+            return
+        waits = [0.0]
+        if limits.remaining_requests == 0:
+            waits.append(limits.reset_requests_seconds or 0.0)
+        spent = attempt.usage.total if attempt.usage else None
+        if limits.remaining_tokens is not None and spent and limits.remaining_tokens < spent:
+            waits.append(limits.reset_tokens_seconds or 0.0)
+        self._limit_wait = max(waits)
+
+    async def _wait(self, seconds: float) -> None:
+        """Wait before the next call, or stop the run when the wait is a daily limit."""
+        if seconds > DAILY_LIMIT_WAIT_SECONDS:
+            self._stop()
+        await self._sleep(seconds)
+
+    def _stop(self) -> None:
+        if not self.daily_limit_reached:
+            logger.error("pinned_model_daily_limit", provider=str(self.provider), model=self.model)
+        self.daily_limit_reached = True
+        if (watch := _watching.get()) is not None:
+            watch.daily_limit = True
+        raise DailyLimitError()
+
+    @property
+    def member(self) -> PoolMember:
+        """The one-member Model Pool of a pinned run."""
+        return PoolMember(self.provider, self.model, self)
+
+    async def synthesize(
+        self,
+        query: str,
+        context_chunks: list[dict[str, Any]],
+        graph_context: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        outcome: ProviderOutcome | None = None,
+    ) -> str:
+        """Answer from the pinned model, waiting out every per-minute rate limit.
+
+        Raises :class:`DailyLimitError` once the provider's limit is the daily one, and the
+        adapter's error at once for anything else (a timeout, a 5xx). ``outcome`` gets the
+        last call's facts, as an adapter's would.
+        """
+        while True:
+            if self.daily_limit_reached:
+                self._stop()
+            await self._pace()
+            attempt = ProviderOutcome()
+            try:
+                answer: str = await self.client.synthesize(
+                    query, context_chunks, graph_context, max_tokens=max_tokens, outcome=attempt
+                )
+            except Exception:
+                wait = attempt.rate_limit.retry_after_seconds if attempt.rate_limit else None
+                if wait is None:
+                    _hand_over(attempt, outcome)
+                    raise
+                logger.info("pinned_model_rate_limited", wait_seconds=wait, model=self.model)
+                await self._wait(wait)
+                continue
+            self._plan_next_call(attempt)
+            _hand_over(attempt, outcome)
+            if not answer.strip() and (watch := _watching.get()) is not None:
+                watch.no_answer_text = True
+            return answer
+
+    async def stream(
+        self,
+        query: str,
+        context_chunks: list[dict[str, Any]],
+        graph_context: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        outcome: ProviderOutcome | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """The whole answer as one chunk: the Live Tier runs buffered, so nothing streams
+        through a pinned model, but the adapter shape needs ``stream``."""
+        yield await self.synthesize(
+            query, context_chunks, graph_context, max_tokens=max_tokens, outcome=outcome
+        )

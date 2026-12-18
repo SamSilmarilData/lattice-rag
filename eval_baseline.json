@@ -2,6 +2,7 @@
   "version": "2.0.0",
   "updated_at": "2026-10-28T15:06:26Z",
   "total_queries": 83,
+  "pinned_model": "gemini:gemini-3.5-flash-lite",
   "metrics": {
     "faithfulness": 0.7941,
     "context_precision": 0.7366,
