@@ -46,7 +46,7 @@ class FakeProvider:
     """A provider adapter that plays a script: each entry answers or fails one call.
 
     An entry is answer text, ``(text, RateLimit)`` for an answer that reports its limits,
-    or a callable that receives the call's outcome and raises.
+    or a callable that receives the call's outcome and raises or returns the answer.
     """
 
     def __init__(self, *script: Any) -> None:
@@ -65,7 +65,7 @@ class FakeProvider:
         self.calls.append({"query": query, "max_tokens": max_tokens})
         step = self.script.pop(0) if self.script else "An answer."
         if callable(step):
-            step(outcome)
+            step = step(outcome)
         if isinstance(step, tuple):
             step, outcome.rate_limit = step
         outcome.record(finish_reason="stop", usage=USAGE, length_stop="length")
@@ -83,16 +83,47 @@ def rate_limited(seconds: float | None) -> Any:
     return refuse
 
 
-def failing(message: str) -> Any:
+def failing(message: str, *, spent: TokenUsage | None = None) -> Any:
     def fail(outcome: ProviderOutcome) -> None:
+        outcome.usage = spent
         raise ProviderError(message)
 
     return fail
 
 
+class QuotaExceededError(Exception):
+    """An SDK's 429 that carries no retry delay (Gemini without ``RetryInfo``)."""
+
+    code = 429
+
+
+def refused_without_a_delay(outcome: ProviderOutcome) -> None:
+    raise ProviderError("429 RESOURCE_EXHAUSTED") from QuotaExceededError()
+
+
 class Sleeps(list[float]):
+    """Records waits and moves a fake clock on by each, so nothing really waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.now = 0.0
+
+    def clock(self) -> float:
+        return self.now
+
     async def __call__(self, seconds: float) -> None:
         self.append(seconds)
+        self.now += seconds
+
+
+def taking(seconds: float, sleeps: Sleeps) -> Any:
+    """An answer that takes ``seconds`` of the fake clock."""
+
+    def answer(outcome: ProviderOutcome) -> str:
+        sleeps.now += seconds
+        return "An answer."
+
+    return answer
 
 
 def _orchestrator(pinned: PinnedModel) -> RAGOrchestrator:
@@ -122,6 +153,7 @@ def _orchestrator(pinned: PinnedModel) -> RAGOrchestrator:
         chitchat=MagicMock(),
         embedding_service=embed,
         pool=(pinned.member,),
+        synthesizer=pinned.synthesizer(fallback_cache),
     )
 
 
@@ -175,20 +207,26 @@ def files(tmp_path: Path) -> Any:
     return write
 
 
-def _pinned(provider: FakeProvider, sleeps: Sleeps, **kwargs: Any) -> PinnedModel:
-    return PinnedModel(
-        GenerationProvider.GEMINI,
-        "gemini-3.5-flash-lite",
-        provider,
-        sleep=sleeps,
-        clock=lambda: 0.0,
-        **kwargs,
-    )
+def _pinned(
+    provider: FakeProvider,
+    sleeps: Sleeps,
+    *,
+    on: GenerationProvider = GenerationProvider.GEMINI,
+    **kwargs: Any,
+) -> PinnedModel:
+    model = "gemini-3.5-flash-lite" if on is GenerationProvider.GEMINI else "qwen/qwen3.8-27b"
+    return PinnedModel(on, model, provider, sleep=sleeps, clock=sleeps.clock, **kwargs)
 
 
-async def _run(pinned: PinnedModel, files: Any, queries: int = 1) -> Any:
+async def _run(
+    pinned: PinnedModel, files: Any, queries: int = 1, runner_sleeps: Sleeps | None = None
+) -> Any:
     runner = EvalRunner(
-        _orchestrator(pinned), _evaluator(), pinned=pinned, degraded_retry_delay=0, sleep=Sleeps()
+        _orchestrator(pinned),
+        _evaluator(),
+        pinned=pinned,
+        degraded_retry_delay=5.0,
+        sleep=runner_sleeps if runner_sleeps is not None else Sleeps(),
     )
     return await runner.run_evaluation(*files(queries))
 
@@ -209,18 +247,22 @@ async def test_a_short_rate_limit_waits_and_asks_the_same_model_again(files):
 
 async def test_a_wait_over_two_minutes_is_the_daily_limit_and_stops_the_run(files):
     provider = FakeProvider("An answer.", rate_limited(600.0))
-    sleeps = Sleeps()
+    sleeps, runner_sleeps = Sleeps(), Sleeps()
 
-    report = await _run(_pinned(provider, sleeps, fixed_pace_seconds=0), files, queries=3)
+    report = await _run(
+        _pinned(provider, sleeps, fixed_pace_seconds=0), files, 3, runner_sleeps=runner_sleeps
+    )
 
     assert len(provider.calls) == 2  # q3 is never sent
     assert sleeps == []  # the run does not sit out a daily limit
+    assert runner_sleeps == []  # nor pause for a degraded retry that cannot help
     assert report.completion == "daily_limit"
     assert report.not_reached == ["q2", "q3"]
     assert [r.query_id for r in report.results] == ["q1"]
     assert report.failed_queries == 0
     assert report.passed_gate is False
     markdown = EvalRunner.format_markdown_report(report)
+    assert "**Pinned Eval Model**: gemini:gemini-3.5-flash-lite" in markdown
     assert "**Incomplete** (daily limit): 2 queries not reached: q2, q3" in markdown
 
 
@@ -232,7 +274,11 @@ async def test_an_answer_without_text_is_its_own_outcome_and_the_run_goes_on(fil
     blank, answered = report.results
     assert len(provider.calls) == 2  # the blank answer is not asked again
     assert blank.error == EvalQueryError.NO_ANSWER_TEXT
+    assert (blank.provider, blank.model) == ("gemini", "gemini-3.5-flash-lite")
+    assert blank.chosen_route == "hybrid"
     assert blank.usage_by_model == {"gemini:gemini-3.5-flash-lite": USAGE}
+    # The Model Mix counts answers, and a blank one is not an answer
+    assert report.answers_by_model == {"gemini:gemini-3.5-flash-lite": 1}
     assert answered.error is None
     assert report.completion == "complete"
 
@@ -251,9 +297,16 @@ async def test_rate_limit_waits_never_open_the_circuit_breaker(files):
 
 
 @pytest.mark.parametrize(
-    "failure", [failing("timed out after 30s"), failing("503 Service Unavailable")]
+    ("failure", "spent"),
+    [
+        (failing("timed out after 30s"), None),
+        # Two failed calls (the runner's retry) that each reported 120 tokens
+        (failing("503 Service Unavailable", spent=USAGE), 240),
+    ],
 )
-async def test_a_timeout_or_server_error_is_not_waited_out_and_the_run_goes_on(files, failure):
+async def test_a_timeout_or_server_error_is_not_waited_out_and_the_run_goes_on(
+    files, failure, spent
+):
     """Only a rate limit is waited out. A timeout or 5xx fails the call; the query gets the
     runner's one retry, then is provider_degraded, and the run carries on."""
     provider = FakeProvider(failure, failure, "An answer.")
@@ -265,6 +318,11 @@ async def test_a_timeout_or_server_error_is_not_waited_out_and_the_run_goes_on(f
     assert len(provider.calls) == 3
     assert sleeps == []
     assert failed.error == EvalQueryError.PROVIDER_DEGRADED
+    # A failed call's reported tokens still count
+    usage = failed.usage_by_model.get("gemini:gemini-3.5-flash-lite")
+    assert (usage.total if usage else None) == spent
+    # The FAQ/offline fallback is no model: the mix holds the pinned model alone
+    assert report.answers_by_model == {"gemini:gemini-3.5-flash-lite": 1}
     assert answered.error is None
     assert report.completion == "complete"
 
@@ -295,12 +353,13 @@ async def test_calls_are_paced_from_the_limits_the_provider_reports(files):
         ("An answer.", groq_limits(requests=50, tokens=7000)),
         ("An answer.", groq_limits(requests=49, tokens=100)),
         "An answer.",
+        "An answer.",
     )
     sleeps = Sleeps()
 
-    await _run(_pinned(provider, sleeps, fixed_pace_seconds=6.0), files, queries=3)
+    await _run(_pinned(provider, sleeps, fixed_pace_seconds=6.0), files, queries=4)
 
-    assert sleeps == [6.0, 9.0]
+    assert sleeps == [6.0, 9.0, 6.0]  # the token wait applies to the next call only
 
 
 async def test_no_requests_left_until_the_next_day_stops_the_run(files):
@@ -315,3 +374,66 @@ async def test_no_requests_left_until_the_next_day_stops_the_run(files):
     assert sleeps == []
     assert report.completion == "daily_limit"
     assert report.not_reached == ["q2"]
+
+
+async def test_the_fixed_pace_counts_the_time_a_call_already_took(files):
+    sleeps = Sleeps()
+    provider = FakeProvider(taking(3.0, sleeps), taking(5.0, sleeps), "An answer.")
+
+    await _run(_pinned(provider, sleeps, fixed_pace_seconds=4.0), files, queries=3)
+
+    assert sleeps == [1.0]  # 4 s after the first start; the second took longer than that
+
+
+@pytest.mark.parametrize(
+    ("on", "pace"), [(GenerationProvider.GROQ, 6.0), (GenerationProvider.GEMINI, 4.0)]
+)
+async def test_the_default_fixed_pace_keeps_under_each_providers_requests_a_minute(files, on, pace):
+    """Groq allows 10 requests a minute; Gemini reports nothing, so 15 a minute is assumed."""
+    sleeps = Sleeps()
+
+    await _run(_pinned(FakeProvider(), sleeps, on=on), files, queries=2)
+
+    assert sleeps == [pace]
+
+
+async def test_a_wait_of_exactly_two_minutes_is_still_waited_out(files):
+    provider = FakeProvider(rate_limited(120.0), "An answer.")
+    sleeps = Sleeps()
+
+    report = await _run(_pinned(provider, sleeps, fixed_pace_seconds=0), files)
+
+    assert sleeps == [120.0]
+    assert report.results[0].error is None
+
+
+async def test_a_rate_limit_without_a_retry_delay_waits_a_minute_and_asks_again(files):
+    provider = FakeProvider(refused_without_a_delay, "An answer.")
+    sleeps = Sleeps()
+
+    report = await _run(_pinned(provider, sleeps, fixed_pace_seconds=0), files)
+
+    assert sleeps == [60.0]
+    assert report.results[0].error is None
+
+
+async def test_refusals_without_a_delay_for_over_two_minutes_are_the_daily_limit(files):
+    provider = FakeProvider(*[refused_without_a_delay] * 3)
+    sleeps = Sleeps()
+
+    report = await _run(_pinned(provider, sleeps, fixed_pace_seconds=0), files, queries=2)
+
+    assert sleeps == [60.0, 60.0]
+    assert report.completion == "daily_limit"
+    assert report.not_reached == ["q1", "q2"]
+
+
+async def test_failures_in_a_row_never_skip_the_only_model(files):
+    """In production three failures open a member's breaker so the pool moves on. A pinned
+    run has nowhere to move: every query must still reach the model."""
+    provider = FakeProvider(" ", " ", " ", " ", "An answer.")
+
+    report = await _run(_pinned(provider, Sleeps(), fixed_pace_seconds=0), files, queries=5)
+
+    assert len(provider.calls) == 5
+    assert [r.error for r in report.results] == [EvalQueryError.NO_ANSWER_TEXT] * 4 + [None]

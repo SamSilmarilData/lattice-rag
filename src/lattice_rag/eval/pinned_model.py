@@ -10,6 +10,7 @@ per-call timeout (``LLM_TIMEOUT_SECONDS``).
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -19,15 +20,27 @@ from typing import Any, Final
 
 import structlog
 
-from lattice_rag.config import ModelSpec, default_llm_pool, parse_model_spec
+from lattice_rag.config import (
+    DEFAULT_LLM_MAX_TOKENS,
+    ModelSpec,
+    default_llm_pool,
+    parse_model_spec,
+)
 from lattice_rag.eval.gate import Baseline, BaselineError
-from lattice_rag.generation.resilient_synthesizer import PoolMember, ProviderOutcome
+from lattice_rag.generation.resilient_synthesizer import (
+    PoolMember,
+    ProviderOutcome,
+    ResilientSynthesizer,
+)
 from lattice_rag.vocabulary import GenerationProvider
 
 logger = structlog.get_logger(__name__)
 
-# A longer wait than this is the provider's daily limit, not its per-minute one (#74)
+# Waiting longer than this for one call means the provider's daily limit, not its
+# per-minute one (#74)
 DAILY_LIMIT_WAIT_SECONDS: Final = 120.0
+# The wait after a 429 that names no delay (Gemini without ``RetryInfo``): one minute window
+UNSTATED_RETRY_SECONDS: Final = 60.0
 
 # The least time between two calls' starts, for request-per-minute limits no header reports.
 # Groq allows 10 requests a minute per model (confirmed 2026-12-17). Gemini and Cloudflare
@@ -65,14 +78,37 @@ _watching: ContextVar[QueryWatch | None] = ContextVar("pinned_query_watch", defa
 def pinned_eval_model(baseline: Baseline, env: Mapping[str, str]) -> ModelSpec:
     """The model the baseline pins; without one, the default Model Pool's first member.
 
-    LLM_POOL never decides it: a run measures the baseline's model, whatever the pool.
+    LLM_POOL never decides it: a run measures the baseline's model, whatever the pool. A
+    pinned default-pool member without its own ``@thinking`` gets the thinking setting
+    production sends it (GEMINI_THINKING included), so eval and production ask alike.
     """
+    defaults = default_llm_pool(env)
     if baseline.pinned_model is None:
-        return default_llm_pool(env)[0]
+        return defaults[0]
     try:
-        return parse_model_spec(baseline.pinned_model)
+        spec = parse_model_spec(baseline.pinned_model)
     except ValueError as e:
         raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
+    if "@" in baseline.pinned_model.removeprefix(f"{spec.provider}:@"):
+        return spec
+    return next((d for d in defaults if d.label == spec.label), spec)
+
+
+def _is_rate_limit(error: BaseException) -> bool:
+    """Whether the SDK error behind an adapter's error is an HTTP 429."""
+    cause = error.__cause__
+    while cause is not None:
+        if 429 in (getattr(cause, "code", None), getattr(cause, "status_code", None)):
+            return True
+        cause = cause.__cause__
+    return False
+
+
+def _retry_delay(error: Exception, attempt: ProviderOutcome) -> float | None:
+    """How long to wait before asking again; ``None`` when the failure is not a rate limit."""
+    if attempt.rate_limit is not None and attempt.rate_limit.retry_after_seconds is not None:
+        return attempt.rate_limit.retry_after_seconds
+    return UNSTATED_RETRY_SECONDS if _is_rate_limit(error) else None
 
 
 def _hand_over(attempt: ProviderOutcome, outcome: ProviderOutcome | None) -> None:
@@ -163,6 +199,21 @@ class PinnedModel:
         """The one-member Model Pool of a pinned run."""
         return PoolMember(self.provider, self.model, self)
 
+    def synthesizer(
+        self, fallback_cache: Any, default_max_tokens: int = DEFAULT_LLM_MAX_TOKENS
+    ) -> ResilientSynthesizer:
+        """The Resilient Synthesizer of a pinned run, whose breaker never opens.
+
+        A breaker lets production skip a failing member for the next one; a pinned run has
+        no next one, so an open breaker would only turn later queries into the fallback.
+        """
+        return ResilientSynthesizer(
+            pool=(self.member,),
+            fallback_cache=fallback_cache,
+            fail_max=sys.maxsize,
+            default_max_tokens=default_max_tokens,
+        )
+
     async def synthesize(
         self,
         query: str,
@@ -173,10 +224,12 @@ class PinnedModel:
     ) -> str:
         """Answer from the pinned model, waiting out every per-minute rate limit.
 
-        Raises :class:`DailyLimitError` once the provider's limit is the daily one, and the
-        adapter's error at once for anything else (a timeout, a 5xx). ``outcome`` gets the
+        Raises :class:`DailyLimitError` once waiting for this call passes
+        ``DAILY_LIMIT_WAIT_SECONDS`` (the daily limit), and the adapter's error at once for
+        anything but a 429 (a timeout, a 5xx). ``outcome`` gets the
         last call's facts, as an adapter's would.
         """
+        waited = 0.0
         while True:
             if self.daily_limit_reached:
                 self._stop()
@@ -186,13 +239,16 @@ class PinnedModel:
                 answer: str = await self.client.synthesize(
                     query, context_chunks, graph_context, max_tokens=max_tokens, outcome=attempt
                 )
-            except Exception:
-                wait = attempt.rate_limit.retry_after_seconds if attempt.rate_limit else None
+            except Exception as e:
+                wait = _retry_delay(e, attempt)
                 if wait is None:
                     _hand_over(attempt, outcome)
                     raise
                 logger.info("pinned_model_rate_limited", wait_seconds=wait, model=self.model)
-                await self._wait(wait)
+                waited += wait
+                if waited > DAILY_LIMIT_WAIT_SECONDS:
+                    self._stop()
+                await self._sleep(wait)
                 continue
             self._plan_next_call(attempt)
             _hand_over(attempt, outcome)

@@ -65,7 +65,12 @@ def mocked_live_eval(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("lattice_rag.storage.extract.EntityExtractor", MagicMock())
     runner = MagicMock()
     runner.run_evaluation = AsyncMock(return_value=_report())
-    monkeypatch.setattr("lattice_rag.eval.EvalRunner", lambda **_: runner)
+
+    def make_runner(**kwargs: object) -> MagicMock:
+        runner.made_with = kwargs
+        return runner
+
+    monkeypatch.setattr("lattice_rag.eval.EvalRunner", make_runner)
     monkeypatch.setenv("TYPESAFE_API_KEY", "mock-typesafe")
     monkeypatch.setenv("LLM_POOL", "groq:some-model,gemini:other-model")
     monkeypatch.setenv("GROQ_API_KEY", "mock-groq")
@@ -133,6 +138,9 @@ def test_eval_answers_with_the_model_the_baseline_pins_and_ignores_llm_pool(
         GenerationProvider.GROQ, "qwen/qwen3.8-27b"
     )
     assert "Pinned Eval Model: groq:qwen/qwen3.8-27b" in result.output
+    # The runner gets the harness's pinned model, so it can stop on the daily limit
+    harness = cli._build_harness.return_value
+    assert mocked_live_eval.made_with["pinned"] is harness["pinned"]
 
 
 def test_a_baseline_that_pins_no_model_falls_back_to_the_production_default(
@@ -578,3 +586,59 @@ async def test_harness_without_a_pinned_model_keeps_the_production_pool(offline_
     h = await cli._build_harness()
 
     assert h["pinned"] is None
+
+
+def test_a_pinned_default_model_gets_the_thinking_production_sends_it(
+    mocked_live_eval, monkeypatch, tmp_path: Path
+):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("GEMINI_THINKING", "medium")
+    baseline = _baseline_naming(tmp_path, "gemini:gemini-3.8-flash")
+
+    assert CliRunner().invoke(cli.main, ["eval", "--baseline", baseline]).exit_code == 0
+    assert _pinned_spec(cli._build_harness).thinking == "medium"
+
+
+def test_a_pinned_models_own_thinking_setting_wins(mocked_live_eval, monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("GEMINI_THINKING", "medium")
+    baseline = _baseline_naming(tmp_path, "gemini:gemini-3.8-flash@high")
+
+    assert CliRunner().invoke(cli.main, ["eval", "--baseline", baseline]).exit_code == 0
+    assert _pinned_spec(cli._build_harness).thinking == "high"
+
+
+@pytest.mark.parametrize(
+    ("pinned", "message"),
+    [("groq:a,gemini:b", "exactly one"), ("openai:gpt", "Invalid LLM_POOL provider")],
+)
+def test_a_baseline_pinning_an_invalid_model_is_refused(
+    mocked_live_eval, tmp_path: Path, pinned, message
+):
+    result = CliRunner().invoke(
+        cli.main, ["eval", "--baseline", _baseline_naming(tmp_path, pinned)]
+    )
+
+    assert result.exit_code == 1
+    assert "pinned_model" in result.output and message in result.output
+    mocked_live_eval.run_evaluation.assert_not_called()
+
+
+def test_a_missing_baseline_is_refused_by_name(mocked_live_eval, tmp_path: Path):
+    result = CliRunner().invoke(cli.main, ["eval", "--baseline", str(tmp_path / "none.json")])
+
+    assert result.exit_code == 1
+    assert "none.json" in result.output
+    mocked_live_eval.run_evaluation.assert_not_called()
+
+
+async def test_harness_for_a_pinned_run_never_opens_the_breaker(offline_services, monkeypatch):
+    """The stubbed adapter fails every call; production's breaker would open at three."""
+    monkeypatch.setattr("lattice_rag.eval.pinned_model.DEFAULT_FIXED_PACE_SECONDS", 0.0)
+    h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
+    synthesizer = h["orchestrator"].synthesizer
+
+    for _ in range(4):
+        await synthesizer.synthesize("q", [])
+
+    assert synthesizer.circuit_status == "closed"

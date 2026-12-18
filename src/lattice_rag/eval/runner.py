@@ -43,6 +43,8 @@ logger = structlog.get_logger(__name__)
 # Fixed failure codes on EvalQueryResult.error; exception text stays in the logs
 PIPELINE_ERROR = EvalQueryError.PIPELINE_ERROR
 JUDGE_ERROR = EvalQueryError.JUDGE_ERROR
+# Failures that leave a pinned run's query without an answer from the pinned model
+_NOT_ANSWERS = frozenset({EvalQueryError.PROVIDER_DEGRADED, EvalQueryError.NO_ANSWER_TEXT})
 
 
 class EvalRunner:
@@ -284,6 +286,8 @@ class EvalRunner:
         incomplete = bool(not_reached)
         return msgspec.structs.replace(
             report,
+            # Only answers: a blank one or the FAQ/offline fallback is no model's answer
+            answers_by_model=model_mix([r for r in results if r.error not in _NOT_ANSWERS]),
             pinned_model=pinned.member.label,
             completion=EvalCompletion.DAILY_LIMIT if incomplete else EvalCompletion.COMPLETE,
             not_reached=not_reached,

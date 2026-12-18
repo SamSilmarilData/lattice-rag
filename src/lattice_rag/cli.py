@@ -117,6 +117,11 @@ async def _build_harness(
         fallback_cache=fb_cache,
         retrieval_pipeline=pipeline,
         pool=pool,
+        synthesizer=(
+            None
+            if pinned_model is None
+            else pinned_model.synthesizer(fb_cache, config.llm_max_tokens)
+        ),
         chitchat=cc,
         embedding_service=embed_svc,
         answer_max_tokens=config.llm_max_tokens,
