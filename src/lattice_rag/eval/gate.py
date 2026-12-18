@@ -21,9 +21,12 @@ every threshold the gate applies, so the gate's rules are visible in one place:
      "notes": str,                                   # notes: the runs' Model Pool mix
      "route_accuracy_runs": [float, ...],            # ADVISORY; runs with nothing scored
      "route_accuracy": float | null},                # are skipped; never sets the tolerance
-  "known_good": [str, ...]}                          # optional; written by measure-baseline:
+  "known_good": [str, ...],                         # optional; written by measure-baseline:
                                                      # Gold Set ids that cleared the floor in
                                                      # every run. Absent: any-query floor rule
+  "pinned_model": str}                               # optional; the Pinned Eval Model, as an
+                                                     # LLM_POOL member (provider:model). Absent:
+                                                     # the default pool's first member
 ```
 
 ``metrics`` and ``max_regression_delta`` come from ``measurement`` (``lattice-rag
@@ -120,6 +123,9 @@ class Baseline(msgspec.Struct, frozen=True):
     # Known-Good Queries: Gold Set ids that cleared the floor in every baseline run.
     # None (absent) keeps the legacy rule: any query below the floor fails.
     known_good: list[str] | None = None
+    # The Pinned Eval Model every Live Tier answer comes from, as an LLM_POOL member
+    # (``provider:model[@thinking]``). None: the default Model Pool's first member.
+    pinned_model: str | None = None
 
 
 def _run_means(report: EvalRunResponse) -> dict[str, float]:

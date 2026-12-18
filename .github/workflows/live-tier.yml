@@ -37,7 +37,7 @@ jobs:
       - name: Require Live Tier Secrets
         env:
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
-          # The default pool's first member, the model the run measures (ADR-0004)
+          # The Pinned Eval Model's provider: eval_baseline.json pins gemini-3.5-flash-lite (#74)
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           missing=""

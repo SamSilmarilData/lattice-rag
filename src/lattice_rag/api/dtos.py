@@ -244,6 +244,9 @@ class EvalQueryError(StrEnum):
     PIPELINE_ERROR = "pipeline_error"
     JUDGE_ERROR = "judge_error"
     PROVIDER_DEGRADED = "provider_degraded"
+    # The Pinned Eval Model finished without answer text (e.g. a prompt it blocked); a
+    # one-model run has no next member to try, and asking again would not help
+    NO_ANSWER_TEXT = "no_answer_text"
 
 
 class EvalQueryResult(msgspec.Struct, rename="camel"):
@@ -289,6 +292,21 @@ class Misroute(msgspec.Struct, rename="camel"):
     slice: Slice
     chosen_route: Route
     expected_route: Route
+
+
+class EvalCompletion(StrEnum):
+    """Whether a Live Tier run reached every Gold Set query."""
+
+    COMPLETE = "complete"
+    # The Pinned Eval Model's provider refused for longer than a per-minute wait: the run
+    # stopped, and ``not_reached`` lists the queries it never answered
+    DAILY_LIMIT = "daily_limit"
+    # The provider reported fewer requests left than the remaining queries need: the run
+    # stopped before spending them on a run that could not finish
+    SHORT_OF_REQUESTS = "short_of_requests"
+    # Several queries in a row got no answer from the pinned model (timeouts, 5xx): the
+    # provider is down, and waiting out every query's timeouts would outlast the run's job
+    PROVIDER_DOWN = "provider_down"
 
 
 class FloorRule(StrEnum):
@@ -345,6 +363,13 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     floor_rule: FloorRule = FloorRule.ANY_QUERY
     floor_failures: list[str] = []
     known_weak: list[str] = []
+    # The Pinned Eval Model (``provider:model``) every answer came from; None when the run
+    # used the production Model Pool (Eval Jobs over the HTTP API)
+    pinned_model: str | None = None
+    # An incomplete run never passes the gate; ``not_reached`` holds the Gold Set ids it did
+    # not answer, which are not in ``results`` or any mean
+    completion: EvalCompletion = EvalCompletion.COMPLETE
+    not_reached: list[str] = []
 
 
 class EvalJobStatus(StrEnum):

@@ -151,15 +151,28 @@ def _default_pool(
     return tuple(pool)
 
 
-def _llm_pool(env: Mapping[str, str]) -> tuple[ModelSpec, ...]:
-    raw = env.get("LLM_POOL", "")
-    if raw.strip():
-        return _parse_pool(raw)
+def default_llm_pool(env: Mapping[str, str]) -> tuple[ModelSpec, ...]:
+    """The default Model Pool (ADR-0004): what production runs when LLM_POOL is unset."""
     return _default_pool(
         env.get("GROQ_MODEL") or DEFAULT_GROQ_MODEL,
         env.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
         env.get("GEMINI_THINKING"),
     )
+
+
+def parse_model_spec(raw: str) -> ModelSpec:
+    """One ``provider:model[@thinking]`` member, written as in LLM_POOL."""
+    members = _parse_pool(raw)
+    if len(members) != 1:
+        raise ValueError(f"Invalid model {raw!r}: name exactly one provider:model.")
+    return members[0]
+
+
+def _llm_pool(env: Mapping[str, str]) -> tuple[ModelSpec, ...]:
+    raw = env.get("LLM_POOL", "")
+    if raw.strip():
+        return _parse_pool(raw)
+    return default_llm_pool(env)
 
 
 @dataclass(frozen=True)

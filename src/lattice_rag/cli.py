@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Any
 import click
 
 if TYPE_CHECKING:
+    from lattice_rag.config import ModelSpec
     from lattice_rag.vocabulary import GraphContextMode
+
+# `lattice-rag eval` exit code for a run that did not reach every query; Click uses 2
+EXIT_INCOMPLETE = 3
 
 
 @click.group()
@@ -50,21 +54,27 @@ def serve(host: str | None, port: int | None) -> None:
 
 
 async def _build_harness(
-    *, force_hops: int | None = None, graph_context: GraphContextMode | None = None
+    *,
+    force_hops: int | None = None,
+    graph_context: GraphContextMode | None = None,
+    pinned: ModelSpec | None = None,
 ) -> dict[str, Any]:
     """Build unified CLI service harness with all dependencies wired.
 
     Mirrors ``app.py`` ``lifespan()``. The keyword arguments are Live Tier experiment arms
     (``lattice-rag eval``): ``force_hops`` is eval-only and has no app counterpart;
-    ``graph_context`` overrides ``GRAPH_CONTEXT_IN_PROMPT`` for one run.
+    ``graph_context`` overrides ``GRAPH_CONTEXT_IN_PROMPT`` for one run. ``pinned`` is the
+    Pinned Eval Model: the pool becomes that one member, built as production builds it and
+    wrapped in a :class:`PinnedModel` (``harness["pinned"]``), and LLM_POOL is ignored.
     """
     import dataclasses
 
     from lattice_rag.caching.fallback_cache import FallbackCache
     from lattice_rag.caching.semantic_cache import SemanticCache
     from lattice_rag.config import get_config
+    from lattice_rag.eval.pinned_model import PinnedModel
     from lattice_rag.generation.chitchat import ChitchatHandler
-    from lattice_rag.generation.model_pool import build_model_pool
+    from lattice_rag.generation.model_pool import ADAPTERS, build_model_pool
     from lattice_rag.orchestration.graph import RAGOrchestrator
     from lattice_rag.retrieval.embeddings import EmbeddingService
     from lattice_rag.retrieval.pipeline import RetrievalPipeline
@@ -93,7 +103,12 @@ async def _build_harness(
     fb_cache = FallbackCache(config.redis_url)
     await fb_cache.connect()
 
-    pool = build_model_pool(config)
+    pinned_model = (
+        None
+        if pinned is None
+        else PinnedModel(pinned.provider, pinned.model, ADAPTERS[pinned.provider](pinned, config))
+    )
+    pool = build_model_pool(config) if pinned_model is None else (pinned_model.member,)
     cc = ChitchatHandler()
     pipeline = RetrievalPipeline(store, embed_svc, guardrail, forced_hops=force_hops)
     orchestrator = RAGOrchestrator(
@@ -102,6 +117,11 @@ async def _build_harness(
         fallback_cache=fb_cache,
         retrieval_pipeline=pipeline,
         pool=pool,
+        synthesizer=(
+            None
+            if pinned_model is None
+            else pinned_model.synthesizer(fb_cache, config.llm_max_tokens)
+        ),
         chitchat=cc,
         embedding_service=embed_svc,
         answer_max_tokens=config.llm_max_tokens,
@@ -117,6 +137,7 @@ async def _build_harness(
         "fb_cache": fb_cache,
         "pipeline": pipeline,
         "orchestrator": orchestrator,
+        "pinned": pinned_model,
     }
 
 
@@ -526,26 +547,36 @@ def run_eval(
 ) -> None:
     """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline."""
     import asyncio
+    import os
 
+    from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
-    from lattice_rag.eval.gate import format_metric
-    from lattice_rag.eval.runner import token_summary
+    from lattice_rag.eval.gate import BaselineError, format_metric, load_baseline
+    from lattice_rag.eval.pinned_model import pinned_eval_model
+    from lattice_rag.eval.runner import INCOMPLETE_REASONS, token_summary
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode
 
-    # Without the judge key nothing can be scored; without the first pool member's credentials
-    # the backups would answer, so the run would measure the wrong model. Either is a failure.
+    # Every answer comes from the baseline's Pinned Eval Model, whatever LLM_POOL says
+    try:
+        pinned = pinned_eval_model(load_baseline(baseline), os.environ)
+    except (BaselineError, FileNotFoundError) as e:
+        raise click.ClickException(str(e)) from e
+
+    # Without the judge key nothing can be scored; without the pinned model's credentials
+    # nothing can answer. Either is a failure, never a skipped or degraded run.
     keys = load_config(require_typesafe=False)
     missing = [] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"]
-    missing += keys.missing_credentials(keys.llm_pool[0].provider)
+    missing += keys.missing_credentials(pinned.provider)
     if missing:
         raise click.ClickException(
             f"The Live Tier needs {', '.join(missing)}; set it in the environment or .env "
             "(in CI, as a repository secret). Refusing to run a skipped or degraded evaluation."
         )
 
-    click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}\n")
+    click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
+    click.echo(f"Pinned Eval Model: {pinned.label}\n")
     graph_mode = GraphContextMode(graph_context) if graph_context else None
     if force_hops is not None or graph_mode is not None:
         click.echo(
@@ -553,8 +584,8 @@ def run_eval(
             f"graph_context={graph_mode or 'from config'}\n"
         )
 
-    async def _run() -> bool:
-        h = await _build_harness(force_hops=force_hops, graph_context=graph_mode)
+    async def _run() -> EvalRunResponse:
+        h = await _build_harness(force_hops=force_hops, graph_context=graph_mode, pinned=pinned)
         evaluator = JevEvaluator(api_key=h["config"].typesafe_api_key)
         runner = EvalRunner(
             orchestrator=h["orchestrator"],
@@ -562,6 +593,7 @@ def run_eval(
             embedding_service=h["embed_svc"],
             extractor=EntityExtractor(),
             degraded_retry_delay=h["config"].eval_degraded_retry_delay,
+            pinned=h["pinned"],
         )
 
         try:
@@ -603,21 +635,27 @@ def run_eval(
             for line in tokens_per_model:
                 click.echo(f"  {line}")
 
-            if resp.passed_gate:
+            if resp.completion != EvalCompletion.COMPLETE:
+                click.echo(
+                    f"\n✗ INCOMPLETE ({pinned.label}: {INCOMPLETE_REASONS[resp.completion]}): "
+                    f"{len(resp.not_reached)} queries not reached: {', '.join(resp.not_reached)}"
+                )
+            elif resp.passed_gate:
                 click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")
-                return True
             else:
                 click.echo(
                     "\n✗ CI/CD QUALITY GATE FAILED (failed query, floor violation, or regression; "
                     "thresholds are in the baseline file)"
                 )
-                return False
+            return resp
         finally:
             await evaluator.close()
             await _close_harness(h)
 
-    passed = asyncio.run(_run())
-    if fail_on_regression and not passed:
+    resp = asyncio.run(_run())
+    if resp.completion != EvalCompletion.COMPLETE:
+        sys.exit(EXIT_INCOMPLETE)
+    if fail_on_regression and not resp.passed_gate:
         sys.exit(1)
 
 
