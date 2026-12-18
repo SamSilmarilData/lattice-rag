@@ -168,19 +168,20 @@ class PinnedModel:
         limit (see :meth:`_plan_next_call`)."""
         if not self.remaining_requests or self.remaining_requests >= calls:
             return False
-        logger.warning(
-            "pinned_model_short_of_requests",
-            model=self.model,
-            remaining=self.remaining_requests,
-            needed=calls,
-        )
-        self.stop(EvalCompletion.SHORT_OF_REQUESTS)
+        self.stop(EvalCompletion.SHORT_OF_REQUESTS, remaining=self.remaining_requests, needed=calls)
         return True
 
-    def stop(self, reason: EvalCompletion) -> None:
-        """Stop the run: from now on every call raises :class:`RunStoppedError`."""
+    def stop(self, reason: EvalCompletion, **detail: int) -> None:
+        """Stop the run: from now on every call raises :class:`RunStoppedError`.
+
+        ``detail`` holds the counts behind the reason, for the one log line it writes.
+        """
         logger.error(
-            "pinned_run_stopped", reason=str(reason), provider=str(self.provider), model=self.model
+            "pinned_run_stopped",
+            reason=str(reason),
+            provider=str(self.provider),
+            model=self.model,
+            **detail,
         )
         self.stopped_for = reason
 

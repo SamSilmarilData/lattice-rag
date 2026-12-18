@@ -521,3 +521,17 @@ async def test_an_answer_between_degraded_queries_starts_the_count_again(files):
 
     assert report.completion == "complete"
     assert [r.error is None for r in report.results] == [False, False, True, False, False]
+
+
+async def test_a_run_whose_last_queries_were_degraded_is_still_complete(files):
+    """Every query was reached: three failed queries fail the gate, but nothing is missing."""
+    down = failing("timed out after 30s")
+    provider = FakeProvider(*[down] * 6)
+
+    report = await _run(_pinned(provider, Sleeps(), fixed_pace_seconds=0), files, queries=3)
+
+    assert report.completion == "complete"
+    assert report.not_reached == []
+    assert report.failed_queries == 3
+    assert report.passed_gate is False
+    assert "**Incomplete**" not in EvalRunner.format_markdown_report(report)

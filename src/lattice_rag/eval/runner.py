@@ -148,9 +148,8 @@ class EvalRunner:
             semaphore = asyncio.Semaphore(effective_concurrency)
 
             # Generation calls the queries from each index on need at least: chitchat none
-            calls_left = list(accumulate(q.slice != "chitchat" for q in reversed(queries_data)))[
-                ::-1
-            ]
+            needed_from_end = accumulate(q.slice != "chitchat" for q in reversed(queries_data))
+            calls_left = list(needed_from_end)[::-1]
             degraded_in_a_row = 0
 
             async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
@@ -215,7 +214,8 @@ class EvalRunner:
 
                 def failed(
                     error: EvalQueryError,
-                    by: tuple[GenerationProvider | None, str | None] = (provider, model),
+                    provider: GenerationProvider | None = provider,
+                    model: str | None = model,
                 ) -> EvalQueryResult:
                     """A failed, unjudged result for a query whose pipeline ran."""
                     return EvalQueryResult(
@@ -224,8 +224,8 @@ class EvalRunner:
                         error=error,
                         chosen_route=chosen_route,
                         route_verified=route_verified,
-                        provider=by[0],
-                        model=by[1],
+                        provider=provider,
+                        model=model,
                         graph_recall=graph_recall,
                         usage_by_model=usage,
                     )
@@ -235,7 +235,9 @@ class EvalRunner:
                     logger.error(
                         "eval_query_no_answer_text", **query_fingerprint(query), model=model
                     )
-                    return failed(EvalQueryError.NO_ANSWER_TEXT, by=(watch.provider, watch.model))
+                    return failed(
+                        EvalQueryError.NO_ANSWER_TEXT, provider=watch.provider, model=watch.model
+                    )
                 if pipeline_state.degraded:
                     logger.error(
                         "eval_query_provider_degraded",
@@ -293,7 +295,9 @@ class EvalRunner:
         report = _apply_gate([item for item, _ in reached], results, baseline)
         if pinned is None:
             return report
-        completion = pinned.stopped_for or EvalCompletion.COMPLETE
+        # A stop after the last query (three degraded at the end) missed nothing
+        stopped = pinned.stopped_for
+        completion = stopped if stopped and not_reached else EvalCompletion.COMPLETE
         return msgspec.structs.replace(
             report,
             # Only answers: a blank one or the FAQ/offline fallback is no model's answer

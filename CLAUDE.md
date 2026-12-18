@@ -32,7 +32,7 @@ lattice-rag query "..." [--stream]
 lattice-rag ingest path/to/doc.txt [--replace]      # --replace swaps an existing doc_id atomically
 lattice-rag benchmark --iterations 5 --warmup 2 --sla-check   # retrieval only; --live for full pipeline
 lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure, lists what moved since the last measurement
-lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json [--output run.json]   # Live Tier on the baseline's Pinned Eval Model; needs TYPESAFE + that model's key; exits 3 when a daily limit stops it
+lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json [--output run.json]   # Live Tier on the baseline's Pinned Eval Model; needs TYPESAFE + that model's key; exits 3 when it stops early (daily limit, too few requests left, provider down)
 lattice-rag measure-baseline r1.json r2.json r3.json # re-derive baseline means + max_regression_delta from 3 Live Tier reports
 python scripts/sample_provider_usage.py gemini:gemini-3.5-flash-lite --queries 4   # spends quota: checks the report's tokens against one provider's raw responses
 scripts/check_image.sh                               # build and boot the production image with Apple's `container`; there is no Docker on the dev Mac
