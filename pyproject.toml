@@ -99,8 +99,11 @@ target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "N", "UP", "B", "A", "C4", "SIM"]
+select = ["E", "F", "W", "I", "N", "UP", "B", "A", "C4", "SIM", "TID251"]
 ignore = ["E501"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"structlog.testing.capture_logs".msg = "Misses log lines once an earlier test has run configure_structlog() (loggers are cached on first use). Use the structlog_lines fixture in tests/conftest.py."
 
 [tool.ruff.lint.isort]
 required-imports = ["from __future__ import annotations"]

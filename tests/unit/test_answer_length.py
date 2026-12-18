@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from structlog.testing import capture_logs
 
 from lattice_rag.generation.gemini_synthesizer import GeminiSynthesizer
 from lattice_rag.generation.groq_synthesizer import GroqSynthesizer
@@ -177,7 +176,9 @@ def _truncation_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRec
 
 @pytest.mark.parametrize("entry_point", ["run", "stream"])
 @pytest.mark.parametrize("provider", ["groq", "gemini"])
-async def test_length_stop_is_logged_once_by_the_synthesizer(entry_point, provider, caplog):
+async def test_length_stop_is_logged_once_by_the_synthesizer(
+    entry_point, provider, caplog, structlog_lines
+):
     if provider == "groq":
         orch = _orchestrator(
             "hybrid",
@@ -192,14 +193,12 @@ async def test_length_stop_is_logged_once_by_the_synthesizer(entry_point, provid
             GroqSynthesizer(client=broken),
             GeminiSynthesizer(client=_gemini_client("MAX_TOKENS")),
         )
-    caplog.set_level(logging.WARNING)
-    with capture_logs() as adapter_logs:
-        await _ask(orch, entry_point)
+    await _ask(orch, entry_point)
     hits = _truncation_records(caplog)
     assert len(hits) == 1
     assert hits[0].provider == provider  # type: ignore[attr-defined]
     # Adapters only record the stop; they no longer log it themselves
-    assert not [e for e in adapter_logs if e["event"] == "generation_truncated"]
+    assert not [line for line in structlog_lines() if "event='generation_truncated'" in line]
 
 
 @pytest.mark.parametrize("entry_point", ["run", "stream"])

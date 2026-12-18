@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Callable, Generator
+from typing import Any
 
 import pytest
 from dotenv import load_dotenv
@@ -16,6 +19,28 @@ os.environ.setdefault("CLOUDFLARE_API_TOKEN", "mock-cloudflare-token-for-hermeti
 os.environ.setdefault("CLOUDFLARE_ACCOUNT_ID", "mock-cloudflare-account")
 
 
+# A hermetic unit test never really waits (the slowest took 1.7 s on 2026-12-19); one over
+# this budget is almost always a real sleep or network call, so it fails
+UNIT_TEST_SECONDS = 5.0
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, Any, pytest.TestReport]:
+    report: pytest.TestReport = yield
+    in_unit_suite = item.path.parent.name == "unit" and item.path.parent.parent.name == "tests"
+    over_budget = report.when == "call" and report.duration > UNIT_TEST_SECONDS
+    if in_unit_suite and over_budget and report.passed:
+        report.outcome = "failed"
+        report.longrepr = (
+            f"{item.nodeid} took {report.duration:.1f}s, over the {UNIT_TEST_SECONDS:g}s "
+            "unit-test budget: inject the sleep or clock (see PinnedModel's sleep/clock) "
+            "instead of really waiting"
+        )
+    return report
+
+
 @pytest.fixture(autouse=True)
 def reset_config_cache():
     """Ensure AppConfig cache is fresh for each test and cleared afterwards."""
@@ -24,6 +49,21 @@ def reset_config_cache():
     get_config.cache_clear()
     yield
     get_config.cache_clear()
+
+
+@pytest.fixture
+def structlog_lines(caplog: pytest.LogCaptureFixture) -> Callable[[], list[str]]:
+    """Every log line so far as the app renders it, stdlib and structlog alike.
+
+    structlog loggers are cached on first use, so a capture installed later sees nothing;
+    routing structlog through stdlib (as the app and CLI do) lets ``caplog`` see it all.
+    A structlog line reads ``event='name' key='value' ...``.
+    """
+    from lattice_rag.security import configure_structlog
+
+    configure_structlog()
+    caplog.set_level(logging.DEBUG)
+    return lambda: [record.getMessage() for record in caplog.records]
 
 
 @pytest.fixture
