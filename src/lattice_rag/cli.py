@@ -173,9 +173,7 @@ def _recorded_jev(
     from typesafe_sdk import AsyncTypeSafeClient
 
     def jev(kind: RecordKind) -> AsyncTypeSafeClient:
-        client = AsyncTypeSafeClient(
-            api_key=config.typesafe_api_key.get_secret_value(), model=config.jev_model
-        )
+        client = AsyncTypeSafeClient(api_key=config.typesafe_api_key.get_secret_value())
         # The adapter offers the same system_one and aclose the callers use
         recorded = recording.typesafe_client(client, kind, model=config.jev_model)
         return cast("AsyncTypeSafeClient", recorded)

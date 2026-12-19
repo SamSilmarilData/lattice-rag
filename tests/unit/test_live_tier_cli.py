@@ -526,6 +526,32 @@ def test_eval_refuses_a_malformed_recording(mocked_live_eval, tmp_path: Path):
     mocked_live_eval.run_evaluation.assert_not_called()
 
 
+@pytest.mark.parametrize("run_fails", [False, True], ids=["run ends", "run raises"])
+def test_eval_closes_the_recording(monkeypatch, mocked_live_eval, run_fails):
+    from lattice_rag.eval import recording as recording_module
+
+    opened: list[recording_module.EvalRecording] = []
+
+    class Spy(recording_module.EvalRecording):
+        closes = 0
+
+        def close(self) -> None:
+            self.closes += 1
+            super().close()
+
+    monkeypatch.setattr(
+        recording_module, "EvalRecording", lambda path: opened.append(Spy(path)) or opened[-1]
+    )
+    if run_fails:
+        mocked_live_eval.run_evaluation.side_effect = RuntimeError("boom")
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert (result.exit_code != 0) is run_fails
+    [recording] = opened
+    assert recording.closes == 1
+
+
 @pytest.mark.parametrize("args", [["--force-hops", "3"], ["--graph-context", "sometimes"]])
 def test_eval_rejects_an_unknown_arm(mocked_live_eval, args):
     result = CliRunner().invoke(cli.main, ["eval", *args])

@@ -8,9 +8,11 @@ a real file on disk.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 from collections.abc import AsyncGenerator
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -59,6 +61,7 @@ class FakeJev:
         self, state: Any, questions: Any, *, model: str | None = None, **_: Any
     ) -> SystemOneResponse:
         self.calls.append({"state": state, "questions": questions, "model": model})
+        await asyncio.sleep(0)  # yield, as a network call does, so calls can overlap
         if self.fail is not None:
             raise self.fail
         answers: dict[str, Any] = {}
@@ -373,6 +376,10 @@ async def test_route_and_noul_entries_carry_sample_zero_and_judgments_none(tmp_p
         ("judgment", None),
     }
     assert {e["query_id"] for e in entries} == {"q1", "q2", "q3"}
+    assert all("sample" not in e for e in entries if e["kind"] == "judgment")
+    for e in entries:
+        assert isinstance(e["latency_ms"], float) and e["latency_ms"] >= 0
+        assert datetime.fromisoformat(e["time"]).tzinfo is not None
 
 
 async def test_a_failed_call_is_not_recorded(tmp_path, files):
@@ -442,6 +449,7 @@ async def test_the_first_value_recorded_for_a_key_wins(tmp_path):
     )
 
     assert replayed.nouls["relevant_0"].noul == answer.nouls["relevant_0"].noul
+    assert len(_entries(path)) == 2  # replaying writes nothing
 
 
 async def test_only_allowlisted_fields_reach_the_file_and_no_key(tmp_path, files):
@@ -604,13 +612,13 @@ async def test_a_route_label_in_another_case_is_still_a_route(tmp_path):
 
 
 async def test_two_identical_calls_in_flight_record_one_entry(tmp_path):
-    import asyncio
-
     path = tmp_path / "recording.jsonl"
     client = _noul_client(EvalRecording(path), FakeJev(1))
 
+    jev = client._client
     await asyncio.gather(*(client.system_one({"query": "q"}, QUESTION) for _ in range(2)))
 
+    assert len(jev.calls) == 2  # both missed: they were in flight together
     assert len(_entries(path)) == 1
 
 
@@ -669,3 +677,37 @@ async def test_an_interrupted_run_resumes_without_repeating_a_recorded_call(tmp_
     await resumed.evaluate(files)
 
     assert _calls_by_kind(resumed) == {"route": 1, "noul": 1, "judgment": 1}
+
+
+async def test_a_closed_recording_appends_when_it_records_again(tmp_path):
+    path = tmp_path / "recording.jsonl"
+    recording = EvalRecording(path)
+    client = _noul_client(recording, FakeJev(1))
+    await client.system_one({"query": "a"}, QUESTION)
+    recording.close()
+
+    await client.system_one({"query": "b"}, QUESTION)
+    recording.close()
+
+    assert [e["kind"] for e in _entries(path)] == ["noul", "noul"]
+
+
+async def test_the_same_state_in_another_key_order_replays(tmp_path):
+    jev = FakeJev(1)
+    client = _noul_client(EvalRecording(tmp_path / "r.jsonl"), jev)
+
+    await client.system_one({"query": "q", "chunk_0": "a"}, QUESTION)
+    await client.system_one({"chunk_0": "a", "query": "q"}, QUESTION)
+
+    assert len(jev.calls) == 1
+
+
+async def test_the_same_request_from_another_caller_misses(tmp_path):
+    recording = EvalRecording(tmp_path / "r.jsonl")
+    jev = FakeJev(1)
+    state = {"query": "q"}
+
+    await recording.typesafe_client(jev, RecordKind.NOUL, model=JEV).system_one(state, QUESTION)
+    await recording.typesafe_client(jev, RecordKind.JUDGMENT, model=JEV).system_one(state, QUESTION)
+
+    assert len(jev.calls) == 2

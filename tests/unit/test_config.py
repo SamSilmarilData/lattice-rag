@@ -185,3 +185,5 @@ def test_jev_model_follows_the_typesafe_sdk_default_model(monkeypatch):
     assert load_config(require_typesafe=False).jev_model == "jev-latest"
     monkeypatch.setenv("TYPESAFE_DEFAULT_MODEL", "  jev-2026-12  ")
     assert load_config(require_typesafe=False).jev_model == "jev-2026-12"
+    monkeypatch.setenv("TYPESAFE_DEFAULT_MODEL", "  ")
+    assert load_config(require_typesafe=False).jev_model == "jev-latest"

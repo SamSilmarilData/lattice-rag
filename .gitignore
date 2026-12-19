@@ -45,7 +45,7 @@ htmlcov/
 # Hermetic Tier: CI model cache and exported report
 .model-cache/
 hermetic_report.json
-# Live Tier: the working Eval Recording (published ones are release assets, #71 §7)
+# Live Tier: the working Eval Recording (published ones will be release assets, #71 §7)
 eval_recording*.jsonl
 
 # ===========================
