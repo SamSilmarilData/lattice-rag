@@ -23,7 +23,7 @@ pytest tests/integration/                            # needs real GROQ/TYPESAFE 
 # Lint / type-check (all three are CI gates, as is `pip-audit`; ruff is pinned in pyproject)
 ruff check src tests scripts
 ruff format src tests scripts                        # CI runs `ruff format --check`
-mypy src                                             # strict mode
+mypy src scripts                                     # strict mode
 
 # Run
 lattice-rag serve --port 8000                        # Granian ASGI server; Scalar docs at /schema/scalar

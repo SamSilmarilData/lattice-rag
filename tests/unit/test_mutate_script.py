@@ -8,6 +8,8 @@ place, and a mutants file is checked before anything runs.
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -74,3 +76,170 @@ def test_a_malformed_mutants_file_is_refused_before_anything_runs(tmp_path: Path
 
     with pytest.raises(mutate.MutantError, match=problem):
         mutate.load_plan(path)
+
+
+@pytest.mark.parametrize(
+    ("body", "problem"),
+    [
+        ('tests = "tests/unit/t.py"\n[[mutant]]\nlabel="a"\nfile="f"\nold="x"\nnew="y"\n', "tests"),
+        ('tests = ["t.py", 1]\n[[mutant]]\nlabel="a"\nfile="f"\nold="x"\nnew="y"\n', "tests"),
+        ('tests = ["t.py"]\n[mutant]\nlabel="a"\nfile="f"\nold="x"\nnew="y"\n', r"\[\[mutant\]\]"),
+        ('tests = ["t.py"]\n[[mutant]]\nlabel="a"\nfile="f"\nold=1\nnew="y"\n', "old"),
+        (
+            'tests = ["t.py"]\n[[mutant]]\nlabel="a"\nfile="f"\nold="x"\nnew="y"\ntests="t"\n',
+            "tests",
+        ),
+    ],
+)
+def test_a_misshapen_mutants_file_is_refused(tmp_path: Path, body, problem):
+    path = tmp_path / "m.toml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(mutate.MutantError, match=problem):
+        mutate.load_plan(path)
+
+
+def test_an_unreadable_mutants_file_is_a_setup_error(tmp_path: Path, monkeypatch, capsys):
+    path = tmp_path / "m.toml"
+    path.write_text("tests = [\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["mutate.py", str(path)])
+
+    assert mutate.main() == 2
+    assert "setup:" in capsys.readouterr().out
+
+
+# --- run(): the copy, import check and test runs are faked --------------------------
+
+SOURCE = "def f(x):\n    return x > 1\n"
+
+
+class FakeRepo:
+    """A one-file repo whose tests pass only on the original code."""
+
+    def __init__(self, *, control_passes: bool = True, imports_copy: bool = True) -> None:
+        self.control_passes = control_passes
+        self.imports_copy = imports_copy
+        self.runs: list[tuple[str, tuple[str, ...]]] = []
+
+    def copy(self, dest: Path, *, worktree: bool) -> None:
+        (dest / "src").mkdir()
+        (dest / "src" / "a.py").write_text(SOURCE, encoding="utf-8")
+
+    def imports_from(self, copy: Path, env: dict[str, str]) -> str:
+        return str(copy / "src" / "a.py") if self.imports_copy else "/elsewhere/a.py"
+
+    def run_tests(
+        self, copy: Path, env: dict[str, str], tests: list[str], timeout: float
+    ) -> mutate.Outcome:
+        text = (copy / "src" / "a.py").read_text(encoding="utf-8")
+        self.runs.append((text, tuple(tests)))
+        if text == SOURCE:
+            return mutate.Outcome(passed=self.control_passes)
+        return mutate.Outcome(passed="x >= 1" in text, detail="FAILED t.py::test_f")
+
+
+def _plan(*mutants: tuple[str, str, str], tests: tuple[str, ...] = ("t.py",)) -> object:
+    return mutate.Plan(
+        tests=list(tests),
+        mutants=[mutate.Mutant(label, "src/a.py", old, new) for label, old, new in mutants],
+    )
+
+
+def _run(repo: FakeRepo, plan: object) -> int:
+    return mutate.run(
+        plan,
+        worktree=False,
+        copy_repo=repo.copy,
+        imports_from=repo.imports_from,
+        run_tests=repo.run_tests,
+    )
+
+
+def test_every_mutant_caught_exits_0_and_says_which_test_caught_it(capsys):
+    repo = FakeRepo()
+
+    code = _run(repo, _plan(("flip", "x > 1", "x < 1")))
+
+    assert code == 0
+    assert "caught    flip  (FAILED t.py::test_f)" in capsys.readouterr().out
+
+
+def test_a_surviving_mutant_exits_1(capsys):
+    code = _run(FakeRepo(), _plan(("boundary", "x > 1", "x >= 1")))
+
+    assert code == 1
+    assert "SURVIVED  boundary" in capsys.readouterr().out
+
+
+def test_each_mutant_runs_alone_on_otherwise_original_code():
+    repo = FakeRepo()
+
+    _run(repo, _plan(("flip", "x > 1", "x < 1"), ("name", "def f", "def g")))
+
+    control, flip, name = (text for text, _ in repo.runs)
+    assert control == SOURCE
+    assert flip == SOURCE.replace("x > 1", "x < 1")
+    assert name == SOURCE.replace("def f", "def g")  # the first mutant was restored
+
+
+def test_a_mutant_can_name_its_own_tests_and_the_control_runs_them_all():
+    repo = FakeRepo()
+    plan = mutate.Plan(
+        tests=["t.py"],
+        mutants=[mutate.Mutant("flip", "src/a.py", "x > 1", "x < 1", tests=["u.py"])],
+    )
+
+    _run(repo, plan)
+
+    assert [tests for _, tests in repo.runs] == [("t.py", "u.py"), ("u.py",)]
+
+
+@pytest.mark.parametrize(
+    ("repo", "plan", "problem"),
+    [
+        (FakeRepo(control_passes=False), _plan(("flip", "x > 1", "x < 1")), "control"),
+        (FakeRepo(imports_copy=False), _plan(("flip", "x > 1", "x < 1")), "import"),
+        # A typo in the last mutant is found before any test runs
+        (FakeRepo(), _plan(("flip", "x > 1", "x < 1"), ("typo", "x > 2", "x")), "typo"),
+        (
+            FakeRepo(),
+            mutate.Plan(tests=["t.py"], mutants=[mutate.Mutant("gone", "src/b.py", "a", "b")]),
+            "src/b.py",
+        ),
+    ],
+)
+def test_a_setup_problem_exits_2_and_says_what(repo, plan, problem, capsys):
+    code = _run(repo, plan)
+
+    out = capsys.readouterr().out
+    assert code == 2
+    assert out.startswith("setup:") and problem in out
+    if problem != "control":
+        assert repo.runs == []  # nothing ran on a setup that cannot work
+
+
+def test_a_copy_that_fails_is_a_setup_error(capsys):
+    def broken_copy(dest: Path, *, worktree: bool) -> None:
+        raise subprocess.CalledProcessError(128, ["git", "archive", "HEAD"])
+
+    code = mutate.run(_plan(("flip", "x > 1", "x < 1")), worktree=False, copy_repo=broken_copy)
+
+    assert code == 2
+    assert "setup:" in capsys.readouterr().out
+
+
+def test_a_test_run_that_hangs_times_out_and_counts_as_caught(tmp_path: Path):
+    (tmp_path / "test_hang.py").write_text(
+        "import time\n\ndef test_hang():\n    time.sleep(30)\n", encoding="utf-8"
+    )
+
+    outcome = mutate._run_tests(tmp_path, dict(os.environ), ["test_hang.py"], timeout=1.0)
+
+    assert outcome == mutate.Outcome(passed=False, detail="timed out after 1s")
+
+
+def test_the_first_failing_test_is_read_from_pytest_output():
+    out = "..F.\n= short test summary info =\nFAILED t.py::test_a - assert 1\nFAILED t.py::b\n"
+
+    assert mutate.first_failure(out) == "FAILED t.py::test_a - assert 1"
+    assert mutate.first_failure("1 passed\n") == ""

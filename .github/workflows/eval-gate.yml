@@ -40,7 +40,7 @@ jobs:
         run: ruff format --check src tests scripts
 
       - name: Mypy (strict)
-        run: mypy src
+        run: mypy src scripts
 
       - name: Audit Dependencies
         # Accepted advisories, each with its reason, live in .github/pip-audit-ignore.txt

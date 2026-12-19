@@ -19,8 +19,8 @@ os.environ.setdefault("CLOUDFLARE_API_TOKEN", "mock-cloudflare-token-for-hermeti
 os.environ.setdefault("CLOUDFLARE_ACCOUNT_ID", "mock-cloudflare-account")
 
 
-# A hermetic unit test never really waits (the slowest took 1.7 s on 2026-12-19); one over
-# this budget is almost always a real sleep or network call, so it fails
+# A hermetic unit test never really waits, so one over this budget is almost always a real
+# sleep or network call, and it fails
 UNIT_TEST_SECONDS = 5.0
 
 
