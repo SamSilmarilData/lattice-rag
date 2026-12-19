@@ -30,6 +30,7 @@ from lattice_rag.eval.gate import (
 from lattice_rag.eval.gate import format_metric as _fmt
 from lattice_rag.eval.gold_set import GoldQuery, load_gold_set
 from lattice_rag.eval.pinned_model import PinnedModel, QueryWatch
+from lattice_rag.eval.recording import query_scope
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.orchestration.graph import RAGOrchestrator
 from lattice_rag.retrieval.embeddings import EmbeddingService
@@ -155,6 +156,12 @@ class EvalRunner:
             async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
                 """The query's result; ``None`` when the pinned run stopped before this query
                 was answered."""
+                nonlocal degraded_in_a_row
+                # Calls made for this query carry its id into an Eval Recording, if one is wired
+                with query_scope(item.id):
+                    return await _paced(item, idx)
+
+            async def _paced(item: GoldQuery, idx: int) -> EvalQueryResult | None:
                 nonlocal degraded_in_a_row
                 async with semaphore:
                     if pinned is None:

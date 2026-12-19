@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import msgspec
 import pytest
@@ -58,6 +58,7 @@ def mocked_live_eval(monkeypatch, tmp_path: Path):
         "orchestrator": MagicMock(),
         "embed_svc": MagicMock(),
         "pinned": MagicMock(),
+        "jev": lambda kind: AsyncMock(),
     }
     monkeypatch.setattr(cli, "_build_harness", AsyncMock(return_value=harness))
     monkeypatch.setattr(cli, "_close_harness", AsyncMock())
@@ -452,7 +453,7 @@ def test_eval_runs_the_configured_system_by_default(mocked_live_eval):
 
     assert result.exit_code == 0, result.output
     cli._build_harness.assert_awaited_once_with(
-        force_hops=None, graph_context=None, pinned=_FIXTURE_PIN
+        force_hops=None, graph_context=None, pinned=_FIXTURE_PIN, recording=ANY
     )
 
 
@@ -465,8 +466,40 @@ def test_eval_passes_the_experiment_arm_to_the_harness(mocked_live_eval):
 
     assert result.exit_code == 0, result.output
     cli._build_harness.assert_awaited_once_with(
-        force_hops=2, graph_context=GraphContextMode.RELATIONAL, pinned=_FIXTURE_PIN
+        force_hops=2,
+        graph_context=GraphContextMode.RELATIONAL,
+        pinned=_FIXTURE_PIN,
+        recording=ANY,
     )
+
+
+def test_eval_replays_the_working_recording_by_default(mocked_live_eval, tmp_path: Path):
+    from lattice_rag.eval.recording import EvalRecording
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert result.exit_code == 0, result.output
+    recording = cli._build_harness.call_args.kwargs["recording"]
+    assert isinstance(recording, EvalRecording)
+    assert recording.path == Path(cli.DEFAULT_EVAL_RECORDING)
+    assert "Eval Recording: eval_recording.jsonl (0 recorded Jev calls)" in result.output
+
+
+def test_eval_takes_another_recording(mocked_live_eval, tmp_path: Path):
+    result = CliRunner().invoke(cli.main, ["eval", "--recording", "arm.jsonl"])
+
+    assert result.exit_code == 0, result.output
+    assert cli._build_harness.call_args.kwargs["recording"].path == Path("arm.jsonl")
+
+
+def test_eval_refuses_a_malformed_recording(mocked_live_eval, tmp_path: Path):
+    (tmp_path / "bad.jsonl").write_text("not json\n{}\n")
+
+    result = CliRunner().invoke(cli.main, ["eval", "--recording", "bad.jsonl"])
+
+    assert result.exit_code == 1
+    assert "malformed at line 1" in result.output
+    mocked_live_eval.run_evaluation.assert_not_called()
 
 
 @pytest.mark.parametrize("args", [["--force-hops", "3"], ["--graph-context", "sometimes"]])
@@ -673,3 +706,34 @@ async def test_harness_gives_the_pinned_run_productions_answer_budget(
     await h["orchestrator"].synthesizer.synthesize("q", [], route="massive_context")
 
     assert adapter.synthesize.await_args.kwargs["max_tokens"] == 2000
+
+
+async def test_harness_routes_and_guards_through_the_recording(
+    offline_services, monkeypatch, tmp_path: Path
+):
+    from lattice_rag.eval.recording import EvalRecording, RecordingTypeSafeClient, RecordKind
+    from lattice_rag.routing import router as router_module
+
+    made: list[RecordingTypeSafeClient] = []
+    monkeypatch.setattr(
+        "lattice_rag.routing.guardrail.ContextGuardrail",
+        lambda threshold=0.5, ts_client=None: made.append(ts_client) or MagicMock(),
+    )
+    recording = EvalRecording(tmp_path / "r.jsonl")
+
+    h = await cli._build_harness(recording=recording)
+
+    route_client = router_module.QueryRouter.call_args.kwargs["ts_client"]
+    assert isinstance(route_client, RecordingTypeSafeClient)
+    assert route_client.kind is RecordKind.ROUTE
+    assert made and all(c.kind is RecordKind.NOUL for c in made)
+    assert h["jev"](RecordKind.JUDGMENT).kind is RecordKind.JUDGMENT
+
+
+async def test_harness_without_a_recording_keeps_its_own_clients(offline_services):
+    from lattice_rag.routing import router as router_module
+
+    h = await cli._build_harness()
+
+    router_module.QueryRouter.assert_called_once_with()
+    assert h["jev"] is None
