@@ -7,11 +7,18 @@ from typing import TYPE_CHECKING, Any
 import click
 
 if TYPE_CHECKING:
-    from lattice_rag.config import ModelSpec
+    from collections.abc import Callable
+
+    from typesafe_sdk import AsyncTypeSafeClient
+
+    from lattice_rag.config import AppConfig, ModelSpec
+    from lattice_rag.eval.recording import EvalRecording, RecordKind
     from lattice_rag.vocabulary import GraphContextMode
 
 # `lattice-rag eval` exit code for a run that did not reach every query; Click uses 2
 EXIT_INCOMPLETE = 3
+# The working Eval Recording of `lattice-rag eval`; gitignored
+DEFAULT_EVAL_RECORDING = "eval_recording.jsonl"
 
 
 @click.group()
@@ -58,6 +65,7 @@ async def _build_harness(
     force_hops: int | None = None,
     graph_context: GraphContextMode | None = None,
     pinned: ModelSpec | None = None,
+    recording: EvalRecording | None = None,
 ) -> dict[str, Any]:
     """Build unified CLI service harness with all dependencies wired.
 
@@ -66,6 +74,8 @@ async def _build_harness(
     ``graph_context`` overrides ``GRAPH_CONTEXT_IN_PROMPT`` for one run. ``pinned`` is the
     Pinned Eval Model: the pool becomes that one member, built as production builds it and
     wrapped in a :class:`PinnedModel` (``harness["pinned"]``), and LLM_POOL is ignored.
+    ``recording`` replays Route and Noul decisions from an Eval Recording (eval only); its
+    TypeSafe client factory is ``harness["jev_client_for"]``, for the judge.
     """
     import dataclasses
 
@@ -73,6 +83,7 @@ async def _build_harness(
     from lattice_rag.caching.semantic_cache import SemanticCache
     from lattice_rag.config import get_config
     from lattice_rag.eval.pinned_model import PinnedModel
+    from lattice_rag.eval.recording import RecordKind
     from lattice_rag.generation.chitchat import ChitchatHandler
     from lattice_rag.generation.model_pool import ADAPTERS, build_model_pool
     from lattice_rag.orchestration.graph import RAGOrchestrator
@@ -92,9 +103,17 @@ async def _build_harness(
         onnx_reranker_repo=config.reranker_onnx_repo,
         onnx_reranker_revision=config.reranker_onnx_revision,
     )
-    router = QueryRouter()
+    jev_client_for = None if recording is None else _recorded_jev(recording, config)
+    router = (
+        QueryRouter()
+        if jev_client_for is None
+        else QueryRouter(ts_client=jev_client_for(RecordKind.ROUTE))
+    )
     guardrail = build_route_guardrails(
-        lambda threshold: ContextGuardrail(threshold=threshold),
+        lambda threshold: ContextGuardrail(
+            threshold=threshold,
+            ts_client=None if jev_client_for is None else jev_client_for(RecordKind.NOUL),
+        ),
         skip_rerank_score=config.guardrail_skip_rerank_score,
         massive_context_threshold=config.guardrail_massive_context_threshold,
         skip_massive_context=config.guardrail_skip_massive_context,
@@ -138,7 +157,28 @@ async def _build_harness(
         "pipeline": pipeline,
         "orchestrator": orchestrator,
         "pinned": pinned_model,
+        "jev_client_for": jev_client_for,
     }
+
+
+def _recorded_jev(
+    recording: EvalRecording, config: AppConfig
+) -> Callable[[RecordKind], AsyncTypeSafeClient]:
+    """Builds, per caller, a TypeSafe client that replays ``recording`` before asking Jev.
+
+    Each caller gets its own client, since closing a router or guardrail closes its client.
+    """
+    from typing import cast
+
+    from typesafe_sdk import AsyncTypeSafeClient
+
+    def jev(kind: RecordKind) -> AsyncTypeSafeClient:
+        client = AsyncTypeSafeClient(api_key=config.typesafe_api_key.get_secret_value())
+        # The adapter offers the same system_one and aclose the callers use
+        recorded = recording.typesafe_client(client, kind, model=config.jev_model)
+        return cast("AsyncTypeSafeClient", recorded)
+
+    return jev
 
 
 async def _close_harness(harness: dict[str, Any]) -> None:
@@ -537,6 +577,14 @@ def benchmark(
     default=None,
     help="Graph-context arm (#47): overrides GRAPH_CONTEXT_IN_PROMPT for this run.",
 )
+@click.option(
+    "--recording",
+    default=DEFAULT_EVAL_RECORDING,
+    show_default=True,
+    type=click.Path(dir_okay=False),
+    help="Eval Recording: Route decisions, Noul decisions and judgments already made are "
+    "replayed from this file instead of asking Jev, and new ones are added to it.",
+)
 def run_eval(
     dataset: str,
     baseline: str,
@@ -544,6 +592,7 @@ def run_eval(
     output: str | None,
     force_hops: int | None,
     graph_context: str | None,
+    recording: str,
 ) -> None:
     """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline."""
     import asyncio
@@ -554,6 +603,7 @@ def run_eval(
     from lattice_rag.eval import EvalRunner, JevEvaluator
     from lattice_rag.eval.gate import BaselineError, format_metric, load_baseline
     from lattice_rag.eval.pinned_model import pinned_eval_model
+    from lattice_rag.eval.recording import EvalRecording, RecordKind
     from lattice_rag.eval.runner import INCOMPLETE_REASONS, token_summary
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode
@@ -585,8 +635,11 @@ def run_eval(
         )
 
     async def _run() -> EvalRunResponse:
-        h = await _build_harness(force_hops=force_hops, graph_context=graph_mode, pinned=pinned)
-        evaluator = JevEvaluator(api_key=h["config"].typesafe_api_key)
+        h = await _build_harness(
+            force_hops=force_hops, graph_context=graph_mode, pinned=pinned, recording=eval_recording
+        )
+        judge_client = h["jev_client_for"](RecordKind.JUDGMENT)
+        evaluator = JevEvaluator(client=judge_client)
         runner = EvalRunner(
             orchestrator=h["orchestrator"],
             evaluator=evaluator,
@@ -649,10 +702,18 @@ def run_eval(
                 )
             return resp
         finally:
-            await evaluator.close()
+            await judge_client.aclose()
             await _close_harness(h)
 
-    resp = asyncio.run(_run())
+    try:
+        eval_recording = EvalRecording(recording)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    click.echo(f"Eval Recording: {recording} ({len(eval_recording)} recorded Jev calls)\n")
+    try:
+        resp = asyncio.run(_run())
+    finally:
+        eval_recording.close()
     if resp.completion != EvalCompletion.COMPLETE:
         sys.exit(EXIT_INCOMPLETE)
     if fail_on_regression and not resp.passed_gate:

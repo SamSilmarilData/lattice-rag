@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
+from typesafe_sdk.constants import DEFAULT_MODEL as TYPESAFE_DEFAULT_MODEL
+from typesafe_sdk.constants import DEFAULT_MODEL_ENV as TYPESAFE_DEFAULT_MODEL_ENV
 
 from lattice_rag.security import SecretStr
 from lattice_rag.vocabulary import GenerationProvider, GraphContextMode, model_label
@@ -227,6 +229,9 @@ class AppConfig:
     # Live Tier: seconds to wait before the single retry of a degraded answer (no Model Pool
     # member answered), so rate limits or open breakers can clear
     eval_degraded_retry_delay: float = 5.0
+    # The Jev model requested, resolved as the TypeSafe SDK does (TYPESAFE_DEFAULT_MODEL).
+    # The server's clients resolve it themselves; an Eval Recording keys on it (#75).
+    jev_model: str = TYPESAFE_DEFAULT_MODEL
     # True when the app booted without TYPESAFE_API_KEY and runs in degraded hermetic mode
     using_mock_keys: bool = False
 
@@ -327,6 +332,7 @@ def load_config(require_typesafe: bool = True) -> AppConfig:
             os.environ.get("RERANKER_ONNX_REVISION") or DEFAULT_RERANKER_ONNX_REVISION
         ),
         llm_pool=_llm_pool(os.environ),
+        jev_model=os.environ.get(TYPESAFE_DEFAULT_MODEL_ENV, "").strip() or TYPESAFE_DEFAULT_MODEL,
         llm_max_tokens=int(os.environ.get("LLM_MAX_TOKENS", str(DEFAULT_LLM_MAX_TOKENS))),
         llm_timeout_seconds=float(
             os.environ.get("LLM_TIMEOUT_SECONDS") or DEFAULT_LLM_TIMEOUT_SECONDS
