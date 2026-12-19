@@ -14,11 +14,11 @@ running in the router, guardrail and judge, which never know they are being repl
 from __future__ import annotations
 
 import hashlib
-import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from time import perf_counter
 from typing import IO, Any, Protocol
 
 import msgspec
@@ -110,10 +110,10 @@ def answers_every_question(response: SystemOneResponse, questions: Mapping[str, 
         answer = response.answers.get(name)
         if answer is None or answer.type != wire.get("type"):
             return False
-        if wire["type"] == "choice":
-            labels = {str(label).strip().lower() for label in wire.get("criteria", {})}
-            if str(getattr(answer, "choice", "")).strip().lower() not in labels:
-                return False
+        # A choice is read as the router reads it: folded, against the labels as written
+        choice = str(getattr(answer, "choice", "")).strip().lower()
+        if wire["type"] == "choice" and choice not in wire["criteria"]:
+            return False
     return True
 
 
@@ -222,9 +222,9 @@ class RecordingTypeSafeClient:
         if recorded is not None:
             return _response_of(recorded)
 
-        started = time.perf_counter()
+        started = perf_counter()
         response = await self._client.system_one(state=state, questions=questions, model=requested)
-        latency_ms = (time.perf_counter() - started) * 1000
+        latency_ms = (perf_counter() - started) * 1000
         if not answers_every_question(response, questions):
             logger.warning("eval_recording_incomplete_response_not_recorded", kind=self.kind)
             return response

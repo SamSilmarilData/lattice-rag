@@ -708,6 +708,18 @@ async def test_the_same_request_from_another_caller_misses(tmp_path):
     state = {"query": "q"}
 
     await recording.typesafe_client(jev, RecordKind.NOUL, model=JEV).system_one(state, QUESTION)
-    await recording.typesafe_client(jev, RecordKind.JUDGMENT, model=JEV).system_one(state, QUESTION)
+    await recording.typesafe_client(jev, RecordKind.ROUTE, model=JEV).system_one(state, QUESTION)
 
     assert len(jev.calls) == 2
+
+
+async def test_an_entry_records_how_long_jev_took(tmp_path, monkeypatch):
+    from lattice_rag.eval import recording as recording_module
+
+    ticks = iter([10.0, 10.25])
+    monkeypatch.setattr(recording_module, "perf_counter", lambda: next(ticks))
+    path = tmp_path / "recording.jsonl"
+
+    await _noul_client(EvalRecording(path), FakeJev(1)).system_one({"query": "q"}, QUESTION)
+
+    assert _entries(path)[0]["latency_ms"] == 250.0
