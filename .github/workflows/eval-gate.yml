@@ -50,6 +50,9 @@ jobs:
   unit-tests:
     name: Hermetic Unit Tests
     runs-on: ubuntu-latest
+    env:
+      HF_HOME: ${{ github.workspace }}/.model-cache/huggingface
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.model-cache/fastembed
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,8 +68,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Restore Embedding & Reranker Models
+        # Restore only: hermetic-tier saves this cache. A unit-tests save under the same key
+        # would hold just the reranker, and the Hermetic Tier would then restore it offline
+        # without the embedder
+        id: models
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .model-cache
+          key: hermetic-models-${{ runner.os }}-${{ hashFiles('src/lattice_rag/config.py', 'pyproject.toml') }}
+
       - name: Run Hermetic Unit Tests
         env:
+          # With the models restored, a test that reaches for the network fails instead
+          HF_HUB_OFFLINE: ${{ steps.models.outputs.cache-hit == 'true' && '1' || '0' }}
           TYPESAFE_API_KEY: "mock-typesafe-key-for-hermetic-unit-tests"
           GROQ_API_KEY: "mock-groq-key-for-hermetic-unit-tests"
           GEMINI_API_KEY: "mock-gemini-key-for-hermetic-unit-tests"

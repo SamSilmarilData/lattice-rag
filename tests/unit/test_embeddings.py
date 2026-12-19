@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 
+from lattice_rag.config import DEFAULT_RERANKER_ONNX_REVISION
 from lattice_rag.retrieval.embeddings import EmbeddingService, ONNXReranker
 
 
@@ -60,8 +61,12 @@ def test_embedding_service_empty_inputs():
 
 
 def test_onnx_reranker_real_inference():
-    """Verify real INT8 ONNX bge-reranker-v2-m3 reranks query-document pairs."""
-    reranker = ONNXReranker()
+    """Verify real INT8 ONNX bge-reranker-v2-m3 reranks query-document pairs.
+
+    The pinned revision is the one the app loads and CI caches (the unit-tests job restores
+    the Hermetic Tier's model cache), so this test runs offline there.
+    """
+    reranker = ONNXReranker(revision=DEFAULT_RERANKER_ONNX_REVISION)
     query = "What is LatticeDB?"
     docs = [
         "LatticeDB is an embedded property-graph database with native vector search.",
