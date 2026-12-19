@@ -8,7 +8,6 @@ and waits go to a recording ``sleep`` so nothing really waits.
 from __future__ import annotations
 
 import json
-import logging
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -24,7 +23,6 @@ from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
 from lattice_rag.orchestration.graph import RAGOrchestrator
 from lattice_rag.routing.router import RouteDecision
-from lattice_rag.security import configure_structlog
 from lattice_rag.storage.db import SubgraphResult
 from lattice_rag.token_usage import TokenUsage
 from lattice_rag.vocabulary import GenerationProvider
@@ -402,10 +400,11 @@ async def test_the_fixed_pace_counts_the_time_a_call_already_took(files):
 
 
 @pytest.mark.parametrize(
-    ("on", "pace"), [(GenerationProvider.GROQ, 6.0), (GenerationProvider.GEMINI, 4.0)]
+    ("on", "pace"), [(GenerationProvider.GROQ, 6.0), (GenerationProvider.GEMINI, 4.5)]
 )
 async def test_the_default_fixed_pace_keeps_under_each_providers_requests_a_minute(files, on, pace):
-    """Groq allows 10 requests a minute; Gemini reports nothing, so 15 a minute is assumed."""
+    """Groq allows 10 requests a minute and Gemini 3.5 Flash-Lite 15 (AI Studio, 2026-12-19);
+    4.5 s keeps Gemini at about 13, a margin below its limit."""
     sleeps = Sleeps()
 
     await _run(_pinned(FakeProvider(), sleeps, on=on), files, queries=2)
@@ -551,12 +550,9 @@ async def test_the_requests_still_needed_are_counted_from_the_next_query_to_the_
     assert report.not_reached == ["q2", "q3", "q4"]
 
 
-async def test_an_answer_without_text_is_logged_against_the_pinned_model(files, caplog):
+async def test_an_answer_without_text_is_logged_against_the_pinned_model(files, structlog_lines):
     """The synthesizer has fallen back by then, so the pipeline names no model."""
-    configure_structlog()  # structlog through stdlib, as in the app and CLI
-    caplog.set_level(logging.ERROR)
-
     await _run(_pinned(FakeProvider(" "), Sleeps(), fixed_pace_seconds=0), files)
 
-    (line,) = [m for r in caplog.records if "eval_query_no_answer_text" in (m := r.getMessage())]
+    (line,) = [line for line in structlog_lines() if "eval_query_no_answer_text" in line]
     assert "model='gemini-3.5-flash-lite'" in line

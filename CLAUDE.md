@@ -21,9 +21,9 @@ pytest tests/unit/test_routing.py::test_name -v      # single test
 pytest tests/integration/                            # needs real GROQ/TYPESAFE keys + downloads ONNX models
 
 # Lint / type-check (all three are CI gates, as is `pip-audit`; ruff is pinned in pyproject)
-ruff check src tests
-ruff format src tests                                # CI runs `ruff format --check`
-mypy src                                             # strict mode
+ruff check src tests scripts
+ruff format src tests scripts                        # CI runs `ruff format --check`
+mypy src scripts                                     # strict mode
 
 # Run
 lattice-rag serve --port 8000                        # Granian ASGI server; Scalar docs at /schema/scalar
@@ -91,7 +91,7 @@ Unexpected exceptions return a generic 500 with a `requestId`; never put excepti
 ## Conventions and further context
 
 - Logging is mixed: about half the modules use stdlib `logging.getLogger(__name__)` and the rest `structlog.get_logger(__name__)`. Match the module you are editing. Both end up in the redacting formatter, but still pass exception text through `sanitize_error_detail`, and do not log raw user queries above DEBUG. Use `security.query_fingerprint(q)` (length + short hash) instead: `**query_fingerprint(q)` with structlog, `extra=query_fingerprint(q)` with stdlib.
-- `load_dotenv()` walks up from any worktree and finds the main checkout's `.env`. Unit tests that reach Jev/Noul code paths must pass fake clients explicitly so a real key is never used.
+- `load_dotenv()` runs when `lattice_rag.config` is imported, walking up from any worktree to the main checkout's `.env`. Unit tests that reach Jev/Noul code paths must pass fake clients explicitly so a real key is never used.
 - The editable install puts the main checkout's `src` first on the import path, so `.venv/bin/lattice-rag` run from a git worktree executes main-checkout code. In a worktree, run the CLI as `python -c "import sys; sys.path.insert(0,'src'); from lattice_rag.cli import main; ..."`.
 - Read `docs/adr/0006-small-onnx-models-measured-on-the-gold-set.md` before changing or comparing a local model (embedder, reranker, GLiNER): it lists what was measured and the traps.
 - Domain vocabulary (Chunk, Document Bundle, Route, Tiered Cache, and so on) is defined in `GLOSSARY.md`. Use those terms in names and docs.

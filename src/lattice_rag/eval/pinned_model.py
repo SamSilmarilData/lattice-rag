@@ -44,13 +44,17 @@ DAILY_LIMIT_WAIT_SECONDS: Final = 120.0
 UNSTATED_RETRY_SECONDS: Final = 60.0
 
 # The least time between two calls' starts, for request-per-minute limits no header reports.
-# Groq allows 10 requests a minute per model (confirmed 2026-12-17). Gemini and Cloudflare
-# report no limits at all (checked 2026-12-18), and Google publishes no per-minute figure
-# for gemini-3.5-flash-lite (checked 2026-12-19; AI Studio shows a project's own limits):
-# 4 s, under 15 requests a minute, is an assumption, and a 429 is waited out if it is wrong.
+# Groq allows 10 requests a minute per model (confirmed 2026-12-17). Gemini sends no
+# rate-limit headers; this project's AI Studio page (read 2026-12-19) gives the free tier of
+# gemini-3.5-flash-lite as 15 requests a minute, 250K tokens a minute and 500 requests a day,
+# and showed a peak of 16 a minute: 4.5 s keeps it at about 13. Cloudflare reports none and
+# was not measured, so 4 s is an assumption; a 429 is waited out if a pace is too fast.
 # Gemini's daily refusal carries a RetryInfo of hours (reported as about 86,000 s), which
 # DAILY_LIMIT_WAIT_SECONDS already reads as the daily limit.
-FIXED_PACE_SECONDS: Final[dict[GenerationProvider, float]] = {GenerationProvider.GROQ: 6.0}
+FIXED_PACE_SECONDS: Final[dict[GenerationProvider, float]] = {
+    GenerationProvider.GROQ: 6.0,
+    GenerationProvider.GEMINI: 4.5,
+}
 DEFAULT_FIXED_PACE_SECONDS: Final = 4.0
 
 
