@@ -20,6 +20,7 @@ from lattice_rag.api.dtos import (
     FloorRule,
     Misroute,
 )
+from lattice_rag.eval.current_query import working_on
 from lattice_rag.eval.gate import (
     METRICS,
     Baseline,
@@ -30,7 +31,6 @@ from lattice_rag.eval.gate import (
 from lattice_rag.eval.gate import format_metric as _fmt
 from lattice_rag.eval.gold_set import GoldQuery, load_gold_set
 from lattice_rag.eval.pinned_model import PinnedModel, QueryWatch
-from lattice_rag.eval.recording import query_scope
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.orchestration.graph import RAGOrchestrator
 from lattice_rag.retrieval.embeddings import EmbeddingService
@@ -157,12 +157,6 @@ class EvalRunner:
                 """The query's result; ``None`` when the pinned run stopped before this query
                 was answered."""
                 nonlocal degraded_in_a_row
-                # Calls made for this query carry its id into an Eval Recording, if one is wired
-                with query_scope(item.id):
-                    return await _paced(item, idx)
-
-            async def _paced(item: GoldQuery, idx: int) -> EvalQueryResult | None:
-                nonlocal degraded_in_a_row
                 async with semaphore:
                     if pinned is None:
                         if idx > 0 and len(queries_data) > 5:
@@ -287,8 +281,13 @@ class EvalRunner:
                     )
                     return failed(JUDGE_ERROR)
 
+            async def _working_on(item: GoldQuery, idx: int) -> EvalQueryResult | None:
+                # Each query's calls carry its id, for an Eval Recording to label its entries
+                with working_on(item.id):
+                    return await _eval_single(item, idx)
+
             logger.info("running_eval_suite", total_queries=len(queries_data))
-            eval_tasks = [_eval_single(q, idx) for idx, q in enumerate(queries_data)]
+            eval_tasks = [_working_on(q, idx) for idx, q in enumerate(queries_data)]
             outcomes = list(zip(queries_data, await asyncio.gather(*eval_tasks), strict=True))
             reached = [(item, r) for item, r in outcomes if r is not None]
             not_reached = [item.id for item, r in outcomes if r is None]

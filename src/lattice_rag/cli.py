@@ -75,7 +75,7 @@ async def _build_harness(
     Pinned Eval Model: the pool becomes that one member, built as production builds it and
     wrapped in a :class:`PinnedModel` (``harness["pinned"]``), and LLM_POOL is ignored.
     ``recording`` replays Route and Noul decisions from an Eval Recording (eval only); its
-    TypeSafe client factory is ``harness["jev"]``, for the judge.
+    TypeSafe client factory is ``harness["jev_client_for"]``, for the judge.
     """
     import dataclasses
 
@@ -103,11 +103,16 @@ async def _build_harness(
         onnx_reranker_repo=config.reranker_onnx_repo,
         onnx_reranker_revision=config.reranker_onnx_revision,
     )
-    jev = None if recording is None else _recorded_jev(recording, config)
-    router = QueryRouter() if jev is None else QueryRouter(ts_client=jev(RecordKind.ROUTE))
+    jev_client_for = None if recording is None else _recorded_jev(recording, config)
+    router = (
+        QueryRouter()
+        if jev_client_for is None
+        else QueryRouter(ts_client=jev_client_for(RecordKind.ROUTE))
+    )
     guardrail = build_route_guardrails(
         lambda threshold: ContextGuardrail(
-            threshold=threshold, ts_client=None if jev is None else jev(RecordKind.NOUL)
+            threshold=threshold,
+            ts_client=None if jev_client_for is None else jev_client_for(RecordKind.NOUL),
         ),
         skip_rerank_score=config.guardrail_skip_rerank_score,
         massive_context_threshold=config.guardrail_massive_context_threshold,
@@ -152,7 +157,7 @@ async def _build_harness(
         "pipeline": pipeline,
         "orchestrator": orchestrator,
         "pinned": pinned_model,
-        "jev": jev,
+        "jev_client_for": jev_client_for,
     }
 
 
@@ -163,19 +168,17 @@ def _recorded_jev(
 
     Each caller gets its own client, since closing a router or guardrail closes its client.
     """
-    import os
     from typing import cast
 
     from typesafe_sdk import AsyncTypeSafeClient
 
-    from lattice_rag.eval.recording import requested_jev_model
-
-    model = requested_jev_model(os.environ)
-
     def jev(kind: RecordKind) -> AsyncTypeSafeClient:
-        client = AsyncTypeSafeClient(api_key=config.typesafe_api_key.get_secret_value())
+        client = AsyncTypeSafeClient(
+            api_key=config.typesafe_api_key.get_secret_value(), model=config.jev_model
+        )
         # The adapter offers the same system_one and aclose the callers use
-        return cast("AsyncTypeSafeClient", recording.typesafe_client(client, kind, model=model))
+        recorded = recording.typesafe_client(client, kind, model=config.jev_model)
+        return cast("AsyncTypeSafeClient", recorded)
 
     return jev
 
@@ -635,9 +638,9 @@ def run_eval(
 
     async def _run() -> EvalRunResponse:
         h = await _build_harness(
-            force_hops=force_hops, graph_context=graph_mode, pinned=pinned, recording=replay
+            force_hops=force_hops, graph_context=graph_mode, pinned=pinned, recording=eval_recording
         )
-        judge_client = h["jev"](RecordKind.JUDGMENT)
+        judge_client = h["jev_client_for"](RecordKind.JUDGMENT)
         evaluator = JevEvaluator(client=judge_client)
         runner = EvalRunner(
             orchestrator=h["orchestrator"],
@@ -705,14 +708,14 @@ def run_eval(
             await _close_harness(h)
 
     try:
-        replay = EvalRecording(recording)
+        eval_recording = EvalRecording(recording)
     except ValueError as e:
         raise click.ClickException(str(e)) from e
-    click.echo(f"Eval Recording: {recording} ({len(replay)} recorded Jev calls)\n")
+    click.echo(f"Eval Recording: {recording} ({len(eval_recording)} recorded Jev calls)\n")
     try:
         resp = asyncio.run(_run())
     finally:
-        replay.close()
+        eval_recording.close()
     if resp.completion != EvalCompletion.COMPLETE:
         sys.exit(EXIT_INCOMPLETE)
     if fail_on_regression and not resp.passed_gate:

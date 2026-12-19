@@ -13,11 +13,9 @@ running in the router, guardrail and judge, which never know they are being repl
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import time
-from collections.abc import Iterator, Mapping
-from contextvars import ContextVar
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -26,33 +24,16 @@ from typing import IO, Any, Protocol
 import msgspec
 import structlog
 from pydantic import BaseModel
-from typesafe_sdk import Choice, SystemOneResponse
-from typesafe_sdk.constants import DEFAULT_MODEL, DEFAULT_MODEL_ENV
+from typesafe_sdk import SystemOneResponse
+
+from lattice_rag.eval.current_query import current_query_id
 
 logger = structlog.get_logger(__name__)
 
 # Bump when what a key covers changes; every older entry then misses
 KEY_FORMAT = "1"
-# Every Route and Noul entry is sample 0 until samples are drawn (#71 §4)
-DEFAULT_SAMPLE = 0
-
-# The Gold Set query whose calls are being made; set by the eval runner per query
-_current_query_id: ContextVar[str | None] = ContextVar("eval_recording_query_id", default=None)
-
-
-@contextlib.contextmanager
-def query_scope(query_id: str) -> Iterator[None]:
-    """Label the calls made inside this block, in this task, with ``query_id``."""
-    token = _current_query_id.set(query_id)
-    try:
-        yield
-    finally:
-        _current_query_id.reset(token)
-
-
-def requested_jev_model(environ: Mapping[str, str]) -> str:
-    """The Jev model a client built without ``model=`` requests, resolved as the SDK does."""
-    return environ.get(DEFAULT_MODEL_ENV, "").strip() or DEFAULT_MODEL
+# Route and Noul entries are sample 0 until samples are drawn (#79)
+SAMPLE = 0
 
 
 class RecordKind(StrEnum):
@@ -119,15 +100,17 @@ def request_key(
 def answers_every_question(response: SystemOneResponse, questions: Mapping[str, Any]) -> bool:
     """Whether every question got an answer of its own type, and each Choice one of its labels.
 
-    A response that fails this makes its caller fall back (an unverified Route, a judge
-    error), so it is not a result to replay.
+    A response that fails this makes the router fall back to an unverified Route and the
+    judge fail the query, so it is no result to replay. A Noul response missing a Chunk's
+    answer is refused too, although the guardrail just drops that Chunk: replaying only
+    complete responses keeps one rule for every kind.
     """
     for name, question in questions.items():
         wire = _wire(question)
         answer = response.answers.get(name)
         if answer is None or answer.type != wire.get("type"):
             return False
-        if isinstance(question, Choice) or wire.get("type") == "choice":
+        if wire["type"] == "choice":
             labels = {str(label).strip().lower() for label in wire.get("criteria", {})}
             if str(getattr(answer, "choice", "")).strip().lower() not in labels:
                 return False
@@ -138,6 +121,12 @@ class EvalRecording:
     """A recording on disk: look a request up, or record a successful response to it."""
 
     def __init__(self, path: str | Path) -> None:
+        """Load ``path`` if it exists.
+
+        Raises:
+            ValueError: A line other than the last is not a valid entry. The file is left
+                as it is: dropping a recorded call would pay for it again unnoticed.
+        """
         self.path = Path(path)
         self._entries: dict[str, Entry] = {}
         self._file: IO[bytes] | None = None
@@ -147,29 +136,28 @@ class EvalRecording:
         if not self.path.exists():
             return
         data = self.path.read_bytes()
-        good_end = 0
-        lines = data.split(b"\n")
         decoder = msgspec.json.Decoder(Entry)
+        lines = data.splitlines(keepends=True)
+        offset = 0
         for number, line in enumerate(lines, start=1):
-            is_last = number == len(lines)
-            if not line.strip():
-                good_end += len(line) + (0 if is_last else 1)
-                continue
-            try:
-                entry = decoder.decode(line)
-            except msgspec.DecodeError as e:
-                if is_last:
+            if line.strip():
+                try:
+                    entry = decoder.decode(line)
+                except msgspec.DecodeError as e:
+                    if number < len(lines):
+                        raise ValueError(
+                            f"Eval Recording {self.path} is malformed at line {number}"
+                        ) from e
                     # An interrupted write: drop it so the next entry starts a clean line
                     logger.warning("eval_recording_truncated_last_line", path=str(self.path))
-                    break
-                raise ValueError(f"Eval Recording {self.path} is malformed at line {number}") from e
-            # The first value recorded for a key wins
-            self._entries.setdefault(entry.key, entry)
-            good_end += len(line) + (0 if is_last else 1)
-        if good_end < len(data):
-            with self.path.open("r+b") as f:
-                f.truncate(good_end)
-        elif data and not data.endswith(b"\n"):
+                    with self.path.open("r+b") as f:
+                        f.truncate(offset)
+                    return
+                # The first value recorded for a key wins
+                self._entries.setdefault(entry.key, entry)
+            offset += len(line)
+        if data and not data.endswith(b"\n"):
+            # A whole last entry without its newline: end the line before appending
             with self.path.open("ab") as f:
                 f.write(b"\n")
 
@@ -197,16 +185,11 @@ class EvalRecording:
             self._file = None
 
     def typesafe_client(
-        self,
-        client: SystemOneClient,
-        kind: RecordKind,
-        *,
-        model: str,
-        sample: int = DEFAULT_SAMPLE,
+        self, client: SystemOneClient, kind: RecordKind, *, model: str
     ) -> RecordingTypeSafeClient:
         """A TypeSafe client for ``kind``'s caller that replays this recording before
         asking ``client``. ``model`` is the requested model, sent with every call."""
-        return RecordingTypeSafeClient(self, client, kind, model=model, sample=sample)
+        return RecordingTypeSafeClient(self, client, kind, model=model)
 
 
 class RecordingTypeSafeClient:
@@ -223,16 +206,15 @@ class RecordingTypeSafeClient:
         kind: RecordKind,
         *,
         model: str,
-        sample: int,
     ) -> None:
         self._recording = recording
         self._client = client
         self.kind = kind
         self.model = model
-        self.sample = sample if kind in _SAMPLED else None
+        self.sample = SAMPLE if kind in _SAMPLED else None
 
     async def system_one(
-        self, state: Any, questions: Mapping[str, Any], *, model: str | None = None, **_: Any
+        self, state: Any, questions: Mapping[str, Any], *, model: str | None = None
     ) -> SystemOneResponse:
         requested = model or self.model
         key = request_key(self.kind, requested, state, questions, self.sample)
@@ -246,16 +228,15 @@ class RecordingTypeSafeClient:
         if not answers_every_question(response, questions):
             logger.warning("eval_recording_incomplete_response_not_recorded", kind=self.kind)
             return response
-        dumped = response.model_dump(mode="json")
         self._recording.record(
             Entry(
                 key=key,
                 kind=self.kind,
                 sample=self.sample,
-                query_id=_current_query_id.get(),
+                query_id=current_query_id(),
                 requested_model=requested,
-                response_model=str(dumped.get("model", "")),
-                response=dict(dumped.get("answers", {})),
+                response_model=response.model,
+                response=response.model_dump(mode="json")["answers"],
                 usage={
                     "input_tokens": response.usage.input_tokens,
                     "output_tokens": response.usage.output_tokens,

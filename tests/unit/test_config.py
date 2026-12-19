@@ -176,3 +176,12 @@ def test_phase5_switches_reject_invalid_values(monkeypatch: pytest.MonkeyPatch, 
 
     with pytest.raises(ValueError, match=var):
         load_config(require_typesafe=False)
+
+
+def test_jev_model_follows_the_typesafe_sdk_default_model(monkeypatch):
+    from lattice_rag.config import load_config
+
+    monkeypatch.delenv("TYPESAFE_DEFAULT_MODEL", raising=False)
+    assert load_config(require_typesafe=False).jev_model == "jev-latest"
+    monkeypatch.setenv("TYPESAFE_DEFAULT_MODEL", "  jev-2026-12  ")
+    assert load_config(require_typesafe=False).jev_model == "jev-2026-12"

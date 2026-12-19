@@ -43,13 +43,16 @@ FAKE_KEY = "ts_live_abcdefghijklmnopqrstuvwxyz0123456789"
 
 class FakeJev:
     """A TypeSafe client that answers every question with a fresh random draw, as Jev's
-    near-threshold answers vary between identical requests. ``fail``/``reply`` override it."""
+    near-threshold answers vary between identical requests. ``fail`` makes calls raise;
+    ``reply`` edits the answers before they are returned."""
 
     def __init__(self, seed: int, *, route: str = "hybrid") -> None:
         self.rng = random.Random(seed)
         self.route = route
         self.calls: list[dict[str, Any]] = []
         self.fail: Exception | None = None
+        self.reply: Any = None
+        self.closed = False
         self.api_key = FAKE_KEY
 
     async def system_one(
@@ -78,6 +81,8 @@ class FakeJev:
                     "legend": {str(i): c for i, c in enumerate(q.criteria)},
                     "probabilities": {"0": 1.0},
                 }
+        if self.reply is not None:
+            self.reply(answers)
         body = {
             "model": "jev-2026-12",
             "usage": {"input_tokens": 50, "output_tokens": 2},
@@ -86,7 +91,7 @@ class FakeJev:
         return SystemOneResponse.model_validate_json(json.dumps(body))
 
     async def aclose(self) -> None:
-        pass
+        self.closed = True
 
 
 CANDIDATES = [
@@ -457,6 +462,9 @@ async def test_only_allowlisted_fields_reach_the_file_and_no_key(tmp_path, files
     assert "Passage 1 about LatticeDB" not in text  # requests are hashed, never stored
 
 
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[2] / ".git").exists(), reason="needs a git checkout"
+)
 def test_the_working_recording_is_gitignored():
     import subprocess
 
@@ -475,4 +483,189 @@ def test_only_the_eval_command_wires_a_recording():
         for p in src.rglob("*.py")
         if "eval.recording" in p.read_text(encoding="utf-8")
     )
-    assert users == ["cli.py", "eval/runner.py"]
+    assert users == ["cli.py"]
+
+
+QUESTION = {"relevant_0": Noul(instructions="Is chunk_0 relevant?")}
+
+
+def _noul_client(recording: EvalRecording, jev: FakeJev, model: str = JEV) -> Any:
+    return recording.typesafe_client(jev, RecordKind.NOUL, model=model)
+
+
+async def test_a_model_the_caller_names_is_requested_and_keyed(tmp_path):
+    path = tmp_path / "recording.jsonl"
+    recording = EvalRecording(path)
+    jev = FakeJev(1)
+    client = _noul_client(recording, jev)
+
+    await client.system_one({"query": "q"}, QUESTION, model="jev-other")
+    await client.system_one({"query": "q"}, QUESTION)
+
+    assert [c["model"] for c in jev.calls] == ["jev-other", JEV]
+    assert [e["requested_model"] for e in _entries(path)] == ["jev-other", JEV]
+
+
+async def test_a_replayed_response_keeps_its_model_and_usage(tmp_path):
+    path = tmp_path / "recording.jsonl"
+    asked = await _noul_client(EvalRecording(path), FakeJev(1)).system_one({"query": "q"}, QUESTION)
+
+    replayed = await _noul_client(EvalRecording(path), FakeJev(2)).system_one(
+        {"query": "q"}, QUESTION
+    )
+
+    assert replayed.model == asked.model == "jev-2026-12"
+    assert replayed.usage == asked.usage
+    assert replayed.usage.input_tokens == 50
+
+
+async def test_each_entry_is_on_disk_as_soon_as_its_call_returns(tmp_path):
+    path = tmp_path / "new" / "dir" / "recording.jsonl"  # created on the first entry
+    recording = EvalRecording(path)
+
+    await _noul_client(recording, FakeJev(1)).system_one({"query": "q"}, QUESTION)
+
+    assert len(_entries(path)) == 1  # before close()
+    recording.close()
+
+
+async def test_a_whole_last_entry_without_its_newline_is_kept_and_ended(tmp_path):
+    path = tmp_path / "recording.jsonl"
+    recording = EvalRecording(path)
+    await _noul_client(recording, FakeJev(1)).system_one({"query": "a"}, QUESTION)
+    recording.close()
+    path.write_bytes(path.read_bytes().rstrip(b"\n"))
+
+    reopened = EvalRecording(path)
+    assert len(reopened) == 1
+    await _noul_client(reopened, FakeJev(2)).system_one({"query": "b"}, QUESTION)
+    reopened.close()
+
+    assert len(EvalRecording(path)) == 2
+
+
+async def test_blank_lines_are_skipped_and_the_entries_after_them_kept(tmp_path):
+    path = tmp_path / "recording.jsonl"
+    recording = EvalRecording(path)
+    for query in ("a", "b"):
+        await _noul_client(recording, FakeJev(1)).system_one({"query": query}, QUESTION)
+    recording.close()
+    first, second = path.read_text(encoding="utf-8").splitlines()
+    path.write_text(f"{first}\n\n{second}\n", encoding="utf-8")
+
+    assert len(EvalRecording(path)) == 2
+    assert path.read_text(encoding="utf-8") == f"{first}\n\n{second}\n"  # left as it was
+
+
+def test_a_malformed_line_before_the_last_refuses_the_file_and_keeps_it(tmp_path):
+    path = tmp_path / "recording.jsonl"
+    path.write_text('not json\n{"also": "bad"}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="malformed at line 1"):
+        EvalRecording(path)
+    assert path.read_text(encoding="utf-8") == 'not json\n{"also": "bad"}\n'
+
+
+def _wrong_type(answers: dict[str, Any]) -> None:
+    answers["relevant_0"] = {
+        "type": "choice",
+        "choice": "x",
+        "confidence": 1.0,
+        "probabilities": {},
+    }
+
+
+@pytest.mark.parametrize(
+    "reply", [_wrong_type, lambda answers: answers.clear()], ids=["wrong type", "missing"]
+)
+async def test_a_question_left_unanswered_is_not_recorded(tmp_path, reply):
+    path = tmp_path / "recording.jsonl"
+    jev = FakeJev(1)
+    jev.reply = reply
+
+    await _noul_client(EvalRecording(path), jev).system_one({"query": "q"}, QUESTION)
+
+    assert not path.exists()
+
+
+async def test_a_route_label_in_another_case_is_still_a_route(tmp_path):
+    from lattice_rag.routing.router import QueryRouter
+
+    path = tmp_path / "recording.jsonl"
+    jev = FakeJev(1, route=" Hybrid ")
+    router = QueryRouter(
+        ts_client=EvalRecording(path).typesafe_client(jev, RecordKind.ROUTE, model=JEV)
+    )
+
+    decision = await router.route_query("What does LatticeDB store?")
+
+    assert decision.route == "hybrid"
+    assert [e["kind"] for e in _entries(path)] == ["route"]
+
+
+async def test_two_identical_calls_in_flight_record_one_entry(tmp_path):
+    import asyncio
+
+    path = tmp_path / "recording.jsonl"
+    client = _noul_client(EvalRecording(path), FakeJev(1))
+
+    await asyncio.gather(*(client.system_one({"query": "q"}, QUESTION) for _ in range(2)))
+
+    assert len(_entries(path)) == 1
+
+
+async def test_closing_the_adapter_closes_the_client_it_wraps(tmp_path):
+    jev = FakeJev(1)
+
+    await _noul_client(EvalRecording(tmp_path / "r.jsonl"), jev).aclose()
+
+    assert jev.closed
+
+
+async def test_a_call_outside_an_eval_query_has_no_query_id(tmp_path):
+    from lattice_rag.eval.current_query import working_on
+
+    path = tmp_path / "recording.jsonl"
+    client = _noul_client(EvalRecording(path), FakeJev(1))
+    with working_on("q7"):
+        await client.system_one({"query": "a"}, QUESTION)
+    await client.system_one({"query": "b"}, QUESTION)
+
+    assert [e.get("query_id") for e in _entries(path)] == ["q7", None]
+
+
+async def test_a_new_contradiction_veto_applies_to_replayed_judgments(tmp_path, monkeypatch):
+    from lattice_rag.eval import triage_gate
+
+    path = tmp_path / "recording.jsonl"
+    jev = FakeJev(1)
+    jev.reply = lambda answers: answers.update(contradiction={"type": "noul", "noul": 0.5})
+    judge_args = {
+        "query": "q",
+        "retrieved_chunks": ["LatticeDB is embedded."],
+        "generated_answer": "LatticeDB is embedded.",
+        "ground_truth": "LatticeDB is embedded.",
+    }
+    recording = EvalRecording(path)
+    judge = JevEvaluator(client=recording.typesafe_client(jev, RecordKind.JUDGMENT, model=JEV))
+    vetoed = await judge.evaluate_query(**judge_args)
+
+    monkeypatch.setattr(triage_gate, "CONTRADICTION_VETO", 0.9)
+    replayed = await judge.evaluate_query(**judge_args)
+
+    assert len(jev.calls) == 1
+    assert vetoed.faithfulness == 0.0
+    assert replayed.faithfulness is not None and replayed.faithfulness > 0.0
+
+
+async def test_an_interrupted_run_resumes_without_repeating_a_recorded_call(tmp_path, files):
+    recording = tmp_path / "recording.jsonl"
+    interrupted = Run(recording, seed=1)
+    runner = EvalRunner(interrupted.orchestrator, interrupted.evaluator)
+    await runner.run_evaluation(*files, limit=2)  # stopped after two of three queries
+    interrupted.recording.close()
+
+    resumed = Run(recording, seed=2)
+    await resumed.evaluate(files)
+
+    assert _calls_by_kind(resumed) == {"route": 1, "noul": 1, "judgment": 1}

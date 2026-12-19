@@ -58,7 +58,7 @@ def mocked_live_eval(monkeypatch, tmp_path: Path):
         "orchestrator": MagicMock(),
         "embed_svc": MagicMock(),
         "pinned": MagicMock(),
-        "jev": lambda kind: AsyncMock(),
+        "jev_client_for": lambda kind: AsyncMock(),
     }
     monkeypatch.setattr(cli, "_build_harness", AsyncMock(return_value=harness))
     monkeypatch.setattr(cli, "_close_harness", AsyncMock())
@@ -485,6 +485,30 @@ def test_eval_replays_the_working_recording_by_default(mocked_live_eval, tmp_pat
     assert "Eval Recording: eval_recording.jsonl (0 recorded Jev calls)" in result.output
 
 
+def test_eval_judges_through_the_recording_and_closes_the_judge(monkeypatch, mocked_live_eval):
+    from lattice_rag.eval.recording import RecordKind
+
+    judges: list[tuple[RecordKind, AsyncMock]] = []
+
+    def judge_client_for(kind: RecordKind) -> AsyncMock:
+        judges.append((kind, AsyncMock()))
+        return judges[-1][1]
+
+    cli._build_harness.return_value["jev_client_for"] = judge_client_for
+    evaluators: list[dict] = []
+    monkeypatch.setattr(
+        "lattice_rag.eval.JevEvaluator", lambda **kw: evaluators.append(kw) or AsyncMock()
+    )
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert result.exit_code == 0, result.output
+    [(kind, client)] = judges
+    assert kind is RecordKind.JUDGMENT
+    assert evaluators == [{"client": client}]
+    client.aclose.assert_awaited_once()
+
+
 def test_eval_takes_another_recording(mocked_live_eval, tmp_path: Path):
     result = CliRunner().invoke(cli.main, ["eval", "--recording", "arm.jsonl"])
 
@@ -719,6 +743,7 @@ async def test_harness_routes_and_guards_through_the_recording(
         "lattice_rag.routing.guardrail.ContextGuardrail",
         lambda threshold=0.5, ts_client=None: made.append(ts_client) or MagicMock(),
     )
+    monkeypatch.setenv("TYPESAFE_DEFAULT_MODEL", "jev-pinned")
     recording = EvalRecording(tmp_path / "r.jsonl")
 
     h = await cli._build_harness(recording=recording)
@@ -726,8 +751,9 @@ async def test_harness_routes_and_guards_through_the_recording(
     route_client = router_module.QueryRouter.call_args.kwargs["ts_client"]
     assert isinstance(route_client, RecordingTypeSafeClient)
     assert route_client.kind is RecordKind.ROUTE
+    assert route_client.model == "jev-pinned"
     assert made and all(c.kind is RecordKind.NOUL for c in made)
-    assert h["jev"](RecordKind.JUDGMENT).kind is RecordKind.JUDGMENT
+    assert h["jev_client_for"](RecordKind.JUDGMENT).kind is RecordKind.JUDGMENT
 
 
 async def test_harness_without_a_recording_keeps_its_own_clients(offline_services):
@@ -736,4 +762,4 @@ async def test_harness_without_a_recording_keeps_its_own_clients(offline_service
     h = await cli._build_harness()
 
     router_module.QueryRouter.assert_called_once_with()
-    assert h["jev"] is None
+    assert h["jev_client_for"] is None
