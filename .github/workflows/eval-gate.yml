@@ -71,7 +71,7 @@ jobs:
           GROQ_API_KEY: "mock-groq-key-for-hermetic-unit-tests"
           GEMINI_API_KEY: "mock-gemini-key-for-hermetic-unit-tests"
         run: |
-          pytest tests/unit/ -v
+          pytest tests/unit/ -v --durations=10
 
   frontend:
     name: Studio Type-Check & Build

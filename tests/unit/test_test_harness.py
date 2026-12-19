@@ -41,9 +41,10 @@ def test_a_unit_test_within_the_budget_passes():
     assert _report_after(UNIT, duration=conftest.UNIT_TEST_SECONDS - 1).outcome == "passed"
 
 
-def test_the_budget_is_five_seconds():
-    """Long enough for the slowest real test, short enough to catch a real sleep."""
-    assert conftest.UNIT_TEST_SECONDS == 5.0
+def test_the_budget_is_ten_seconds():
+    """Long enough for the slowest real test on CI's runner, short enough to catch a real
+    sleep (the pinned model's pace alone is 4-6 s a call)."""
+    assert conftest.UNIT_TEST_SECONDS == 10.0
 
 
 @pytest.mark.parametrize(

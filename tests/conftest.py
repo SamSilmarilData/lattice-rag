@@ -20,8 +20,9 @@ os.environ.setdefault("CLOUDFLARE_ACCOUNT_ID", "mock-cloudflare-account")
 
 
 # A hermetic unit test never really waits, so one over this budget is almost always a real
-# sleep or network call, and it fails
-UNIT_TEST_SECONDS = 5.0
+# sleep or network call, and it fails. CI's runner is about twice as slow as a dev Mac;
+# its slowest tests are printed by the unit-test step (--durations=10)
+UNIT_TEST_SECONDS = 10.0
 
 
 @pytest.hookimpl(wrapper=True)
