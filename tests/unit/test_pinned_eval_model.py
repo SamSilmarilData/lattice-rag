@@ -400,10 +400,11 @@ async def test_the_fixed_pace_counts_the_time_a_call_already_took(files):
 
 
 @pytest.mark.parametrize(
-    ("on", "pace"), [(GenerationProvider.GROQ, 6.0), (GenerationProvider.GEMINI, 4.0)]
+    ("on", "pace"), [(GenerationProvider.GROQ, 6.0), (GenerationProvider.GEMINI, 4.5)]
 )
 async def test_the_default_fixed_pace_keeps_under_each_providers_requests_a_minute(files, on, pace):
-    """Groq allows 10 requests a minute; Gemini reports nothing, so 15 a minute is assumed."""
+    """Groq allows 10 requests a minute and Gemini 3.5 Flash-Lite 15 (AI Studio, 2026-12-19);
+    4.5 s keeps Gemini at about 13, a margin below its limit."""
     sleeps = Sleeps()
 
     await _run(_pinned(FakeProvider(), sleeps, on=on), files, queries=2)

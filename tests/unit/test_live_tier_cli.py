@@ -640,9 +640,17 @@ def test_a_missing_baseline_is_refused_by_name(mocked_live_eval, tmp_path: Path)
     mocked_live_eval.run_evaluation.assert_not_called()
 
 
+def _no_pinned_pace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These harness tests build a real PinnedModel, whose pace would really sleep."""
+    from lattice_rag.eval import pinned_model
+
+    monkeypatch.setitem(pinned_model.FIXED_PACE_SECONDS, GenerationProvider.GEMINI, 0.0)
+    monkeypatch.setattr(pinned_model, "DEFAULT_FIXED_PACE_SECONDS", 0.0)
+
+
 async def test_harness_for_a_pinned_run_never_opens_the_breaker(offline_services, monkeypatch):
     """The stubbed adapter fails every call; production's breaker would open at three."""
-    monkeypatch.setattr("lattice_rag.eval.pinned_model.DEFAULT_FIXED_PACE_SECONDS", 0.0)
+    _no_pinned_pace(monkeypatch)
     h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
     synthesizer = h["orchestrator"].synthesizer
 
@@ -656,7 +664,7 @@ async def test_harness_gives_the_pinned_run_productions_answer_budget(
     offline_services, monkeypatch
 ):
     """massive_context gets max(1536, LLM_MAX_TOKENS), as in production."""
-    monkeypatch.setattr("lattice_rag.eval.pinned_model.DEFAULT_FIXED_PACE_SECONDS", 0.0)
+    _no_pinned_pace(monkeypatch)
     monkeypatch.setenv("LLM_MAX_TOKENS", "2000")
     h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
     adapter = h["pinned"].client

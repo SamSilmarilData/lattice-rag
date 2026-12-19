@@ -71,6 +71,7 @@ Built in #74 (the waiting, pacing and daily limit); the recording parts of #71 a
 - **A Live Tier run uses only the Pinned Eval Model**, the one its baseline names, and ignores `LLM_POOL`. If the baseline names none, that is the first member of the default pool.
 - **A rate-limited eval call waits for that model** instead of moving to the next member. This ADR rejects waiting for production because a user is kept waiting; in an eval, moving on changes what is measured. A daily limit stops the run as incomplete.
 - **Later members are no longer judged routinely.** This narrows "judged by the Live Tier" above: their answers are still normal answers to users, but their quality is measured only when one is run as its own Experiment Arm, which should happen when the pool changes.
+- **The pinned model's limits** (this project's AI Studio page, read 2026-12-19): `gemini-3.5-flash-lite` on the free tier allows 15 requests a minute, 250K tokens a minute and 500 requests a day, and sends no rate-limit headers. The eval paces it at one call every 4.5 s, and a pass of 83 queries uses about a sixth of the daily requests.
 - **A run's Model Mix holds one model**, so "compare runs only when their Model Mix is similar" becomes "only when they used the same model". The one exception is a pair of Experiment Arms that differ in nothing but the model (#86), which is how a pool change is judged.
 
 Eval Jobs over the HTTP API keep the production pool. The Live Tier stays advisory (ADR-0002).
