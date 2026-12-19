@@ -723,3 +723,27 @@ async def test_an_entry_records_how_long_jev_took(tmp_path, monkeypatch):
     await _noul_client(EvalRecording(path), FakeJev(1)).system_one({"query": "q"}, QUESTION)
 
     assert _entries(path)[0]["latency_ms"] == 250.0
+
+
+async def test_a_miss_sends_jev_exactly_what_the_caller_asked(tmp_path):
+    jev = FakeJev(1)
+    state = {"query": "q", "chunk_0": "a"}
+
+    await _noul_client(EvalRecording(tmp_path / "r.jsonl"), jev).system_one(state, QUESTION)
+
+    [call] = jev.calls
+    assert call["state"] == state
+    assert call["questions"] == QUESTION
+
+
+async def test_a_new_key_format_misses_every_older_entry(tmp_path, monkeypatch):
+    from lattice_rag.eval import recording as recording_module
+
+    path = tmp_path / "recording.jsonl"
+    await _noul_client(EvalRecording(path), FakeJev(1)).system_one({"query": "q"}, QUESTION)
+
+    monkeypatch.setattr(recording_module, "KEY_FORMAT", "2")
+    jev = FakeJev(2)
+    await _noul_client(EvalRecording(path), jev).system_one({"query": "q"}, QUESTION)
+
+    assert len(jev.calls) == 1

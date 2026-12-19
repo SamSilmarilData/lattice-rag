@@ -4,7 +4,7 @@ status: accepted
 
 # Evals replay recorded provider calls
 
-**Partly built.** This records the decisions agreed in #71, before code depends on them. Since #75, `lattice-rag eval` replays Route decisions, Noul decisions and judgments from a working Eval Recording (`eval_recording.jsonl`, gitignored); generation still calls the Pinned Eval Model for every query until #76 replays answers.
+**Partly built.** This records the decisions agreed in #71. Since #75, `lattice-rag eval` replays Route decisions, Noul decisions and judgments from a working Eval Recording (`eval_recording.jsonl`, gitignored); generation still calls the Pinned Eval Model for every query until #76 replays answers.
 
 Every Live Tier run regenerates and re-judges every answer, even when the change under test altered no prompt. Changing only the judge's question (290e42b) needed a full re-baseline, because reports keep neither the answer nor the Chunks behind it. Runs that hit a quota are lost: on 2026-10-27 three Experiment Arms were thrown away. And much of the movement between runs is not caused by the change. Measured on 2026-12-14, on Gold Set 3.0.0 at 7dd8304, repeating one stage with its inputs held fixed:
 

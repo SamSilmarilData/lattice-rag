@@ -281,13 +281,13 @@ class EvalRunner:
                     )
                     return failed(JUDGE_ERROR)
 
-            async def _working_on(item: GoldQuery, idx: int) -> EvalQueryResult | None:
+            async def _eval_labelled(item: GoldQuery, idx: int) -> EvalQueryResult | None:
                 # Each query's calls carry its id, for an Eval Recording to label its entries
                 with working_on(item.id):
                     return await _eval_single(item, idx)
 
             logger.info("running_eval_suite", total_queries=len(queries_data))
-            eval_tasks = [_working_on(q, idx) for idx, q in enumerate(queries_data)]
+            eval_tasks = [_eval_labelled(q, idx) for idx, q in enumerate(queries_data)]
             outcomes = list(zip(queries_data, await asyncio.gather(*eval_tasks), strict=True))
             reached = [(item, r) for item, r in outcomes if r is not None]
             not_reached = [item.id for item, r in outcomes if r is None]

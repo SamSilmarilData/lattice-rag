@@ -24,7 +24,7 @@ from typing import IO, Any, Protocol
 import msgspec
 import structlog
 from pydantic import BaseModel
-from typesafe_sdk import SystemOneResponse
+from typesafe_sdk import ChoiceAnswer, SystemOneResponse
 
 from lattice_rag.eval.current_query import current_query_id
 
@@ -111,8 +111,10 @@ def answers_every_question(response: SystemOneResponse, questions: Mapping[str, 
         if answer is None or answer.type != wire.get("type"):
             return False
         # A choice is read as the router reads it: folded, against the labels as written
-        choice = str(getattr(answer, "choice", "")).strip().lower()
-        if wire["type"] == "choice" and choice not in wire["criteria"]:
+        if (
+            isinstance(answer, ChoiceAnswer)
+            and answer.choice.strip().lower() not in wire["criteria"]
+        ):
             return False
     return True
 

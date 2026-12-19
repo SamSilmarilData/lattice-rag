@@ -779,7 +779,11 @@ async def test_harness_routes_and_guards_through_the_recording(
     assert route_client.kind is RecordKind.ROUTE
     assert route_client.model == "jev-pinned"
     assert made and all(c.kind is RecordKind.NOUL for c in made)
-    assert h["jev_client_for"](RecordKind.JUDGMENT).kind is RecordKind.JUDGMENT
+    judge_client = h["jev_client_for"](RecordKind.JUDGMENT)
+    assert judge_client.kind is RecordKind.JUDGMENT
+    # Closing one caller's client must not close another's
+    wrapped = [c._client for c in (route_client, *made, judge_client)]
+    assert len({id(c) for c in wrapped}) == len(wrapped)
 
 
 async def test_harness_without_a_recording_keeps_its_own_clients(offline_services):
