@@ -12,10 +12,11 @@ if TYPE_CHECKING:
     from typesafe_sdk import AsyncTypeSafeClient
 
     from lattice_rag.config import AppConfig, ModelSpec
-    from lattice_rag.eval.recording import EvalRecording, RecordKind
-    from lattice_rag.vocabulary import GraphContextMode
+    from lattice_rag.eval.recording import EvalRecording
+    from lattice_rag.vocabulary import GraphContextMode, RecordKind
 
-# `lattice-rag eval` exit code for a run that did not reach every query; Click uses 2
+# `lattice-rag eval` exit code for a run that did not reach every query. 1 is a failed gate,
+# and Click's 2 any refusal to start
 EXIT_INCOMPLETE = 3
 # The working Eval Recording of `lattice-rag eval`; gitignored
 DEFAULT_EVAL_RECORDING = "eval_recording.jsonl"
@@ -82,9 +83,8 @@ async def _build_harness(
 
     from lattice_rag.caching.fallback_cache import FallbackCache
     from lattice_rag.caching.semantic_cache import SemanticCache
-    from lattice_rag.config import get_config
+    from lattice_rag.config import get_config, load_config
     from lattice_rag.eval.pinned_model import PinnedModel
-    from lattice_rag.eval.recording import RecordKind
     from lattice_rag.generation.chitchat import ChitchatHandler
     from lattice_rag.generation.model_pool import ADAPTERS, build_model_pool
     from lattice_rag.orchestration.graph import RAGOrchestrator
@@ -93,8 +93,10 @@ async def _build_harness(
     from lattice_rag.routing.guardrail import ContextGuardrail, build_route_guardrails
     from lattice_rag.routing.router import QueryRouter
     from lattice_rag.storage.db import LatticeStore
+    from lattice_rag.vocabulary import RecordKind
 
-    config = get_config()
+    # A recording can answer every request, so it decides which keys a run needs
+    config = get_config() if recording is None else load_config(require_typesafe=False)
     if graph_context is not None:
         config = dataclasses.replace(config, graph_context_in_prompt=graph_context)
     store = LatticeStore(config.latticedb_path)
@@ -173,13 +175,15 @@ def _recorded_jev(
     """Builds, per caller, a TypeSafe client that replays ``recording`` before asking Jev.
 
     Each caller gets its own client, since closing a router or guardrail closes its client.
+    Without a TypeSafe key there is no client behind the recording, only replay.
     """
     from typing import cast
 
     from typesafe_sdk import AsyncTypeSafeClient
 
     def jev(kind: RecordKind) -> AsyncTypeSafeClient:
-        client = AsyncTypeSafeClient(api_key=config.typesafe_api_key.get_secret_value())
+        key = config.typesafe_api_key.get_secret_value()
+        client = AsyncTypeSafeClient(api_key=key) if key else None
         # The adapter offers the same system_one and aclose the callers use
         recorded = recording.typesafe_client(client, kind, model=config.jev_model)
         return cast("AsyncTypeSafeClient", recorded)
@@ -592,6 +596,15 @@ def benchmark(
     "are replayed from this file instead of being asked for again, and new ones are added to "
     "it. A run that stopped early continues where it stopped when started again.",
 )
+@click.option(
+    "--replay",
+    type=click.Choice(["auto", "only", "refresh"]),
+    default="auto",
+    show_default=True,
+    help="auto: replay what is recorded and call for the rest, with only the keys that needs. "
+    "only: make no calls, so no keys or network; what is missing is listed as unresolved. "
+    "refresh: ignore the recording, leave it as it is and write a new one beside it.",
+)
 def run_eval(
     dataset: str,
     baseline: str,
@@ -600,42 +613,74 @@ def run_eval(
     force_hops: int | None,
     graph_context: str | None,
     recording: str,
+    replay: str,
 ) -> None:
-    """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline."""
+    """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline.
+
+    \b
+    Exit codes: 0 the gate passed (or failed, with --no-fail-on-regression)
+                1 the gate failed
+                2 the run was refused: a bad option, file or missing key
+                3 the run is incomplete, so the gate was not decided
+    """
     import asyncio
     import os
+    from datetime import UTC, datetime
 
     from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
     from lattice_rag.eval.gate import BaselineError, format_metric, load_baseline
+    from lattice_rag.eval.gold_set import GoldSetError
     from lattice_rag.eval.pinned_model import pinned_eval_model
-    from lattice_rag.eval.recording import EvalRecording, RecordKind
+    from lattice_rag.eval.recording import EVERY_KIND, EvalRecording, new_recording_path
     from lattice_rag.eval.runner import (
         INCOMPLETE_REASONS,
         answer_origin,
         replay_summary,
         token_summary,
+        unresolved_lines,
     )
     from lattice_rag.storage.extract import EntityExtractor
-    from lattice_rag.vocabulary import GraphContextMode
+    from lattice_rag.vocabulary import GraphContextMode, RecordKind
 
     # Every answer comes from the baseline's Pinned Eval Model, whatever LLM_POOL says
     try:
         pinned = pinned_eval_model(load_baseline(baseline), os.environ)
     except (BaselineError, FileNotFoundError) as e:
-        raise click.ClickException(str(e)) from e
+        raise click.UsageError(str(e)) from e
 
-    # Without the judge key nothing can be scored; without the pinned model's credentials
-    # nothing can answer. Either is a failure, never a skipped or degraded run.
     keys = load_config(require_typesafe=False)
-    missing = [] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"]
-    missing += keys.missing_credentials(pinned.provider)
-    if missing:
-        raise click.ClickException(
-            f"The Live Tier needs {', '.join(missing)}; set it in the environment or .env "
-            "(in CI, as a repository secret). Refusing to run a skipped or degraded evaluation."
+    no_jev = [] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"]
+    no_model = keys.missing_credentials(pinned.provider)
+
+    def refuse(missing: list[str], why: str) -> click.UsageError:
+        return click.UsageError(
+            f"This run needs {', '.join(missing)}: {why}. Set it in the environment or .env (in "
+            "CI, as a repository secret). Refusing to run a skipped or degraded evaluation."
         )
+
+    recording_path = Path(recording)
+    if replay == "only" and not recording_path.exists():
+        raise click.UsageError(f"There is no Eval Recording at {recording} to replay.")
+    if replay == "refresh":
+        if no_jev or no_model:
+            raise refuse(no_jev + no_model, "--replay refresh asks for everything again")
+        recording_path = new_recording_path(recording_path, datetime.now(UTC))
+    # A kind without its key is never called: what is missing of it is unresolved
+    may_call = frozenset[RecordKind]() if replay == "only" else EVERY_KIND
+    if no_jev:
+        may_call &= {RecordKind.GENERATION}
+    if no_model:
+        may_call -= {RecordKind.GENERATION}
+    try:
+        eval_recording = EvalRecording(recording_path, may_call=may_call)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    # Without every key, `auto` first has to see what the recording leaves to ask
+    check_first = replay == "auto" and bool(no_jev or no_model)
+    if check_first and not len(eval_recording):
+        raise refuse(no_jev + no_model, f"nothing is recorded in {recording_path}")
 
     click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
     click.echo(f"Pinned Eval Model: {pinned.label}\n")
@@ -645,6 +690,30 @@ def run_eval(
             f"Experiment arm: force_hops={force_hops or 'per-route'} "
             f"graph_context={graph_mode or 'from config'}\n"
         )
+
+    async def _evaluate(runner: EvalRunner) -> EvalRunResponse:
+        async def evaluate() -> EvalRunResponse:
+            return await runner.run_evaluation(
+                dataset_path=dataset, baseline_path=baseline, use_temp_db=True
+            )
+
+        if not check_first:
+            return await evaluate()
+        click.echo(
+            f"{', '.join(no_jev + no_model)} not set: replaying first, without calls, to see "
+            "whether the recording leaves anything that needs it\n"
+        )
+        with eval_recording.replay_only():
+            replayed = await evaluate()
+        if not replayed.unresolved:
+            return replayed
+        # Only a missing judgment is sure to need no answer: a new decision can change the
+        # prompt, and finding out would already be a paid call. A new answer is judged anew
+        only_judging = all(u.kind is RecordKind.JUDGMENT for u in replayed.unresolved)
+        needed = no_jev if only_judging else no_jev + no_model
+        if needed:
+            raise refuse(needed, "; ".join(["not recorded", *unresolved_lines(replayed)]))
+        return await evaluate()
 
     async def _run() -> EvalRunResponse:
         h = await _build_harness(
@@ -663,9 +732,7 @@ def run_eval(
         )
 
         try:
-            resp = await runner.run_evaluation(
-                dataset_path=dataset, baseline_path=baseline, use_temp_db=True
-            )
+            resp = await _evaluate(runner)
             if output:
                 import msgspec
 
@@ -708,6 +775,8 @@ def run_eval(
                     f"\n✗ INCOMPLETE ({pinned.label}: {INCOMPLETE_REASONS[resp.completion]}): "
                     f"{len(resp.not_reached)} queries not reached: {', '.join(resp.not_reached)}"
                 )
+                for line in unresolved_lines(resp):
+                    click.echo(f"  {line}")
             elif resp.passed_gate:
                 click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")
             else:
@@ -720,13 +789,16 @@ def run_eval(
             await judge_client.aclose()
             await _close_harness(h)
 
-    try:
-        eval_recording = EvalRecording(recording)
-    except ValueError as e:
-        raise click.ClickException(str(e)) from e
-    click.echo(f"Eval Recording: {recording} ({len(eval_recording)} recorded calls)\n")
+    click.echo(f"Eval Recording: {recording_path} ({len(eval_recording)} recorded calls)")
+    if replay == "refresh":
+        click.echo(f"If this run stops early, resume it with --recording {recording_path}")
+    click.echo("")
     try:
         resp = asyncio.run(_run())
+    except (GoldSetError, FileNotFoundError) as e:
+        if isinstance(e, FileNotFoundError) and Path(dataset).exists():
+            raise
+        raise click.UsageError(str(e)) from e
     finally:
         eval_recording.close()
     if resp.completion != EvalCompletion.COMPLETE:

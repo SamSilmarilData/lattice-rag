@@ -34,7 +34,7 @@ from lattice_rag.generation.resilient_synthesizer import (
     ResilientSynthesizer,
 )
 from lattice_rag.token_usage import TokenUsage
-from lattice_rag.vocabulary import GenerationProvider
+from lattice_rag.vocabulary import GenerationProvider, RecordKind
 
 logger = structlog.get_logger(__name__)
 
@@ -80,15 +80,22 @@ class QueryWatch:
     replayed: bool | None = None
     # The tokens a replayed answer cost when it was recorded
     saved: TokenUsage | None = None
+    # The first request this query needed that its Eval Recording lacks and may not make
+    unresolved: RecordKind | None = None
 
     @property
     def retryable(self) -> bool:
-        """Whether asking again could help: not once the run stopped or after an answer
-        without text."""
-        return not (self.stopped or self.no_answer_text)
+        """Whether asking again could help: not once the run stopped, after an answer
+        without text, or for a request that may not be made."""
+        return not (self.stopped or self.no_answer_text or self.unresolved)
 
 
 _watching: ContextVar[QueryWatch | None] = ContextVar("pinned_query_watch", default=None)
+
+
+def current_watch() -> QueryWatch | None:
+    """The watch of the query the current task runs; ``None`` outside a pinned run."""
+    return _watching.get()
 
 
 def pinned_eval_model(baseline: Baseline, env: Mapping[str, str]) -> ModelSpec:

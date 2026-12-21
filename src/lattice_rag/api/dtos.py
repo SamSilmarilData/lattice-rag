@@ -12,6 +12,7 @@ from lattice_rag.token_usage import TokenUsage  # noqa: TC001  (msgspec, at runt
 # wire DTOs that carry it.
 from lattice_rag.vocabulary import GenerationProvider as GenerationProvider
 from lattice_rag.vocabulary import (  # noqa: TC001  (msgspec resolves annotations at runtime)
+    RecordKind,
     Route,
     Slice,
 )
@@ -314,6 +315,19 @@ class EvalCompletion(StrEnum):
     # Several queries in a row got no answer from the pinned model (timeouts, 5xx): the
     # provider is down, and waiting out every query's timeouts would outlast the run's job
     PROVIDER_DOWN = "provider_down"
+    # Some queries needed a request that the Eval Recording lacks and the run might not make;
+    # ``unresolved`` lists them
+    UNRESOLVED = "unresolved"
+
+
+class UnresolvedRequest(msgspec.Struct, rename="camel"):
+    """The first request a query needed that was neither recorded nor allowed to be made.
+
+    What the query would have asked next depends on that answer, so it is not listed.
+    """
+
+    query_id: str
+    kind: RecordKind
 
 
 class FloorRule(StrEnum):
@@ -379,6 +393,8 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     # not answer, which are not in ``results`` or any mean
     completion: EvalCompletion = EvalCompletion.COMPLETE
     not_reached: list[str] = []
+    # Why each of the ``not_reached`` queries of an ``unresolved`` run has no result
+    unresolved: list[UnresolvedRequest] = []
 
 
 class EvalJobStatus(StrEnum):
