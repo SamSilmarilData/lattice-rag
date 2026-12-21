@@ -11,8 +11,10 @@ import importlib.util
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -145,13 +147,14 @@ def _plan(*mutants: tuple[str, str, str], tests: tuple[str, ...] = ("t.py",)) ->
     )
 
 
-def _run(repo: FakeRepo, plan: object) -> int:
+def _run(repo: FakeRepo, plan: object, jobs: int = 1) -> int:
     return mutate.run(
         plan,
         worktree=False,
         copy_repo=repo.copy,
         imports_from=repo.imports_from,
         run_tests=repo.run_tests,
+        jobs=jobs,
     )
 
 
@@ -180,6 +183,81 @@ def test_each_mutant_runs_alone_on_otherwise_original_code():
     assert control == SOURCE
     assert flip == SOURCE.replace("x > 1", "x < 1")
     assert name == SOURCE.replace("def f", "def g")  # the first mutant was restored
+
+
+def test_jobs_run_mutants_at_the_same_time_each_in_its_own_copy(capsys):
+    """Three mutants of one file wait for each other, so they pass only if they overlap, and
+    each must see its own change alone. Results stay in the file's order."""
+    together = threading.Barrier(3, timeout=10)
+    copies: list[Path] = []
+
+    class Overlapping(FakeRepo):
+        def run_tests(self, copy: Path, env: dict[str, str], *args: Any) -> mutate.Outcome:
+            if len(self.runs) > 0:  # not the control
+                together.wait()
+                copies.append(copy)
+                assert env["PYTHONPATH"] == str(copy / "src")
+            return super().run_tests(copy, env, *args)
+
+    repo = Overlapping()
+    mutants = [("less", "x > 1", "x < 1"), ("edge", "x > 1", "x >= 1"), ("name", "def f", "def g")]
+
+    code = _run(repo, _plan(*mutants), jobs=3)
+
+    assert code == 1
+    assert len(set(copies)) == 3
+    assert {text for text, _ in repo.runs[1:]} == {
+        SOURCE.replace(old, new) for _, old, new in mutants
+    }
+    out = capsys.readouterr().out
+    assert [line.split()[:2] for line in out.splitlines()[1:4]] == [
+        ["caught", "less"],
+        ["SURVIVED", "edge"],
+        ["caught", "name"],
+    ]
+    assert "2 caught, 1 survived" in out
+
+
+def test_a_job_restores_its_copy_before_the_next_mutant():
+    repo = FakeRepo()
+    mutants = [("m" + str(i), "x > 1", f"x < {i}") for i in range(5)]
+
+    _run(repo, _plan(*mutants), jobs=2)
+
+    assert sorted(text for text, _ in repo.runs[1:]) == sorted(
+        SOURCE.replace(old, new) for _, old, new in mutants
+    )
+
+
+@pytest.mark.parametrize("jobs", ["0", "-1", "two"])
+def test_jobs_must_be_a_positive_number(jobs, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["mutate.py", "m.toml", "--jobs", jobs])
+
+    with pytest.raises(SystemExit) as exit_info:
+        mutate.main()
+
+    assert exit_info.value.code == 2
+    assert "--jobs" in capsys.readouterr().err
+
+
+def test_the_jobs_flag_reaches_the_run(tmp_path: Path, monkeypatch):
+    path = tmp_path / "m.toml"
+    path.write_text(
+        'tests = ["t.py"]\n[[mutant]]\nlabel="a"\nfile="f"\nold="x"\nnew="y"\n', encoding="utf-8"
+    )
+    asked: list[int] = []
+    monkeypatch.setattr(mutate, "run", lambda plan, *, jobs, **_: asked.append(jobs) or 0)
+
+    for flags in ([], ["--jobs", "3"]):
+        monkeypatch.setattr(sys, "argv", ["mutate.py", str(path), *flags])
+        assert mutate.main() == 0
+
+    assert asked == [1, 3]
+
+
+def test_a_file_with_an_empty_mutant_list_runs_only_the_control(capsys):
+    assert _run(FakeRepo(), _plan(), jobs=4) == 0
+    assert "0 caught, 0 survived" in capsys.readouterr().out
 
 
 def test_a_mutant_can_name_its_own_tests_and_the_control_runs_them_all():

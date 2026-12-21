@@ -6,6 +6,7 @@ caught it and which test did. A mutant that stays green is a missing test.
 
     python scripts/mutate.py mutants.toml              # the committed code (HEAD)
     python scripts/mutate.py mutants.toml --worktree   # uncommitted changes included
+    python scripts/mutate.py mutants.toml --jobs 4     # four mutants at a time
 
 mutants.toml (keep it in a scratch folder, not the repo):
 
@@ -18,7 +19,7 @@ mutants.toml (keep it in a scratch folder, not the repo):
     new = '''degraded_in_a_row + 1 if degraded else degraded_in_a_row'''
     tests = ["tests/unit/test_eval_runner.py"]          # optional: these instead
 
-The copy goes to a fresh temporary folder, and PYTHONPATH points at its ``src``: the
+Each job has its own copy, in a fresh temporary folder, and PYTHONPATH points at its ``src``: the
 editable install otherwise imports the main checkout's code, which no mutant touches.
 Every mutant's ``old`` is checked against the copy before anything runs, then a no-change
 control must pass. A test run longer than ``--timeout`` seconds counts as caught (a mutant
@@ -37,8 +38,10 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -183,23 +186,29 @@ def _check_mutants(copy: Path, plan: Plan) -> str | None:
     return None
 
 
+def _env(copy: Path) -> dict[str, str]:
+    return {**os.environ, "PYTHONPATH": str(copy / "src")}
+
+
 def run(
     plan: Plan,
     *,
     worktree: bool,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    jobs: int = 1,
     copy_repo: Callable[..., None] = _copy_repo,
     imports_from: Callable[[Path, dict[str, str]], str] = _imports_from,
     run_tests: Callable[[Path, dict[str, str], list[str], float], Outcome] = _run_tests,
 ) -> int:
     with tempfile.TemporaryDirectory(prefix="mutants-") as scratch:
-        copy = Path(scratch).resolve()
+        copy = Path(scratch).resolve() / "0"
+        copy.mkdir()
         try:
             copy_repo(copy, worktree=worktree)
         except (subprocess.CalledProcessError, OSError) as e:
             print(f"setup: could not copy the repo: {e}")
             return 2
-        env = {**os.environ, "PYTHONPATH": str(copy / "src")}
+        env = _env(copy)
         imported = imports_from(copy, env)
         if not imported or not Path(imported).resolve().is_relative_to(copy):
             print(f"setup: tests would import {imported or 'nothing'}, not the copy")
@@ -213,22 +222,40 @@ def run(
             return 2
         print(f"control: passes ({'working tree' if worktree else 'HEAD'})")
 
-        survived = 0
-        for mutant in plan.mutants:
-            target = copy / mutant.file
+        jobs = max(1, min(jobs, len(plan.mutants)))
+        # Copies no job is using; a mutant is applied in place, so each job holds one alone
+        idle: SimpleQueue[Path] = SimpleQueue()
+        idle.put(copy)
+        for n in range(1, jobs):
+            idle.put(Path(shutil.copytree(copy, copy.with_name(str(n)), symlinks=True)))
+
+        def check(mutant: Mutant) -> Outcome:
+            mine = idle.get()
+            target = mine / mutant.file
             original = target.read_text(encoding="utf-8")
             target.write_text(apply_mutant(original, mutant.old, mutant.new), encoding="utf-8")
             try:
-                outcome = run_tests(copy, env, plan.tests_for(mutant), timeout)
+                return run_tests(mine, _env(mine), plan.tests_for(mutant), timeout)
             finally:
                 target.write_text(original, encoding="utf-8")
-            if outcome.passed:
-                survived += 1
-                print(f"SURVIVED  {mutant.label}")
-            else:
-                print(f"caught    {mutant.label}  ({outcome.detail or 'tests failed'})")
+                idle.put(mine)
+
+        survived = 0
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for mutant, outcome in zip(plan.mutants, pool.map(check, plan.mutants), strict=True):
+                if outcome.passed:
+                    survived += 1
+                    print(f"SURVIVED  {mutant.label}")
+                else:
+                    print(f"caught    {mutant.label}  ({outcome.detail or 'tests failed'})")
         print(f"\n{len(plan.mutants) - survived} caught, {survived} survived")
         return 1 if survived else 0
+
+
+def _positive(text: str) -> int:
+    if (value := int(text)) < 1:
+        raise ValueError(text)
+    return value
 
 
 def main() -> int:
@@ -243,13 +270,16 @@ def main() -> int:
         default=DEFAULT_TIMEOUT_SECONDS,
         help="seconds before a test run counts as caught (a mutant that loops)",
     )
+    parser.add_argument(
+        "--jobs", type=_positive, default=1, help="mutants to run at the same time (default 1)"
+    )
     args = parser.parse_args()
     try:
         plan = load_plan(args.mutants)
     except (MutantError, tomllib.TOMLDecodeError, OSError) as e:
         print(f"setup: {e}")
         return 2
-    return run(plan, worktree=args.worktree, timeout=args.timeout)
+    return run(plan, worktree=args.worktree, timeout=args.timeout, jobs=args.jobs)
 
 
 if __name__ == "__main__":
