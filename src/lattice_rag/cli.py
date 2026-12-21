@@ -743,7 +743,7 @@ def measure_baseline(reports: tuple[str, ...], baseline: str) -> None:
 
     Run the Live Tier three times on unchanged code, each time with its own new --recording
     file, then pass the three reports here. Runs that share a recording replay the same
-    answers, so they would measure no variance.
+    answers and measure no variance, so they are refused.
     Also records known_good: the Gold Set ids that cleared min_query_floor in every run.
     """
     from datetime import UTC, datetime

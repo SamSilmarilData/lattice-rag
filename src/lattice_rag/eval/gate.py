@@ -42,6 +42,7 @@ import math
 import statistics
 from collections import Counter
 from collections.abc import Sequence
+from itertools import combinations
 from pathlib import Path
 from typing import Final
 
@@ -141,6 +142,13 @@ def measure(reports: Sequence[EvalRunResponse], measured_at: str = "") -> Measur
     """
     if len(reports) < 2:
         raise BaselineError("Measuring judge variance needs at least two Live Tier runs")
+    for (i, first), (j, second) in combinations(enumerate(reports, start=1), 2):
+        if _repeats(first, second):
+            raise BaselineError(
+                f"Reports {i} and {j} score most queries exactly alike, so they replayed the "
+                "same recorded answers and measure no variance. Give each run its own new "
+                "--recording file."
+            )
     runs = [_run_means(r) for r in reports]
     common = [m for m in METRICS if all(m in run for run in runs)]
     means = {m: round(statistics.fmean(run[m] for run in runs), 4) for m in common}
@@ -160,6 +168,21 @@ def measure(reports: Sequence[EvalRunResponse], measured_at: str = "") -> Measur
             round(statistics.fmean(route_accuracy_runs), 4) if route_accuracy_runs else None
         ),
     )
+
+
+def _repeats(first: EvalRunResponse, second: EvalRunResponse) -> bool:
+    """Whether two reports hold the same draw: most queries judged in both score exactly alike.
+
+    Independent draws differ in some decimal of nearly every query. Most, not all, because a
+    query that failed in one run is generated again in the next.
+    """
+    scores = {r.query_id: judged_scores(r) for r in first.results if r.error is None}
+    both = [
+        judged_scores(r) == scores[r.query_id]
+        for r in second.results
+        if r.error is None and r.query_id is not None and r.query_id in scores
+    ]
+    return sum(both) * 2 > len(both)
 
 
 def known_good_queries(

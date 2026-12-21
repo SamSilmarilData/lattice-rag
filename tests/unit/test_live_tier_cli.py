@@ -429,6 +429,47 @@ def test_measure_baseline_without_query_ids_leaves_known_good_unset(tmp_path: Pa
     assert "any query below the floor fails" in result.output
 
 
+@pytest.mark.parametrize(
+    "third",
+    [
+        [0.91, 0.82, 0.73],  # every query repeats the first run
+        [0.91, 0.82, 0.40],  # one was generated again, e.g. after a failure in the first run
+    ],
+)
+def test_measure_baseline_refuses_runs_that_repeat_the_same_answers(tmp_path: Path, third):
+    """Runs sharing an Eval Recording replay one draw, so their variance would read as zero."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    runs = [
+        _run_with_results(tmp_path, f"r{i}.json", [_scored(f"q{n}", v) for n, v in enumerate(vs)])
+        for i, vs in enumerate([[0.91, 0.82, 0.73], [0.90, 0.80, 0.70], third], start=1)
+    ]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 1
+    assert "Reports 1 and 3" in result.output
+    assert "--recording" in result.output
+    assert json.loads(baseline.read_text()) == _BASELINE
+
+
+def test_measure_baseline_accepts_independent_runs_that_agree_on_a_few_queries(tmp_path: Path):
+    """Half the queries scoring alike is not yet a repeated run, and failed ones never count."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    down = EvalQueryError.PROVIDER_DEGRADED
+    runs = [
+        _run_with_results(
+            tmp_path, f"r{i}.json", [_scored("a", 1.0), _scored("b", v), _scored("c", 0, down)]
+        )
+        for i, v in enumerate([0.8, 0.9])
+    ]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 0, result.output
+
+
 def test_eval_passes_configured_degraded_retry_delay(monkeypatch, mocked_live_eval):
     captured: dict = {}
 
