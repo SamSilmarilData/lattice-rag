@@ -21,6 +21,7 @@ from lattice_rag.eval.recording import EvalRecording, RecordKind
 from lattice_rag.eval.runner import EvalRunner
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.generation.groq_synthesizer import GroqSynthesizer
+from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
 from lattice_rag.orchestration.graph import RAGOrchestrator
 from lattice_rag.retrieval.pipeline import RetrievalResult
 from lattice_rag.routing.guardrail import ContextGuardrail
@@ -33,7 +34,7 @@ pytestmark = pytest.mark.usefixtures("small_gold_sets")
 
 MODEL = "qwen/qwen3.8-27b"
 LABEL = f"groq:{MODEL}"
-GROQ_KEY = "gsk_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN"
+GROQ_KEY = "gsk_dummy_key_for_answer_replay_tests"
 PASS = {
     "faithfulness": 0.5,
     "context_precision": 0.5,
@@ -185,7 +186,7 @@ class Run:
             semantic_cache=MagicMock(),
             fallback_cache=fallback,
             retrieval_pipeline=Retrieval(guardrail, chunks),  # type: ignore[arg-type]
-            chitchat=MagicMock(),
+            chitchat=MagicMock(handle=AsyncMock(return_value="Hello!")),
             embedding_service=embed,
             pool=(member,),
             synthesizer=self.pinned.synthesizer(fallback, max_tokens, member=member),
@@ -220,7 +221,7 @@ class Run:
 
 @pytest.fixture
 def files(tmp_path: Path) -> Any:
-    def write(queries: int = 3) -> tuple[Path, Path]:
+    def write(queries: int = 3, *, greeting: bool = False) -> tuple[Path, Path]:
         items = [
             {
                 "id": f"q{i}",
@@ -233,6 +234,18 @@ def files(tmp_path: Path) -> Any:
             }
             for i in range(1, queries + 1)
         ]
+        if greeting:
+            items.append(
+                {
+                    "id": "hi",
+                    "query": "hello",
+                    "slice": "chitchat",
+                    "case": "direct",
+                    "expected_route": "chitchat",
+                    "reference_answer": "A greeting.",
+                    "gold_passages": [],
+                }
+            )
         corpus = [{"document_id": "d1", "title": "D", "text": "LatticeDB is embedded."}]
         ds = tmp_path / "ds.json"
         ds.write_text(
@@ -432,7 +445,7 @@ async def test_an_answer_is_kept_when_the_run_is_killed_before_it_is_judged(path
 
 
 async def test_recorded_answers_do_not_stop_a_run_as_short_of_requests(path, files):
-    """Two requests left after q1 cover q2, though four queries are still to go."""
+    """The one request left after q1 covers q2, though four queries are still to go."""
     await Run(path, "first").evaluate(files(5))
 
     left = {"x-ratelimit-remaining-requests": "1"}
@@ -476,6 +489,32 @@ async def test_replayed_queries_do_not_wait_for_pacing(path, files):
 
     assert second.groq.questions == ["q3"]
     assert second.clock.waits == []
+
+
+async def test_time_spent_replaying_counts_toward_a_limits_reset(path, files):
+    """q1 leaves no requests for 130 s. Replaying q2 and q3 takes 100 s of that, so q4 waits
+    the 30 s left: not 130 s, which would read as the daily limit."""
+    await Run(path, "first").evaluate(files(4))
+
+    spent = {"x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "130"}
+    changed = {**CHUNKS, "q1": "Fact 1, reworded.", "q4": "Fact 4, reworded."}
+    rerun = Run(path, "second", chunks=changed, headers=spent)
+    judge = rerun.jev[RecordKind.JUDGMENT]
+    replay = rerun.recording.lookup
+
+    def slow_replay(key: str) -> Any:
+        entry = replay(key)
+        if entry is not None and entry.kind is RecordKind.GENERATION:
+            rerun.clock.now += 50
+        return entry
+
+    rerun.recording.lookup = slow_replay  # type: ignore[method-assign]
+    report = await rerun.evaluate(files(4))
+
+    assert rerun.groq.questions == ["q1", "q4"]
+    assert rerun.clock.waits == [30.0]
+    assert report.completion == "complete"
+    assert len(judge.calls) == 2
 
 
 # --- What is recorded ----------------------------------------------------------------------
@@ -582,3 +621,97 @@ async def test_a_fully_replayed_run_spent_zero_tokens_not_an_unknown_number(path
     assert report.total_usage.total == 0
     assert report.saved_usage.total == 360
     assert "- **Tokens**: 0\n" in EvalRunner.format_markdown_report(report)
+
+
+async def test_chitchat_needs_no_model_so_a_replayed_run_with_it_still_spent_zero(path, files):
+    await Run(path, "first").evaluate(files(1, greeting=True))
+
+    report = await Run(path, "second").evaluate(files(1, greeting=True))
+
+    assert [(r.query_id, r.replayed) for r in report.results] == [("q1", True), ("hi", None)]
+    assert report.total_usage.total == 0
+    markdown = EvalRunner.format_markdown_report(report)
+    assert "- **Answers**: 1 replayed, 0 fresh; tokens saved: 120" in markdown
+    assert "| hello | - | - |" in markdown
+
+
+async def test_a_run_that_only_failed_or_greeted_spent_an_unknown_number(path, files):
+    down = [httpx.Response(503, json={})] * 2
+    report = await Run(path, "first", *down).evaluate(files(1, greeting=True))
+
+    assert report.total_usage is None
+    assert "**Answers**" not in EvalRunner.format_markdown_report(report)
+
+
+@pytest.mark.parametrize("step", [httpx.Response(503, json={}), {"without": ["usage"]}])
+async def test_a_call_without_usage_beside_a_replay_leaves_the_spend_unknown(path, files, step):
+    await Run(path, "first").evaluate(files(1))
+
+    report = await Run(path, "second", step, step).evaluate(files(2))
+
+    assert report.results[0].replayed is True
+    assert report.total_usage is None
+
+
+async def test_a_pipeline_error_beside_a_replay_leaves_the_spend_unknown(path, files):
+    await Run(path, "first").evaluate(files(1))
+
+    broken = Run(path, "second", chunks={k: CHUNKS[k] for k in ("shared", "q1")})
+    report = await broken.evaluate(files(2))
+
+    assert [r.error for r in report.results] == [None, "pipeline_error"]
+    assert report.total_usage is None
+
+
+async def test_a_replayed_answer_whose_provider_reported_no_usage_saved_an_unknown_number(
+    path, files
+):
+    first = await Run(path, "first", {"without": ["usage"]}).evaluate(files(1))
+    assert "0 replayed, 1 fresh; tokens saved: 0" in EvalRunner.format_markdown_report(first)
+
+    report = await Run(path, "second").evaluate(files(1))
+
+    assert report.results[0].replayed is True
+    assert report.saved_usage is None
+    assert "1 replayed, 0 fresh; tokens saved: n/a" in EvalRunner.format_markdown_report(report)
+
+
+# --- The recording's generation client -----------------------------------------------------
+
+GRAPH = {
+    "nodes": [{"node_id": 1, "name": "LatticeDB"}, {"node_id": 2, "name": "HNSW"}],
+    "edges": [{"source_id": 1, "target_id": 2, "relation_type": "USES"}],
+}
+
+
+@pytest.mark.parametrize("change", [{"max_tokens": 1536}, {"graph_context": GRAPH}])
+async def test_a_calls_own_budget_and_graph_are_sent_and_keyed(path, change):
+    run = Run(path, "first")
+    client = run.recording.pool_member(run.pinned).client
+
+    for kwargs in ({}, change, change):
+        await client.synthesize("part 1?", [], **kwargs)
+    run.recording.close()
+
+    assert len(run.groq.bodies) == 2
+    # What was sent is what was keyed and stored
+    assert [e["request"] for e in _answers(path)] == run.groq.bodies
+
+
+async def test_streaming_gives_the_whole_answer_and_records_the_same_request(path):
+    run = Run(path, "first", {"finish_reason": "length"})
+    client = run.recording.pool_member(run.pinned).client
+    outcome = ProviderOutcome()
+
+    chunks = [
+        c
+        async for c in client.stream(
+            "part 1?", [], graph_context=GRAPH, max_tokens=9, outcome=outcome
+        )
+    ]
+    run.recording.close()
+
+    assert chunks == ["first on q1 [Chunk 1]."]
+    assert outcome.truncated
+    assert run.groq.bodies[0]["max_tokens"] == 9
+    assert "USES" in run.groq.bodies[0]["messages"][1]["content"]

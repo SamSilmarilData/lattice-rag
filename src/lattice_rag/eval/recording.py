@@ -54,8 +54,8 @@ class RecordKind(StrEnum):
     GENERATION = "generation"
 
 
-# Route, Noul and generation are redrawn per sample; judge noise is too small to sample
-_SAMPLED = frozenset({RecordKind.ROUTE, RecordKind.NOUL, RecordKind.GENERATION})
+# Jev decisions redrawn per sample, as every generated answer is; judge noise is too small to sample
+_SAMPLED = frozenset({RecordKind.ROUTE, RecordKind.NOUL})
 
 
 class Entry(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -330,8 +330,8 @@ class RecordingGenerationClient:
     ) -> str:
         """The recorded answer to this exact request, or a fresh one.
 
-        ``outcome`` gets a fresh call's facts. A replayed answer reports no usage there,
-        because it spent none; what it saved goes to the pinned model's watch.
+        ``outcome`` gets a fresh call's facts. A replayed answer reports there only whether
+        it was cut off: it spent nothing, and what it saved goes to the pinned model's watch.
         """
         pinned = self._pinned
         outcome = outcome if outcome is not None else ProviderOutcome()
@@ -341,10 +341,7 @@ class RecordingGenerationClient:
         key = generation_key(pinned.provider, request, SAMPLE)
         recorded = self._recording.lookup(key)
         if recorded is not None:
-            outcome.finish_reason = recorded.finish_reason
             outcome.truncated = recorded.truncated
-            outcome.response_model = recorded.response_model
-            outcome.system_fingerprint = recorded.system_fingerprint
             saved = msgspec.convert(recorded.usage, TokenUsage) if recorded.usage else None
             pinned.answered(replayed=True, saved=saved)
             return str(recorded.response["answer"])

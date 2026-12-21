@@ -560,6 +560,31 @@ def test_eval_rejects_an_unknown_arm(mocked_live_eval, args):
     mocked_live_eval.run_evaluation.assert_not_called()
 
 
+def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
+    mocked_live_eval, tmp_path: Path
+):
+    """Only the pinned model's answers count: another provider's or model's cannot replay."""
+
+    def answer(query_id: str, provider: str, model: str) -> str:
+        entry = {
+            "key": query_id, "kind": "generation", "query_id": query_id, "provider": provider,
+            "requested_model": model, "response_model": None, "response": {"answer": "A."},
+            "usage": {}, "time": "2026-12-22T00:00:00+00:00", "latency_ms": 1.0,
+        }  # fmt: skip
+        return json.dumps(entry) + "\n"
+
+    (tmp_path / cli.DEFAULT_EVAL_RECORDING).write_text(
+        answer("mine", "groq", "some-model")
+        + answer("other-model", "groq", "another")
+        + answer("other-provider", "gemini", "some-model")
+    )
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert result.exit_code == 0, result.output
+    assert mocked_live_eval.made_with["recorded_answers"] == {"mine"}
+
+
 @pytest.fixture
 def offline_services(monkeypatch):
     """Stub every service `_build_harness` constructs, so the real wiring runs offline."""
@@ -642,6 +667,7 @@ def test_eval_prints_the_tokens_the_run_spent_per_model(mocked_live_eval):
 
     assert "Tokens: 1,500" in result.output
     assert "groq:m: 1,500 (prompt 1,200, completion 300)" in result.output
+    assert "Answers:" not in result.output  # nothing came through a recording
 
 
 async def test_harness_for_a_pinned_run_has_one_member_built_as_production_builds_it(
