@@ -153,8 +153,9 @@ class Run:
         model: str = MODEL,
         max_tokens: int = 512,
         pace: float = 0.0,
+        may_call: frozenset[RecordKind] = frozenset(RecordKind),
     ) -> None:
-        self.recording = rec = EvalRecording(path)
+        self.recording = rec = EvalRecording(path, may_call=may_call)
         self.groq = FakeGroq(name, *script, headers=headers)
         self.clock = Clock()
         self.pinned = PinnedModel(
@@ -722,3 +723,92 @@ async def test_a_run_that_needed_no_model_reports_no_spend(path, files):
 
     assert [r.query_id for r in report.results] == ["hi"]
     assert report.total_usage is None
+
+
+# --- Runs that may not make every call (#77) -----------------------------------------------
+
+NOTHING: frozenset[RecordKind] = frozenset()
+
+
+def _calls(run: Run) -> int:
+    return len(run.groq.bodies) + sum(len(j.calls) for j in run.jev.values())
+
+
+def _unresolved(report: Any) -> list[tuple[str, str]]:
+    return [(u.query_id, u.kind) for u in report.unresolved]
+
+
+async def test_a_recorded_run_that_may_call_nothing_completes_and_reports_the_same(path, files):
+    first_report = await Run(path, "first").evaluate(files())
+    before = path.read_bytes()
+
+    offline = Run(path, "second", may_call=NOTHING)
+    report = await offline.evaluate(files())
+
+    assert _calls(offline) == 0
+    assert _outcome(report) == _outcome(first_report)
+    assert (report.completion, report.unresolved) == ("complete", [])
+    assert report.passed_gate == first_report.passed_gate
+    assert path.read_bytes() == before
+
+
+def _drop(path: Path, *missing: tuple[str, str]) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    entries = [(line, json.loads(line)) for line in lines]
+    kept = [line for line, e in entries if (e["query_id"], e["kind"]) not in missing]
+    assert len(kept) == len(lines) - len(missing)
+    path.write_text("".join(kept), encoding="utf-8")
+
+
+async def test_requests_that_may_not_be_made_are_unresolved_by_query_and_kind(path, files):
+    """Each query lists the first request it lacks: what it would ask next depends on that
+    answer. It has no result and is in no mean, and the run never passes the gate."""
+    whole = await Run(path, "first").evaluate(files(5))
+    kinds = ["route", "noul", "generation", "judgment"]
+    _drop(path, *[(f"q{i}", kind) for i, kind in enumerate(kinds, start=1)])
+
+    offline = Run(path, "second", may_call=NOTHING)
+    report = await offline.evaluate(files(5))
+
+    assert _calls(offline) == 0
+    assert _unresolved(report) == [(f"q{i}", kind) for i, kind in enumerate(kinds, start=1)]
+    assert report.completion == "unresolved"
+    assert report.not_reached == ["q1", "q2", "q3", "q4"]
+    assert _outcome(report) == _outcome(whole)[4:]
+    assert report.passed_gate is False
+    assert offline.clock.waits == []  # no retry of a request that cannot be answered
+    markdown = EvalRunner.format_markdown_report(report)
+    assert "INCOMPLETE" in markdown.splitlines()[0]
+    assert "- **Gate Status**: NOT DECIDED (incomplete run)" in markdown
+    assert "4 queries not reached: q1, q2, q3, q4" in markdown
+    assert "  - unresolved route: q1" in markdown
+    assert "  - unresolved judgment: q4" in markdown
+
+
+async def test_a_missing_decision_never_leads_to_a_call_of_an_allowed_kind(path, files):
+    """Without its Route, a query would generate from the fallback Route's prompt and record
+    an answer nobody would get."""
+    run = Run(path, "first", may_call=frozenset({RecordKind.GENERATION, RecordKind.JUDGMENT}))
+    report = await run.evaluate(files(2))
+
+    assert _calls(run) == 0
+    assert _unresolved(report) == [("q1", "route"), ("q2", "route")]
+
+
+@pytest.mark.parametrize("tail", [b'{"key": "v1:', b""], ids=["torn entry", "no newline"])
+async def test_reading_a_recording_that_may_not_grow_leaves_its_last_line(path, files, tail):
+    await Run(path, "first").evaluate(files(1))
+    torn = path.read_bytes() + tail if tail else path.read_bytes().rstrip(b"\n")
+    path.write_bytes(torn)
+
+    report = await Run(path, "second", may_call=NOTHING).evaluate(files(1))
+
+    assert report.completion == "complete"
+    assert path.read_bytes() == torn
+
+
+async def test_a_gold_set_without_queries_is_an_invalid_gold_set(path, files):
+    from lattice_rag.eval.gold_set import GoldSetError
+
+    with pytest.raises(GoldSetError, match="No queries"):
+        await Run(path, "first").evaluate(files(0))

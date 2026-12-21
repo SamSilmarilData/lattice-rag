@@ -48,7 +48,7 @@ from typing import Final
 
 import msgspec
 
-from lattice_rag.api.dtos import EvalQueryResult, EvalRunResponse
+from lattice_rag.api.dtos import EvalCompletion, EvalQueryResult, EvalRunResponse
 
 METRICS: Final = ("faithfulness", "context_precision", "answer_relevance", "answer_correctness")
 
@@ -142,6 +142,12 @@ def measure(reports: Sequence[EvalRunResponse], measured_at: str = "") -> Measur
     """
     if len(reports) < 2:
         raise BaselineError("Measuring judge variance needs at least two Live Tier runs")
+    for i, report in enumerate(reports, start=1):
+        if report.completion != EvalCompletion.COMPLETE:
+            raise BaselineError(
+                f"Report {i} is incomplete ({report.completion}): it lacks results for "
+                f"{len(report.not_reached)} of its queries. Finish that run first."
+            )
     for (i, first), (j, second) in combinations(enumerate(reports, start=1), 2):
         if _repeats(first, second):
             raise BaselineError(
@@ -230,11 +236,11 @@ def _model_mix_note(reports: Sequence[EvalRunResponse]) -> str:
 def load_baseline(path: str | Path) -> Baseline:
     """Load and validate the baseline file; every threshold is required."""
     file = Path(path)
-    if not file.exists():
+    if not file.is_file():
         raise FileNotFoundError(f"Evaluation baseline not found at: {file}")
     try:
         baseline = msgspec.json.decode(file.read_bytes(), type=Baseline)
-    except msgspec.ValidationError as e:
+    except msgspec.DecodeError as e:
         raise BaselineError(f"Invalid baseline {file}: {e}") from e
     unknown = sorted(set(baseline.metrics) - set(METRICS))
     if unknown:

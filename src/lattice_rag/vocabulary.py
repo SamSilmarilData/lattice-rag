@@ -41,6 +41,16 @@ class GraphContextMode(StrEnum):
     RELATIONAL = "relational"
 
 
+class RecordKind(StrEnum):
+    """What a request in an Eval Recording asks for: a Route, Noul decisions, a judgment or
+    a generated answer."""
+
+    ROUTE = "route"
+    NOUL = "noul"
+    JUDGMENT = "judgment"
+    GENERATION = "generation"
+
+
 class GenerationProvider(StrEnum):
     """Who generated an answer: a Model Pool member's provider, the Tier 2 FAQ, or the
     offline message."""

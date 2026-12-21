@@ -18,9 +18,9 @@ Only ``lattice-rag eval`` wires a recording in; the server never does.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from time import perf_counter
 from typing import IO, Any, Protocol
@@ -31,11 +31,11 @@ from pydantic import BaseModel
 from typesafe_sdk import ChoiceAnswer, SystemOneResponse
 
 from lattice_rag.eval.current_query import current_query_id
-from lattice_rag.eval.pinned_model import PinnedModel
+from lattice_rag.eval.pinned_model import PinnedModel, current_watch
 from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.generation.resilient_synthesizer import PoolMember, ProviderOutcome
 from lattice_rag.token_usage import TokenUsage
-from lattice_rag.vocabulary import GenerationProvider
+from lattice_rag.vocabulary import GenerationProvider, RecordKind
 
 logger = structlog.get_logger(__name__)
 
@@ -45,17 +45,18 @@ KEY_FORMAT = "1"
 SAMPLE = 0
 
 
-class RecordKind(StrEnum):
-    """Which caller's request an entry answers."""
-
-    ROUTE = "route"
-    NOUL = "noul"
-    JUDGMENT = "judgment"
-    GENERATION = "generation"
-
-
 # Jev decisions redrawn per sample, as every generated answer is; judge noise is too small to sample
 _SAMPLED = frozenset({RecordKind.ROUTE, RecordKind.NOUL})
+
+
+EVERY_KIND = frozenset(RecordKind)
+
+
+class UnresolvedRequestError(RuntimeError):
+    """A request is not recorded and may not be made, or its query already needed one like that."""
+
+    def __init__(self, kind: RecordKind) -> None:
+        super().__init__(f"{kind} request is not in the Eval Recording and may not be made")
 
 
 class Entry(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -82,6 +83,17 @@ class Entry(msgspec.Struct, kw_only=True, omit_defaults=True):
     truncated: bool = False
     rate_limit: RateLimit | None = None
     system_fingerprint: str | None = None
+
+
+def new_recording_path(path: Path, now: datetime) -> Path:
+    """Where a run that ignores ``path`` records: ``path`` itself if there is nothing there,
+    else an unused name beside it, stamped with ``now``."""
+    stem = f"{path.stem}-{now:%Y%m%dT%H%M%SZ}"
+    fresh, n = path, 1
+    while fresh.exists():
+        fresh = path.with_name(f"{stem}{f'-{n}' if n > 1 else ''}{path.suffix}")
+        n += 1
+    return fresh
 
 
 class SystemOneClient(Protocol):
@@ -161,14 +173,18 @@ def answers_every_question(response: SystemOneResponse, questions: Mapping[str, 
 class EvalRecording:
     """A recording on disk: look a request up, or record a successful response to it."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, may_call: frozenset[RecordKind] = EVERY_KIND) -> None:
         """Load ``path`` if it exists.
+
+        ``may_call`` holds the kinds of request that may be sent when they are not recorded;
+        any other missing request is unresolved. A recording opened with none never writes.
 
         Raises:
             ValueError: A line other than the last is not a valid entry. The file is left
                 as it is: dropping a recorded call would pay for it again unnoticed.
         """
         self.path = Path(path)
+        self.may_call = may_call
         self._entries: dict[str, Entry] = {}
         self._file: IO[bytes] | None = None
         self._load()
@@ -191,13 +207,15 @@ class EvalRecording:
                         ) from e
                     # An interrupted write: drop it so the next entry starts a clean line
                     logger.warning("eval_recording_truncated_last_line", path=str(self.path))
+                    if not self.may_call:
+                        return
                     with self.path.open("r+b") as f:
                         f.truncate(offset)
                     return
                 # The first value recorded for a key wins
                 self._entries.setdefault(entry.key, entry)
             offset += len(line)
-        if data and not data.endswith(b"\n"):
+        if data and not data.endswith(b"\n") and self.may_call:
             # A whole last entry without its newline: end the line before appending
             with self.path.open("ab") as f:
                 f.write(b"\n")
@@ -208,6 +226,33 @@ class EvalRecording:
     def lookup(self, key: str) -> Entry | None:
         """The recorded entry for ``key``, if any."""
         return self._entries.get(key)
+
+    @contextmanager
+    def replay_only(self) -> Iterator[None]:
+        """Make no call inside this block, whatever ``may_call`` allows outside it."""
+        allowed, self.may_call = self.may_call, frozenset()
+        try:
+            yield
+        finally:
+            self.may_call = allowed
+
+    def replay(self, key: str, kind: RecordKind) -> Entry | None:
+        """The recorded entry for ``key``, or ``None`` when the caller is to make the call.
+
+        Raises:
+            UnresolvedRequestError: The request is not recorded and ``kind`` may not be
+                called. The running query's watch notes it, and every later request of that
+                query raises too: it was built without the missing answer.
+        """
+        watch = current_watch()
+        if watch is not None and watch.unresolved is not None:
+            raise UnresolvedRequestError(watch.unresolved)
+        recorded = self.lookup(key)
+        if recorded is None and kind not in self.may_call:
+            if watch is not None:
+                watch.unresolved = kind
+            raise UnresolvedRequestError(kind)
+        return recorded
 
     def record(self, entry: Entry) -> None:
         """Append ``entry`` and flush, unless its key already has a value (the first wins)."""
@@ -226,10 +271,11 @@ class EvalRecording:
             self._file = None
 
     def typesafe_client(
-        self, client: SystemOneClient, kind: RecordKind, *, model: str
+        self, client: SystemOneClient | None, kind: RecordKind, *, model: str
     ) -> RecordingTypeSafeClient:
         """A TypeSafe client for ``kind``'s caller that replays this recording before
-        asking ``client``. ``model`` is the requested model, sent with every call."""
+        asking ``client``. ``model`` is the requested model, sent with every call. Without a
+        ``client`` (no key), ``kind`` must be outside :attr:`may_call`."""
         return RecordingTypeSafeClient(self, client, kind, model=model)
 
     def pool_member(self, pinned: PinnedModel) -> PoolMember:
@@ -258,7 +304,7 @@ class RecordingTypeSafeClient:
     def __init__(
         self,
         recording: EvalRecording,
-        client: SystemOneClient,
+        client: SystemOneClient | None,
         kind: RecordKind,
         *,
         model: str,
@@ -274,10 +320,12 @@ class RecordingTypeSafeClient:
     ) -> SystemOneResponse:
         requested = model or self.model
         key = request_key(self.kind, requested, state, questions, self.sample)
-        recorded = self._recording.lookup(key)
+        recorded = self._recording.replay(key, self.kind)
         if recorded is not None:
             return _response_of(recorded)
 
+        if self._client is None:
+            raise UnresolvedRequestError(self.kind)
         started = perf_counter()
         response = await self._client.system_one(state=state, questions=questions, model=requested)
         latency_ms = (perf_counter() - started) * 1000
@@ -304,7 +352,8 @@ class RecordingTypeSafeClient:
         return response
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._client is not None:
+            await self._client.aclose()
 
 
 class RecordingGenerationClient:
@@ -339,7 +388,7 @@ class RecordingGenerationClient:
             query, context_chunks, graph_context, max_tokens=max_tokens
         )
         key = generation_key(pinned.provider, request, SAMPLE)
-        recorded = self._recording.lookup(key)
+        recorded = self._recording.replay(key, RecordKind.GENERATION)
         if recorded is not None:
             outcome.truncated = recorded.truncated
             saved = msgspec.convert(recorded.usage, TokenUsage) if recorded.usage else None

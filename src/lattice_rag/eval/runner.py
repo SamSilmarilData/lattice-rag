@@ -19,6 +19,7 @@ from lattice_rag.api.dtos import (
     EvalRunResponse,
     FloorRule,
     Misroute,
+    UnresolvedRequest,
 )
 from lattice_rag.eval.current_query import working_on
 from lattice_rag.eval.gate import (
@@ -29,7 +30,7 @@ from lattice_rag.eval.gate import (
     metrics_for_slice,
 )
 from lattice_rag.eval.gate import format_metric as _fmt
-from lattice_rag.eval.gold_set import GoldQuery, load_gold_set
+from lattice_rag.eval.gold_set import GoldQuery, GoldSetError, load_gold_set
 from lattice_rag.eval.pinned_model import PinnedModel, QueryWatch
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.orchestration.graph import RAGOrchestrator
@@ -38,7 +39,7 @@ from lattice_rag.security import query_fingerprint, sanitize_error_detail
 from lattice_rag.storage.db import LatticeStore, normalize_entity_name
 from lattice_rag.storage.extract import EntityExtractor
 from lattice_rag.token_usage import TokenUsage, UsageByModel, merge_usage, total_usage
-from lattice_rag.vocabulary import GenerationProvider, Route, answered_by
+from lattice_rag.vocabulary import GenerationProvider, RecordKind, Route, answered_by
 
 logger = structlog.get_logger(__name__)
 
@@ -50,6 +51,7 @@ INCOMPLETE_REASONS: dict[EvalCompletion, str] = {
     EvalCompletion.DAILY_LIMIT: "daily limit",
     EvalCompletion.SHORT_OF_REQUESTS: "too few requests left",
     EvalCompletion.PROVIDER_DOWN: "provider down",
+    EvalCompletion.UNRESOLVED: "unresolved requests",
 }
 # A pinned run stops as PROVIDER_DOWN after this many provider_degraded queries in a row
 PROVIDER_DOWN_AFTER = 3
@@ -108,7 +110,7 @@ class EvalRunner:
         corpus_data = gold_set.corpus
 
         if not queries_data:
-            raise ValueError(f"No queries found in dataset: {ds_file}")
+            raise GoldSetError(f"No queries found in dataset: {ds_file}")
 
         if limit is not None and limit > 0:
             queries_data = queries_data[:limit]
@@ -160,6 +162,7 @@ class EvalRunner:
             )
             calls_left = list(needed_from_end)[::-1]
             degraded_in_a_row = 0
+            unresolved: list[UnresolvedRequest] = []
 
             async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
                 """The query's result; ``None`` when the pinned run stopped before this query
@@ -175,7 +178,10 @@ class EvalRunner:
                         return None
                     with pinned.watch() as watch:
                         result = await _evaluate(item, watch)
-                    if watch.stopped:
+                    if watch.unresolved is not None:
+                        unresolved.append(UnresolvedRequest(item.id, watch.unresolved))
+                        return None
+                    if watch.stopped or result is None:
                         return None
                     degraded = result.error == EvalQueryError.PROVIDER_DEGRADED
                     # A replayed answer says nothing about the provider, so it leaves the count
@@ -187,7 +193,10 @@ class EvalRunner:
                         result, replayed=watch.replayed, saved_usage=watch.saved
                     )
 
-            async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult:
+            async def _evaluate(
+                item: GoldQuery, watch: QueryWatch | None
+            ) -> EvalQueryResult | None:
+                """The query's result; ``None`` when it needs a request that may not be made."""
                 query = item.query
                 usage: UsageByModel = {}
 
@@ -219,6 +228,8 @@ class EvalRunner:
                         usage_by_model=usage,
                     )
 
+                if watch is not None and watch.unresolved is not None:
+                    return None
                 chosen_route = cast("Route", pipeline_state.route)
                 route_verified = pipeline_state.route_verified
                 provider = pipeline_state.provider
@@ -285,6 +296,8 @@ class EvalRunner:
                         usage_by_model=usage,
                     )
                 except Exception as e:
+                    if watch is not None and watch.unresolved is not None:
+                        return None
                     # Fail the query rather than aborting the run
                     logger.error(
                         "eval_query_scoring_failed",
@@ -319,7 +332,9 @@ class EvalRunner:
             return report
         # A stop after the last query (three degraded at the end) missed nothing
         stopped = pinned.stopped_for
-        completion = stopped if stopped and not_reached else EvalCompletion.COMPLETE
+        completion = EvalCompletion.COMPLETE
+        if not_reached:
+            completion = stopped or EvalCompletion.UNRESOLVED
         return msgspec.structs.replace(
             report,
             # Only answers: a blank one or the FAQ/offline fallback is no model's answer
@@ -327,6 +342,7 @@ class EvalRunner:
             pinned_model=pinned.member.label,
             completion=completion,
             not_reached=not_reached,
+            unresolved=unresolved,
             passed_gate=report.passed_gate and completion is EvalCompletion.COMPLETE,
         )
 
@@ -334,6 +350,10 @@ class EvalRunner:
     def format_markdown_report(report: EvalRunResponse) -> str:
         """Format an evaluation run response into a clean Markdown audit summary."""
         status_badge = "✅ PASSED" if report.passed_gate else "❌ REGRESSION DETECTED"
+        gate_status = "PASSED" if report.passed_gate else "FAILED"
+        if report.completion != EvalCompletion.COMPLETE:
+            status_badge = "⚠️ INCOMPLETE"
+            gate_status = "NOT DECIDED (incomplete run)"
         lines = [
             f"# Evaluation Gate Audit Report: {status_badge}",
             "",
@@ -350,7 +370,7 @@ class EvalRunner:
             *_token_lines(report),
             f"- **Regression Delta**: {report.regression_delta:+.4f}",
             *_floor_lines(report),
-            f"- **Gate Status**: {'PASSED' if report.passed_gate else 'FAILED'}",
+            f"- **Gate Status**: {gate_status}",
             "",
             "## Query Breakdown",
             "",
@@ -583,7 +603,16 @@ def _pinned_lines(report: EvalRunResponse) -> list[str]:
             f"{_plural(len(report.not_reached), 'query', 'queries')} not reached: "
             f"{', '.join(report.not_reached)}"
         )
+        lines += [f"  - {line}" for line in unresolved_lines(report)]
     return lines
+
+
+def unresolved_lines(report: EvalRunResponse) -> list[str]:
+    """One line per kind of request that was missing, naming the queries that needed it."""
+    by_kind: dict[RecordKind, list[str]] = {}
+    for request in report.unresolved:
+        by_kind.setdefault(request.kind, []).append(request.query_id)
+    return [f"unresolved {kind}: {', '.join(ids)}" for kind, ids in by_kind.items()]
 
 
 def _model_mix_lines(report: EvalRunResponse) -> list[str]:

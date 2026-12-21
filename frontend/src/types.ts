@@ -209,9 +209,22 @@ export interface EvalRunResponse {
   // run stopped; notReached lists the Gold Set ids it never answered, in no result or mean
   completion: EvalCompletion;
   notReached: string[];
+  // For completion 'unresolved': the first request each unreached query needed that its Eval
+  // Recording lacks and the run could not make. Always empty for Eval Jobs
+  unresolved: UnresolvedRequest[];
 }
 
-export type EvalCompletion = 'complete' | 'daily_limit' | 'short_of_requests' | 'provider_down';
+export type EvalCompletion =
+  | 'complete'
+  | 'daily_limit'
+  | 'short_of_requests'
+  | 'provider_down'
+  | 'unresolved';
+
+export interface UnresolvedRequest {
+  queryId: string;
+  kind: 'route' | 'noul' | 'generation' | 'judgment';
+}
 
 export type FloorRule = 'known_good' | 'any_query';
 

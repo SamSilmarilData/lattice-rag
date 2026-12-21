@@ -223,6 +223,9 @@ interface EvalRunResponse {
   usageByModel: Record<string, TokenUsage>;  // Summed over results, keyed "provider:model"
   totalUsage: TokenUsage | null;       // Spent by this run, over every model; null when no provider reported usage
   savedUsage: TokenUsage | null;       // Saved by replayed answers; null when none was replayed (always for Eval Jobs)
+  completion: "complete" | "daily_limit" | "short_of_requests" | "provider_down" | "unresolved";  // Always "complete" for Eval Jobs
+  notReached: string[];                // Gold Set ids an incomplete run has no result for
+  unresolved: { queryId: string; kind: "route" | "noul" | "generation" | "judgment" }[];  // `lattice-rag eval` only: requests neither recorded nor allowed
 }
 ```
 
