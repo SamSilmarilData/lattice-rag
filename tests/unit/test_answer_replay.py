@@ -715,3 +715,10 @@ async def test_streaming_gives_the_whole_answer_and_records_the_same_request(pat
     assert outcome.truncated
     assert run.groq.bodies[0]["max_tokens"] == 9
     assert "USES" in run.groq.bodies[0]["messages"][1]["content"]
+
+
+async def test_a_run_that_needed_no_model_reports_no_spend(path, files):
+    report = await Run(path, "first").evaluate(files(0, greeting=True))
+
+    assert [r.query_id for r in report.results] == ["hi"]
+    assert report.total_usage is None

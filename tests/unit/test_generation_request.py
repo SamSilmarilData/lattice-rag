@@ -87,3 +87,22 @@ def test_a_later_stream_chunk_that_names_no_model_keeps_the_last_one():
 @pytest.mark.parametrize("value", ["", 7, None])
 def test_only_a_non_empty_string_counts_as_text(value):
     assert read_text({"model": value}, "model") is None
+
+
+async def test_groq_streams_its_generation_request():
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=b"data: [DONE]\n\n"
+        )
+
+    adapter = GroqSynthesizer(
+        api_key="gsk_dummy", model="m", transport=httpx.MockTransport(handler)
+    )
+    async for _ in adapter.stream("q", [], GRAPH, max_tokens=9):
+        pass
+
+    assert bodies == [adapter.generation_request("q", [], GRAPH, 9, stream=True)]
+    assert (bodies[0]["max_tokens"], bodies[0]["stream"]) == (9, True)
