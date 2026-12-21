@@ -470,6 +470,39 @@ def test_measure_baseline_accepts_independent_runs_that_agree_on_a_few_queries(t
     assert result.exit_code == 0, result.output
 
 
+@pytest.mark.parametrize("failed_run", [0, 1])
+def test_measure_baseline_compares_only_queries_judged_in_both_runs(tmp_path: Path, failed_run):
+    """Half the queries failed in one run; the other half are the same recorded answers."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    down = EvalQueryError.PROVIDER_DEGRADED
+    runs = [
+        _run_with_results(
+            tmp_path,
+            f"r{i}.json",
+            [_scored("a", 0.8, down if i == failed_run else None), _scored("b", 0.9)],
+        )
+        for i in range(2)
+    ]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 1
+    assert "Reports 1 and 2" in result.output
+
+
+def test_measure_baseline_does_not_compare_reports_without_query_ids(tmp_path: Path):
+    """Reports from before ids were recorded predate replay and cannot be matched up."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    result_without_id = EvalQueryResult(query="q", passed=True, faithfulness=0.9)
+    runs = [_run_with_results(tmp_path, f"r{i}.json", [result_without_id]) for i in range(2)]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 0, result.output
+
+
 def test_eval_passes_configured_degraded_retry_delay(monkeypatch, mocked_live_eval):
     captured: dict = {}
 
