@@ -33,6 +33,7 @@ from lattice_rag.generation.resilient_synthesizer import (
     ProviderOutcome,
     ResilientSynthesizer,
 )
+from lattice_rag.token_usage import TokenUsage
 from lattice_rag.vocabulary import GenerationProvider
 
 logger = structlog.get_logger(__name__)
@@ -75,6 +76,10 @@ class QueryWatch:
     stopped: bool = False
     # The model answered without text; the Resilient Synthesizer counts that as a failure
     no_answer_text: bool = False
+    # Whether the answer came from an Eval Recording; None without an answer or a recording
+    replayed: bool | None = None
+    # The tokens a replayed answer cost when it was recorded
+    saved: TokenUsage | None = None
 
     @property
     def retryable(self) -> bool:
@@ -122,6 +127,8 @@ def _hand_over(attempt: ProviderOutcome, outcome: ProviderOutcome | None) -> Non
         outcome.usage = attempt.usage
         outcome.finish_reason = attempt.finish_reason
         outcome.rate_limit = attempt.rate_limit
+        outcome.response_model = attempt.response_model
+        outcome.system_fingerprint = attempt.system_fingerprint
 
 
 class PinnedModel:
@@ -150,10 +157,13 @@ class PinnedModel:
         # Why the run stopped; None while it goes on
         self.stopped_for: EvalCompletion | None = None
         self._last_call_at: float | None = None
-        # What the last answer's reported limits ask the next call to wait
-        self._limit_wait = 0.0
+        # When the window the last answer reported as spent resets, on ``clock``. A time and
+        # not a wait, because replayed answers can fill the gap before the next call
+        self._limit_resets_at: float | None = None
         # Requests the provider said were left after the last answer; None when it said nothing
         self.remaining_requests: int | None = None
+        # How long the last answer took, without the waits before it
+        self.last_latency_ms = 0.0
 
     @contextmanager
     def watch(self) -> Iterator[QueryWatch]:
@@ -164,6 +174,13 @@ class PinnedModel:
             yield watch
         finally:
             _watching.reset(token)
+
+    def answered(self, *, replayed: bool, saved: TokenUsage | None = None) -> None:
+        """Tell the running query's watch where its answer came from (an Eval Recording's
+        generation client calls this)."""
+        if (watch := _watching.get()) is not None:
+            watch.replayed = replayed
+            watch.saved = saved
 
     def short_of_requests(self, calls: int) -> bool:
         """Whether the provider said fewer requests are left than ``calls``; if so the run
@@ -191,9 +208,12 @@ class PinnedModel:
 
     async def _pace(self) -> None:
         """Wait out the fixed pace and whatever the last answer's limits asked for."""
-        since = None if self._last_call_at is None else self._clock() - self._last_call_at
+        now = self._clock()
+        since = None if self._last_call_at is None else now - self._last_call_at
         pace = 0.0 if since is None else self.fixed_pace_seconds - since
-        wait, self._limit_wait = max(pace, self._limit_wait), 0.0
+        reset = 0.0 if self._limit_resets_at is None else self._limit_resets_at - now
+        self._limit_resets_at = None
+        wait = max(pace, reset)
         if wait > 0:
             await self._wait(wait)
         self._last_call_at = self._clock()
@@ -211,7 +231,7 @@ class PinnedModel:
         spent = attempt.usage.total if attempt.usage else None
         if limits.remaining_tokens is not None and spent and limits.remaining_tokens < spent:
             waits.append(limits.reset_tokens_seconds or 0.0)
-        self._limit_wait = max(waits)
+        self._limit_resets_at = self._clock() + max(waits)
 
     async def _wait(self, seconds: float, *, waited: float = 0.0) -> None:
         """Wait before the next call, or stop the run at the daily limit: when the wait, on
@@ -233,15 +253,21 @@ class PinnedModel:
         return PoolMember(self.provider, self.model, self)
 
     def synthesizer(
-        self, fallback_cache: Any, default_max_tokens: int = DEFAULT_LLM_MAX_TOKENS
+        self,
+        fallback_cache: Any,
+        default_max_tokens: int = DEFAULT_LLM_MAX_TOKENS,
+        *,
+        member: PoolMember | None = None,
     ) -> ResilientSynthesizer:
         """The Resilient Synthesizer of a pinned run, whose breaker never opens.
+
+        ``member`` replaces :attr:`member` when an Eval Recording wraps this model.
 
         A breaker lets production skip a failing member for the next one; a pinned run has
         no next one, so an open breaker would only turn later queries into the fallback.
         """
         return ResilientSynthesizer(
-            pool=(self.member,),
+            pool=(member or self.member,),
             fallback_cache=fallback_cache,
             fail_max=sys.maxsize,
             default_max_tokens=default_max_tokens,
@@ -269,6 +295,7 @@ class PinnedModel:
                 self._refuse()
             await self._pace()
             attempt = ProviderOutcome()
+            started = self._clock()
             try:
                 answer: str = await self.client.synthesize(
                     query, context_chunks, graph_context, max_tokens=max_tokens, outcome=attempt
@@ -286,6 +313,7 @@ class PinnedModel:
                 else:
                     await self._wait(wait)
                 continue
+            self.last_latency_ms = (self._clock() - started) * 1000
             self._plan_next_call(attempt)
             _hand_over(attempt, outcome)
             if not answer.strip() and (watch := _watching.get()) is not None:

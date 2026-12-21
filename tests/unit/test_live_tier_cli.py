@@ -429,6 +429,80 @@ def test_measure_baseline_without_query_ids_leaves_known_good_unset(tmp_path: Pa
     assert "any query below the floor fails" in result.output
 
 
+@pytest.mark.parametrize(
+    "third",
+    [
+        [0.91, 0.82, 0.73],  # every query repeats the first run
+        [0.91, 0.82, 0.40],  # one was generated again, e.g. after a failure in the first run
+    ],
+)
+def test_measure_baseline_refuses_runs_that_repeat_the_same_answers(tmp_path: Path, third):
+    """Runs sharing an Eval Recording replay one draw, so their variance would read as zero."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    runs = [
+        _run_with_results(tmp_path, f"r{i}.json", [_scored(f"q{n}", v) for n, v in enumerate(vs)])
+        for i, vs in enumerate([[0.91, 0.82, 0.73], [0.90, 0.80, 0.70], third], start=1)
+    ]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 1
+    assert "Reports 1 and 3" in result.output
+    assert "--recording" in result.output
+    assert json.loads(baseline.read_text()) == _BASELINE
+
+
+def test_measure_baseline_accepts_independent_runs_that_agree_on_a_few_queries(tmp_path: Path):
+    """Half the queries scoring alike is not yet a repeated run, and failed ones never count."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    down = EvalQueryError.PROVIDER_DEGRADED
+    runs = [
+        _run_with_results(
+            tmp_path, f"r{i}.json", [_scored("a", 1.0), _scored("b", v), _scored("c", 0, down)]
+        )
+        for i, v in enumerate([0.8, 0.9])
+    ]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("failed_run", [0, 1])
+def test_measure_baseline_compares_only_queries_judged_in_both_runs(tmp_path: Path, failed_run):
+    """Half the queries failed in one run; the other half are the same recorded answers."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    down = EvalQueryError.PROVIDER_DEGRADED
+    runs = [
+        _run_with_results(
+            tmp_path,
+            f"r{i}.json",
+            [_scored("a", 0.8, down if i == failed_run else None), _scored("b", 0.9)],
+        )
+        for i in range(2)
+    ]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 1
+    assert "Reports 1 and 2" in result.output
+
+
+def test_measure_baseline_does_not_compare_reports_without_query_ids(tmp_path: Path):
+    """Reports from before ids were recorded predate replay and cannot be matched up."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    result_without_id = EvalQueryResult(query="q", passed=True, faithfulness=0.9)
+    runs = [_run_with_results(tmp_path, f"r{i}.json", [result_without_id]) for i in range(2)]
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 0, result.output
+
+
 def test_eval_passes_configured_degraded_retry_delay(monkeypatch, mocked_live_eval):
     captured: dict = {}
 
@@ -482,7 +556,7 @@ def test_eval_replays_the_working_recording_by_default(mocked_live_eval, tmp_pat
     recording = cli._build_harness.call_args.kwargs["recording"]
     assert isinstance(recording, EvalRecording)
     assert recording.path == Path(cli.DEFAULT_EVAL_RECORDING)
-    assert "Eval Recording: eval_recording.jsonl (0 recorded Jev calls)" in result.output
+    assert "Eval Recording: eval_recording.jsonl (0 recorded calls)" in result.output
 
 
 def test_eval_judges_through_the_recording_and_closes_the_judge(monkeypatch, mocked_live_eval):
@@ -558,6 +632,31 @@ def test_eval_rejects_an_unknown_arm(mocked_live_eval, args):
 
     assert result.exit_code == 2
     mocked_live_eval.run_evaluation.assert_not_called()
+
+
+def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
+    mocked_live_eval, tmp_path: Path
+):
+    """Only the pinned model's answers count: another provider's or model's cannot replay."""
+
+    def answer(query_id: str, provider: str, model: str) -> str:
+        entry = {
+            "key": query_id, "kind": "generation", "query_id": query_id, "provider": provider,
+            "requested_model": model, "response_model": None, "response": {"answer": "A."},
+            "usage": {}, "time": "2026-12-22T00:00:00+00:00", "latency_ms": 1.0,
+        }  # fmt: skip
+        return json.dumps(entry) + "\n"
+
+    (tmp_path / cli.DEFAULT_EVAL_RECORDING).write_text(
+        answer("mine", "groq", "some-model")
+        + answer("other-model", "groq", "another")
+        + answer("other-provider", "gemini", "some-model")
+    )
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert result.exit_code == 0, result.output
+    assert mocked_live_eval.made_with["recorded_answers"] == {"mine"}
 
 
 @pytest.fixture
@@ -642,6 +741,7 @@ def test_eval_prints_the_tokens_the_run_spent_per_model(mocked_live_eval):
 
     assert "Tokens: 1,500" in result.output
     assert "groq:m: 1,500 (prompt 1,200, completion 300)" in result.output
+    assert "Answers:" not in result.output  # nothing came through a recording
 
 
 async def test_harness_for_a_pinned_run_has_one_member_built_as_production_builds_it(
@@ -784,6 +884,48 @@ async def test_harness_routes_and_guards_through_the_recording(
     # Closing one caller's client must not close another's
     wrapped = [c._client for c in (route_client, *made, judge_client)]
     assert len({id(c) for c in wrapped}) == len(wrapped)
+
+
+async def test_harness_replays_the_pinned_models_answers_from_the_recording(
+    offline_services, monkeypatch, tmp_path: Path
+):
+    """Same request, same recording: the second is replayed, through the orchestrator's own
+    synthesizer. The pinned model stays what the runner watches."""
+    from lattice_rag.eval.recording import EvalRecording
+
+    _no_pinned_pace(monkeypatch)
+    recording = EvalRecording(tmp_path / "r.jsonl")
+    h = await cli._build_harness(
+        pinned=ModelSpec(GenerationProvider.GEMINI, "g"), recording=recording
+    )
+    adapter = h["pinned"].client
+    adapter.generation_request = lambda query, *_, **__: {"model": "g", "contents": query}
+    adapter.synthesize = AsyncMock(return_value="An answer.")
+
+    synthesizer = h["orchestrator"].synthesizer
+    answers = [await synthesizer.synthesize(q, []) for q in ("a", "a", "b")]
+    recording.close()
+
+    assert [a.answer for a in answers] == ["An answer."] * 3
+    assert adapter.synthesize.await_count == 2
+    assert [m.label for m in h["orchestrator"].pool] == ["gemini:g"]
+
+
+def test_eval_prints_what_was_replayed_and_the_tokens_saved(mocked_live_eval):
+    saved = TokenUsage(prompt=100, completion=20, total=120)
+    results = [
+        EvalQueryResult(query="a", passed=True, replayed=True, saved_usage=saved),
+        EvalQueryResult(query="b", passed=True, replayed=False),
+    ]
+    mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
+        _report(), results=results, saved_usage=saved
+    )
+
+    output = CliRunner().invoke(cli.main, ["eval"]).output
+
+    assert "Answers: 1 replayed, 1 fresh; tokens saved: 120" in output
+    rows = [line for line in output.splitlines() if line.startswith("eval_0")]
+    assert ["replayed" in rows[0], "fresh" in rows[1]] == [True, True]
 
 
 async def test_harness_without_a_recording_keeps_its_own_clients(offline_services):

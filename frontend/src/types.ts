@@ -144,6 +144,11 @@ export interface EvalQueryResult {
   // Generation tokens per Model Pool member ('provider:model'), failed and retried calls
   // included. A model that reported no usage is absent, never zero.
   usageByModel?: Record<string, TokenUsage>;
+  // true: answer replayed from an Eval Recording; false: generated in this run; null: nothing
+  // was answered, or the run had no recording (Eval Jobs)
+  replayed?: boolean | null;
+  // What a replayed answer cost when it was recorded; not spent, so not in usageByModel
+  savedUsage?: TokenUsage | null;
 }
 
 // A query whose chosen Route differs from its Expected Route
@@ -183,10 +188,12 @@ export interface EvalRunResponse {
   // Model mix: answers per Model Pool member ('provider:model'), plus the FAQ / offline
   // fallback under its provider name
   answersByModel: Record<string, number>;
-  // Generation tokens as the providers reported them, per model and over the whole run
+  // Generation tokens this run spent, as providers reported them, per model and in total
   // (null when none reported any). Jev's tokens are not included.
   usageByModel?: Record<string, TokenUsage>;
   totalUsage?: TokenUsage | null;
+  // Generation tokens that replayed answers saved; null when none was replayed
+  savedUsage?: TokenUsage | null;
   // Per-query floor rule the gate applied: 'known_good' fails only Known-Good Queries
   // below the floor (others are reported in knownWeak); 'any_query' is the legacy rule
   floorRule: FloorRule;

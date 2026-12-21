@@ -21,6 +21,7 @@ from lattice_rag.generation.provider_call import (
     describe_failure,
     parse_duration,
     read_count,
+    read_text,
     timed_chunks,
 )
 from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
@@ -57,7 +58,7 @@ def _read_retry_delay(error: Exception) -> RateLimit | None:
 
 
 def _record(outcome: ProviderOutcome | None, response: Any) -> None:
-    """Record the finish reason and usage of an answer, or of one stream chunk."""
+    """Record what an answer, or one stream chunk, says about itself."""
     if outcome is None:
         return
     candidates = getattr(response, "candidates", None) or [None]
@@ -67,6 +68,7 @@ def _record(outcome: ProviderOutcome | None, response: Any) -> None:
         finish_reason=None if reason is None else str(getattr(reason, "name", reason)),
         usage=_read_usage(response),
         length_stop="MAX_TOKENS",
+        response_model=read_text(response, "model_version"),
     )
 
 
@@ -132,6 +134,21 @@ class GeminiSynthesizer:
             )
         return config
 
+    def generation_request(
+        self,
+        query: str,
+        context_chunks: list[dict[str, Any]],
+        graph_context: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Everything a call sends."""
+        prompt = build_messages(query, context_chunks, graph_context)
+        return {
+            "model": self.model,
+            "contents": prompt.user,
+            "config": self._request_config(prompt.system, max_tokens),
+        }
+
     async def synthesize(
         self,
         query: str,
@@ -143,15 +160,11 @@ class GeminiSynthesizer:
         """Non-streaming synthesis using Gemini."""
         logger.info("gemini_synthesizing_answer", model=self.model)
         client = self._require_client()
-        prompt = build_messages(query, context_chunks, graph_context)
+        request = self.generation_request(query, context_chunks, graph_context, max_tokens)
 
         try:
             response = await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=self.model,
-                    contents=prompt.user,
-                    config=self._request_config(prompt.system, max_tokens),
-                ),
+                client.aio.models.generate_content(**request),
                 timeout=self.timeout_seconds,
             )
             _record(outcome, response)
@@ -174,15 +187,11 @@ class GeminiSynthesizer:
         """Streaming synthesis using Gemini."""
         logger.info("gemini_streaming_synthesis", model=self.model)
         client = self._require_client()
-        prompt = build_messages(query, context_chunks, graph_context)
+        request = self.generation_request(query, context_chunks, graph_context, max_tokens)
 
         try:
             # The SDK returns a coroutine that resolves to the chunk iterator
-            stream_result: Any = client.aio.models.generate_content_stream(
-                model=self.model,
-                contents=prompt.user,
-                config=self._request_config(prompt.system, max_tokens),
-            )
+            stream_result: Any = client.aio.models.generate_content_stream(**request)
             if inspect.isawaitable(stream_result):
                 stream_result = await asyncio.wait_for(stream_result, timeout=self.timeout_seconds)
             chunk: types.GenerateContentResponse

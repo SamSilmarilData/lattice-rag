@@ -176,6 +176,8 @@ interface EvalQueryResult {
   routeVerified: boolean;            // false when chosenRoute is the System 1 fallback (Jev could not route)
   graphRecall: number | null;        // Graph Recall; null when the query lists no expected entities or the pipeline failed
   usageByModel: Record<string, TokenUsage>;  // Keyed "provider:model"; {} when no provider reported usage
+  replayed: boolean | null;          // `lattice-rag eval` only: answer replayed from its Eval Recording (true) or generated (false)
+  savedUsage: TokenUsage | null;     // What a replayed answer cost when recorded; not in usageByModel
 }
 
 // Generation tokens as the provider reported them; null where it gave no number, never 0.
@@ -219,7 +221,8 @@ interface EvalRunResponse {
   graphRecallBySlice: Record<Slice, number>;  // Same, per Slice (only Slices with a scored query)
   graphRecallScored: number;           // Queries with expected entities whose pipeline ran
   usageByModel: Record<string, TokenUsage>;  // Summed over results, keyed "provider:model"
-  totalUsage: TokenUsage | null;       // Over every model; null when no provider reported usage
+  totalUsage: TokenUsage | null;       // Spent by this run, over every model; null when no provider reported usage
+  savedUsage: TokenUsage | null;       // Saved by replayed answers; null when none was replayed (always for Eval Jobs)
 }
 ```
 

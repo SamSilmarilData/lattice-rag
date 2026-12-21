@@ -74,8 +74,9 @@ async def _build_harness(
     ``graph_context`` overrides ``GRAPH_CONTEXT_IN_PROMPT`` for one run. ``pinned`` is the
     Pinned Eval Model: the pool becomes that one member, built as production builds it and
     wrapped in a :class:`PinnedModel` (``harness["pinned"]``), and LLM_POOL is ignored.
-    ``recording`` replays Route and Noul decisions from an Eval Recording (eval only); its
-    TypeSafe client factory is ``harness["jev_client_for"]``, for the judge.
+    ``recording`` replays Route and Noul decisions, and the pinned model's answers, from an
+    Eval Recording (eval only); its TypeSafe client factory is ``harness["jev_client_for"]``,
+    for the judge.
     """
     import dataclasses
 
@@ -127,7 +128,12 @@ async def _build_harness(
         if pinned is None
         else PinnedModel(pinned.provider, pinned.model, ADAPTERS[pinned.provider](pinned, config))
     )
-    pool = build_model_pool(config) if pinned_model is None else (pinned_model.member,)
+    if pinned_model is None:
+        pool = build_model_pool(config)
+    elif recording is None:
+        pool = (pinned_model.member,)
+    else:
+        pool = (recording.pool_member(pinned_model),)
     cc = ChitchatHandler()
     pipeline = RetrievalPipeline(store, embed_svc, guardrail, forced_hops=force_hops)
     orchestrator = RAGOrchestrator(
@@ -139,7 +145,7 @@ async def _build_harness(
         synthesizer=(
             None
             if pinned_model is None
-            else pinned_model.synthesizer(fb_cache, config.llm_max_tokens)
+            else pinned_model.synthesizer(fb_cache, config.llm_max_tokens, member=pool[0])
         ),
         chitchat=cc,
         embedding_service=embed_svc,
@@ -582,8 +588,9 @@ def benchmark(
     default=DEFAULT_EVAL_RECORDING,
     show_default=True,
     type=click.Path(dir_okay=False),
-    help="Eval Recording: Route decisions, Noul decisions and judgments already made are "
-    "replayed from this file instead of asking Jev, and new ones are added to it.",
+    help="Eval Recording: answers, Route decisions, Noul decisions and judgments already made "
+    "are replayed from this file instead of being asked for again, and new ones are added to "
+    "it. A run that stopped early continues where it stopped when started again.",
 )
 def run_eval(
     dataset: str,
@@ -604,7 +611,12 @@ def run_eval(
     from lattice_rag.eval.gate import BaselineError, format_metric, load_baseline
     from lattice_rag.eval.pinned_model import pinned_eval_model
     from lattice_rag.eval.recording import EvalRecording, RecordKind
-    from lattice_rag.eval.runner import INCOMPLETE_REASONS, token_summary
+    from lattice_rag.eval.runner import (
+        INCOMPLETE_REASONS,
+        answer_origin,
+        replay_summary,
+        token_summary,
+    )
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode
 
@@ -647,6 +659,7 @@ def run_eval(
             extractor=EntityExtractor(),
             degraded_retry_delay=h["config"].eval_degraded_retry_delay,
             pinned=h["pinned"],
+            recorded_answers=eval_recording.answered_queries(pinned.provider, pinned.model),
         )
 
         try:
@@ -662,9 +675,9 @@ def run_eval(
             click.echo("\n=================== Evaluation Results ===================")
             click.echo(
                 f"{'Query ID':<10} {'Faithfulness':<15} {'Precision':<15} {'Relevance':<15} "
-                f"{'Correctness':<15} {'Status':<10}"
+                f"{'Correctness':<15} {'Answer':<10} {'Status':<10}"
             )
-            click.echo("-" * 80)
+            click.echo("-" * 91)
             for idx, r in enumerate(resp.results):
                 status_str = "✓ PASS" if r.passed else f"✗ FAIL {r.error or ''}".rstrip()
                 q_id = f"eval_{idx + 1:02d}"
@@ -672,10 +685,10 @@ def run_eval(
                     f"{q_id:<10} {format_metric(r.faithfulness):<15} "
                     f"{format_metric(r.context_precision):<15} "
                     f"{format_metric(r.answer_relevance):<15} "
-                    f"{format_metric(r.answer_correctness):<15} {status_str:<10}"
+                    f"{format_metric(r.answer_correctness):<15} {answer_origin(r):<10} {status_str:<10}"
                 )
 
-            click.echo("=" * 80)
+            click.echo("=" * 91)
             click.echo(f"Total Evaluated Queries: {resp.total_queries}")
             click.echo(f"Failed (not judged):     {resp.failed_queries}")
             click.echo(f"Mean Faithfulness:       {format_metric(resp.mean_faithfulness)}")
@@ -687,6 +700,8 @@ def run_eval(
             click.echo(f"Tokens: {tokens}")
             for line in tokens_per_model:
                 click.echo(f"  {line}")
+            if (replay := replay_summary(resp)) is not None:
+                click.echo(f"Answers: {replay}")
 
             if resp.completion != EvalCompletion.COMPLETE:
                 click.echo(
@@ -709,7 +724,7 @@ def run_eval(
         eval_recording = EvalRecording(recording)
     except ValueError as e:
         raise click.ClickException(str(e)) from e
-    click.echo(f"Eval Recording: {recording} ({len(eval_recording)} recorded Jev calls)\n")
+    click.echo(f"Eval Recording: {recording} ({len(eval_recording)} recorded calls)\n")
     try:
         resp = asyncio.run(_run())
     finally:
@@ -726,7 +741,9 @@ def run_eval(
 def measure_baseline(reports: tuple[str, ...], baseline: str) -> None:
     """Set baseline means and tolerance from repeated `eval --output` reports.
 
-    Run the Live Tier three times on unchanged code, then pass the three reports here.
+    Run the Live Tier three times on unchanged code, each time with its own new --recording
+    file, then pass the three reports here. Runs that share a recording replay the same
+    answers and measure no variance, so they are refused.
     Also records known_good: the Gold Set ids that cleared min_query_floor in every run.
     """
     from datetime import UTC, datetime

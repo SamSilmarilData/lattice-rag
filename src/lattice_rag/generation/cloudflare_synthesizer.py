@@ -15,6 +15,7 @@ from lattice_rag.generation.provider_call import (
     describe_failure,
     read_openai_usage,
     read_rate_limit,
+    read_text,
     timed_chunks,
 )
 from lattice_rag.generation.resilient_synthesizer import ProviderOutcome
@@ -35,7 +36,7 @@ def _error_message(body: bytes) -> str:
 
 
 def _record(outcome: ProviderOutcome | None, body: dict[str, Any]) -> None:
-    """Record the finish reason and usage of an answer, or of one stream event."""
+    """Record what an answer, or one stream event, says about itself."""
     if outcome is None:
         return
     choices = body.get("choices") or [{}]
@@ -43,6 +44,8 @@ def _record(outcome: ProviderOutcome | None, body: dict[str, Any]) -> None:
         finish_reason=choices[0].get("finish_reason"),
         usage=read_openai_usage(body.get("usage")),
         length_stop="length",
+        response_model=read_text(body, "model"),
+        system_fingerprint=read_text(body, "system_fingerprint"),
     )
 
 
@@ -78,6 +81,28 @@ class CloudflareSynthesizer:
         # The adapter applies its own timeouts
         self.client = client or httpx.AsyncClient(timeout=None)
 
+    def generation_request(
+        self,
+        query: str,
+        context_chunks: list[dict[str, Any]],
+        graph_context: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, Any]:
+        """Everything a call sends in its body, which holds no credentials."""
+        prompt = build_messages(query, context_chunks, graph_context)
+        return {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": prompt.system},
+                {"role": "user", "content": prompt.user},
+            ],
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "stream": stream,
+            "options": {"rejectIfBusy": True},
+        }
+
     def _request(
         self,
         query: str,
@@ -92,21 +117,13 @@ class CloudflareSynthesizer:
                 "Cloudflare synthesis unavailable: CLOUDFLARE_API_TOKEN and "
                 "CLOUDFLARE_ACCOUNT_ID are not configured"
             )
-        prompt = build_messages(query, context_chunks, graph_context)
         return self.client.build_request(
             "POST",
             f"{_API_BASE}/{self._account_id}/ai/v1/chat/completions",
             headers={"Authorization": f"Bearer {self._token}"},
-            json={
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": prompt.system},
-                    {"role": "user", "content": prompt.user},
-                ],
-                "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
-                "stream": stream,
-                "options": {"rejectIfBusy": True},
-            },
+            json=self.generation_request(
+                query, context_chunks, graph_context, max_tokens, stream=stream
+            ),
         )
 
     @staticmethod

@@ -211,7 +211,7 @@ lattice-rag hermetic --dataset eval_dataset.json
 # Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and the first pool member's key)
 lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output run.json
 
-# Re-measure the baseline and tolerance from three Live Tier reports
+# Re-measure the baseline and tolerance from three Live Tier reports, each run with its own new --recording file
 lattice-rag measure-baseline run1.json run2.json run3.json
 ```
 

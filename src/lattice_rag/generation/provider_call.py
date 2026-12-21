@@ -74,6 +74,12 @@ def read_count(source: Any, name: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
+def read_text(source: Any, name: str) -> str | None:
+    """A non-empty string field of an SDK object or JSON object; ``None`` when absent."""
+    value = _field(source, name)
+    return value if isinstance(value, str) and value else None
+
+
 def read_openai_usage(usage: Any) -> TokenUsage | None:
     """Token usage in the OpenAI shape (Groq and Cloudflare); ``None`` when it holds none."""
     tokens = TokenUsage(
