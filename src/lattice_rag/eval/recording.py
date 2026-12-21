@@ -53,7 +53,7 @@ EVERY_KIND = frozenset(RecordKind)
 
 
 class UnresolvedRequestError(RuntimeError):
-    """A request is not recorded and may not be made, or follows one of its query that was."""
+    """A request is not recorded and may not be made, or its query already needed one like that."""
 
     def __init__(self, kind: RecordKind) -> None:
         super().__init__(f"{kind} request is not in the Eval Recording and may not be made")

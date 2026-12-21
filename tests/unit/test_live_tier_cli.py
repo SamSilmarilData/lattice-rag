@@ -1231,6 +1231,16 @@ async def test_harness_without_a_recording_still_needs_the_jev_key(offline_servi
         await cli._build_harness()
 
 
+def test_a_run_never_allows_a_kind_whose_key_is_missing(mocked_live_eval, recorded, monkeypatch):
+    """Without a client, an allowed kind would fall back instead of being unresolved."""
+    _without_keys(monkeypatch, "TYPESAFE_API_KEY")
+    _script_runs(mocked_live_eval, _report())
+
+    assert CliRunner().invoke(cli.main, ["eval"]).exit_code == 0
+    recording = cli._build_harness.call_args.kwargs["recording"]
+    assert recording.may_call == {RecordKind.GENERATION}
+
+
 async def test_harness_replays_a_recording_without_any_key(monkeypatch, tmp_path: Path):
     """The real router, guardrail and adapters: none may ask for a key to be built."""
     from lattice_rag.eval.recording import EvalRecording
@@ -1264,10 +1274,41 @@ def test_a_baseline_that_is_not_json_is_not_a_failed_gate(mocked_live_eval, tmp_
     assert "broken.json" in result.output
 
 
-@pytest.mark.parametrize("output", ["no-such-folder/run.json", "."])
-def test_a_report_that_could_not_be_written_is_refused_before_the_run(mocked_live_eval, output):
+@pytest.mark.parametrize(
+    "output", ["no-such-folder/run.json", ".", "read-only/run.json", "read-only.json"]
+)
+def test_a_report_that_could_not_be_written_is_refused_before_the_run(
+    mocked_live_eval, tmp_path: Path, output
+):
+    (tmp_path / "read-only").mkdir(mode=0o500)
+    (tmp_path / "read-only.json").touch(mode=0o400)
+
     result = CliRunner().invoke(cli.main, ["eval", "--output", output])
 
     assert result.exit_code == 2
     assert "--output" in result.output
     mocked_live_eval.run_evaluation.assert_not_called()
+
+
+def test_a_folder_as_baseline_is_a_usage_error(mocked_live_eval):
+    assert CliRunner().invoke(cli.main, ["eval", "--baseline", "."]).exit_code == 2
+
+
+@pytest.mark.parametrize("completion", [c for c in EvalCompletion if c != EvalCompletion.COMPLETE])
+def test_measure_baseline_refuses_an_incomplete_report(tmp_path: Path, completion):
+    """Its means and Known-Good Queries would cover only the queries it reached."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_BASELINE))
+    runs = [
+        _run_with_results(tmp_path, f"r{i}.json", [_scored("a", v)])
+        for i, v in ((1, 0.8), (2, 0.9))
+    ]
+    partial = msgspec.json.decode(Path(runs[1]).read_bytes(), type=EvalRunResponse)
+    partial = msgspec.structs.replace(partial, completion=completion, not_reached=["b"])
+    Path(runs[1]).write_bytes(msgspec.json.encode(partial))
+
+    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
+
+    assert result.exit_code == 1
+    assert "Report 2 is incomplete" in result.output
+    assert json.loads(baseline.read_text()) == _BASELINE
