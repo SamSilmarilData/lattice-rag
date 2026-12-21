@@ -65,9 +65,19 @@ class ProviderOutcome:
     # In the provider's own words: ``stop``, ``length``, ``MAX_TOKENS``
     finish_reason: str | None = None
     rate_limit: RateLimit | None = None
+    # The model the response names, which can be more exact than the one requested
+    response_model: str | None = None
+    # The provider's backend configuration, when it sends one (Groq)
+    system_fingerprint: str | None = None
 
     def record(
-        self, *, finish_reason: str | None, usage: TokenUsage | None, length_stop: str
+        self,
+        *,
+        finish_reason: str | None,
+        usage: TokenUsage | None,
+        length_stop: str,
+        response_model: str | None = None,
+        system_fingerprint: str | None = None,
     ) -> None:
         """Record an answer or one stream chunk; a chunk that leaves a fact out keeps the last.
 
@@ -77,6 +87,8 @@ class ProviderOutcome:
             self.finish_reason = finish_reason
             self.truncated = self.truncated or finish_reason == length_stop
         self.usage = usage or self.usage
+        self.response_model = response_model or self.response_model
+        self.system_fingerprint = system_fingerprint or self.system_fingerprint
 
 
 @dataclass
@@ -100,7 +112,8 @@ class PoolMember:
     """One Model Pool member: a provider, a model, and the adapter that calls it.
 
     ``client`` has the provider adapter shape: async ``synthesize(...)`` and async-generator
-    ``stream(...)``, both taking ``max_tokens`` and ``outcome`` keywords.
+    ``stream(...)``, both taking ``max_tokens`` and ``outcome`` keywords. The adapters also
+    offer ``generation_request(...)``: what a call sends, which an Eval Recording keys on.
     """
 
     provider: GenerationProvider

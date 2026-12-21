@@ -599,7 +599,7 @@ async def test_correct_refusal_on_unanswerable_passes_without_answer_relevance(t
     assert resp.passed_gate is True
     report = runner.format_markdown_report(resp)
     row = next(line for line in report.splitlines() if "unknowable" in line)
-    assert row.split("|")[4].strip() == "n/a"  # the Relevance column
+    assert row.split("|")[5].strip() == "n/a"  # the Relevance column
 
 
 # --- Known-Good Queries: the gate fails on new failures, not on every hard query --------

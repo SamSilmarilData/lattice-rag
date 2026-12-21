@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import tempfile
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from itertools import accumulate
 from pathlib import Path
 from typing import Any, cast
@@ -69,11 +69,14 @@ class EvalRunner:
         degraded_retry_delay: float = 5.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         pinned: PinnedModel | None = None,
+        recorded_answers: Collection[str] = (),
     ) -> None:
         """Initialize EvalRunner with orchestrator, Jev evaluator, and optional support services.
 
         ``pinned`` is the Pinned Eval Model the orchestrator's one-member pool wraps
         (``lattice-rag eval``); ``None`` keeps the production pool (Eval Jobs).
+        ``recorded_answers`` are the Gold Set ids an Eval Recording holds an answer for: they
+        may need no request, so they never stop a pinned run as short of requests.
         """
         self.orchestrator = orchestrator
         self.evaluator = evaluator
@@ -82,6 +85,7 @@ class EvalRunner:
         self.degraded_retry_delay = degraded_retry_delay
         self._sleep = sleep
         self.pinned = pinned
+        self.recorded_answers = frozenset(recorded_answers)
 
     async def run_evaluation(
         self,
@@ -148,8 +152,12 @@ class EvalRunner:
             effective_concurrency = 1 if sequential else max_concurrency
             semaphore = asyncio.Semaphore(effective_concurrency)
 
-            # Generation calls the queries from each index on need at least: chitchat none
-            needed_from_end = accumulate(q.slice != "chitchat" for q in reversed(queries_data))
+            # Generation calls the queries from each index on need at least: none for chitchat
+            # or a recorded answer
+            needed_from_end = accumulate(
+                q.slice != "chitchat" and q.id not in self.recorded_answers
+                for q in reversed(queries_data)
+            )
             calls_left = list(needed_from_end)[::-1]
             degraded_in_a_row = 0
 
@@ -170,10 +178,14 @@ class EvalRunner:
                     if watch.stopped:
                         return None
                     degraded = result.error == EvalQueryError.PROVIDER_DEGRADED
-                    degraded_in_a_row = degraded_in_a_row + 1 if degraded else 0
+                    # A replayed answer says nothing about the provider, so it leaves the count
+                    if not watch.replayed:
+                        degraded_in_a_row = degraded_in_a_row + 1 if degraded else 0
                     if degraded_in_a_row >= PROVIDER_DOWN_AFTER:
                         pinned.stop(EvalCompletion.PROVIDER_DOWN)
-                    return result
+                    return msgspec.structs.replace(
+                        result, replayed=watch.replayed, saved_usage=watch.saved
+                    )
 
             async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult:
                 query = item.query
@@ -342,14 +354,14 @@ class EvalRunner:
             "",
             "## Query Breakdown",
             "",
-            "| Query | Model | Faithfulness | Precision | Relevance | Correctness | Tokens | Passed |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Query | Model | Answer | Faithfulness | Precision | Relevance | Correctness | Tokens | Passed |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
         for res in report.results:
             q_short = (res.query[:50] + "...") if len(res.query) > 50 else res.query
             status = "✅" if res.passed else f"❌ {res.error or ''}".rstrip()
             lines.append(
-                f"| {q_short} | {answered_by(res.provider, res.model) or '-'} "
+                f"| {q_short} | {answered_by(res.provider, res.model) or '-'} | {answer_origin(res)} "
                 f"| {_fmt(res.faithfulness, 3)} | {_fmt(res.context_precision, 3)} "
                 f"| {_fmt(res.answer_relevance, 3)} | {_fmt(res.answer_correctness, 3)} "
                 f"| {_format_total(total_usage(res.usage_by_model), '-')} | {status} |"
@@ -443,7 +455,8 @@ def _apply_gate(
         **_graph_recall(queries, results),
         answers_by_model=model_mix(results),
         usage_by_model=usage_by_model,
-        total_usage=total_usage(usage_by_model),
+        total_usage=total_usage(usage_by_model) or _nothing_spent(results),
+        saved_usage=saved_usage(results),
         floor_rule=floor_rule,
         floor_failures=floor_failures,
         known_weak=known_weak,
@@ -528,6 +541,38 @@ def model_mix(results: list[EvalQueryResult]) -> dict[str, int]:
     return dict(counts.most_common())
 
 
+def saved_usage(results: list[EvalQueryResult]) -> TokenUsage | None:
+    """The tokens replayed answers cost when recorded; ``None`` when nothing was replayed or
+    no replayed answer had reported usage."""
+    saved = [r.saved_usage for r in results if r.saved_usage is not None]
+    return sum(saved, TokenUsage()) if saved else None
+
+
+def _nothing_spent(results: list[EvalQueryResult]) -> TokenUsage | None:
+    """Zero tokens when every query was replayed or needed no model (chitchat); ``None``, for
+    unknown, when a call may have been made that reported no usage."""
+    if any(r.replayed for r in results) and all(
+        r.replayed or (r.error is None and r.model is None) for r in results
+    ):
+        return TokenUsage(prompt=0, completion=0, total=0)
+    return None
+
+
+def replay_summary(report: EvalRunResponse) -> str | None:
+    """How many answers were replayed and the tokens that saved; ``None`` when the run
+    answered nothing through an Eval Recording."""
+    replayed = [r.replayed for r in report.results if r.replayed is not None]
+    if not replayed:
+        return None
+    saved = _format_total(report.saved_usage, "n/a" if any(replayed) else "0")
+    return f"{sum(replayed)} replayed, {len(replayed) - sum(replayed)} fresh; tokens saved: {saved}"
+
+
+def answer_origin(result: EvalQueryResult) -> str:
+    """``replayed`` or ``fresh``; ``-`` when no answer came through an Eval Recording."""
+    return "-" if result.replayed is None else "replayed" if result.replayed else "fresh"
+
+
 def _pinned_lines(report: EvalRunResponse) -> list[str]:
     if report.pinned_model is None:
         return []
@@ -564,7 +609,9 @@ def token_summary(report: EvalRunResponse) -> tuple[str, list[str]]:
     timeout) is not noted, so the total can be slightly low.
     """
     unreported = sum(
-        r.model is not None and answered_by(r.provider, r.model) not in r.usage_by_model
+        not r.replayed
+        and r.model is not None
+        and answered_by(r.provider, r.model) not in r.usage_by_model
         for r in report.results
     )
     note = f" ({_plural(unreported, 'answer')} reported no usage)" if unreported else ""
@@ -581,7 +628,10 @@ def token_summary(report: EvalRunResponse) -> tuple[str, list[str]]:
 
 def _token_lines(report: EvalRunResponse) -> list[str]:
     total, per_model = token_summary(report)
-    return [f"- **Tokens**: {total}", *(f"  - {line}" for line in per_model)]
+    lines = [f"- **Tokens**: {total}", *(f"  - {line}" for line in per_model)]
+    if (replay := replay_summary(report)) is not None:
+        lines.append(f"- **Answers**: {replay}")
+    return lines
 
 
 def _plural(n: int, noun: str, plural: str | None = None) -> str:

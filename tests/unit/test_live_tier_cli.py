@@ -482,7 +482,7 @@ def test_eval_replays_the_working_recording_by_default(mocked_live_eval, tmp_pat
     recording = cli._build_harness.call_args.kwargs["recording"]
     assert isinstance(recording, EvalRecording)
     assert recording.path == Path(cli.DEFAULT_EVAL_RECORDING)
-    assert "Eval Recording: eval_recording.jsonl (0 recorded Jev calls)" in result.output
+    assert "Eval Recording: eval_recording.jsonl (0 recorded calls)" in result.output
 
 
 def test_eval_judges_through_the_recording_and_closes_the_judge(monkeypatch, mocked_live_eval):
@@ -784,6 +784,48 @@ async def test_harness_routes_and_guards_through_the_recording(
     # Closing one caller's client must not close another's
     wrapped = [c._client for c in (route_client, *made, judge_client)]
     assert len({id(c) for c in wrapped}) == len(wrapped)
+
+
+async def test_harness_replays_the_pinned_models_answers_from_the_recording(
+    offline_services, monkeypatch, tmp_path: Path
+):
+    """Same request, same recording: the second is replayed, through the orchestrator's own
+    synthesizer. The pinned model stays what the runner watches."""
+    from lattice_rag.eval.recording import EvalRecording
+
+    _no_pinned_pace(monkeypatch)
+    recording = EvalRecording(tmp_path / "r.jsonl")
+    h = await cli._build_harness(
+        pinned=ModelSpec(GenerationProvider.GEMINI, "g"), recording=recording
+    )
+    adapter = h["pinned"].client
+    adapter.generation_request = lambda query, *_, **__: {"model": "g", "contents": query}
+    adapter.synthesize = AsyncMock(return_value="An answer.")
+
+    synthesizer = h["orchestrator"].synthesizer
+    answers = [await synthesizer.synthesize(q, []) for q in ("a", "a", "b")]
+    recording.close()
+
+    assert [a.answer for a in answers] == ["An answer."] * 3
+    assert adapter.synthesize.await_count == 2
+    assert [m.label for m in h["orchestrator"].pool] == ["gemini:g"]
+
+
+def test_eval_prints_what_was_replayed_and_the_tokens_saved(mocked_live_eval):
+    saved = TokenUsage(prompt=100, completion=20, total=120)
+    results = [
+        EvalQueryResult(query="a", passed=True, replayed=True, saved_usage=saved),
+        EvalQueryResult(query="b", passed=True, replayed=False),
+    ]
+    mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
+        _report(), results=results, saved_usage=saved
+    )
+
+    output = CliRunner().invoke(cli.main, ["eval"]).output
+
+    assert "Answers: 1 replayed, 1 fresh; tokens saved: 120" in output
+    rows = [line for line in output.splitlines() if line.startswith("eval_0")]
+    assert ["replayed" in rows[0], "fresh" in rows[1]] == [True, True]
 
 
 async def test_harness_without_a_recording_keeps_its_own_clients(offline_services):
