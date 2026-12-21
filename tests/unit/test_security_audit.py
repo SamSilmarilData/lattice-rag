@@ -159,10 +159,12 @@ def test_log_filter_redaction_comprehensive():
         assert prefix not in record.msg or prefix in ["[REDACTED]"]
 
 
-def test_git_tracked_files_zero_secrets():
-    """Verify no live API keys or credentials are committed into tracked git files."""
+def test_no_file_git_would_commit_holds_a_secret():
+    """Tracked files and new ones git does not ignore, so a secret shows before its commit."""
     try:
-        tracked_files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+        files = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"], text=True
+        ).splitlines()
     except Exception as e:
         pytest.skip(f"Git command failed: {e}")
 
@@ -173,7 +175,7 @@ def test_git_tracked_files_zero_secrets():
         re.compile(r"sk-[a-zA-Z0-9]{32,}"),
     ]
 
-    for file_path in tracked_files:
+    for file_path in files:
         p = Path(file_path)
         if not p.is_file() or p.name in [".gitignore", ".dockerignore"]:
             continue
@@ -192,5 +194,5 @@ def test_git_tracked_files_zero_secrets():
                 if not any(x in m for x in ["example", "abc1234", "dummy", "fake", "placeholder"])
             ]
             assert len(real_matches) == 0, (
-                f"Potential real credential found in tracked file {file_path}: {real_matches}"
+                f"Potential real credential found in {file_path}: {real_matches}"
             )

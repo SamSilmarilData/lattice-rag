@@ -48,7 +48,7 @@ Read it as in **Read an issue** above.
 "Close out" means all of these, in order:
 
 1. Review every commit made after the last review, review fixes included.
-2. Wait for the PR's CI to pass, then merge with `gh pr merge <number> --merge`. If a check fails, stop and report it. Merge earlier only when the maintainer says so, and record that in the closing comment.
+2. Wait until `gh pr checks <number>` lists the required checks, all passing, for the PR's head commit. Right after a push, `--watch` can exit 0 with "no checks reported", which is not a pass. Then merge with `gh pr merge <number> --merge --match-head-commit <sha>`. If a check fails, stop and report it. Merge earlier only when the maintainer says so, and record that in the closing comment.
 3. Do the ticket's post-merge steps.
 4. Comment on the ticket with the PR, the merge commit, and any acceptance criterion that was not met. `Closes #<number>` in the PR body closes the ticket itself.
 5. Name the open issues whose plan this changes, and ask before editing them.
