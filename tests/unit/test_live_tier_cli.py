@@ -1003,7 +1003,11 @@ def test_only_mode_makes_no_call_although_the_keys_are_set(mocked_live_eval, rec
     assert allowed == [frozenset()]
 
 
-def test_only_mode_lists_what_is_missing_and_exits_incomplete(mocked_live_eval, recorded):
+@pytest.mark.parametrize("absent", [(), _KEYS], ids=["with keys", "without keys"])
+def test_only_mode_lists_what_is_missing_and_exits_incomplete(
+    mocked_live_eval, recorded, monkeypatch, absent
+):
+    _without_keys(monkeypatch, *absent)
     _script_runs(
         mocked_live_eval, _unresolved_report(("q1", "noul"), ("q2", "judgment"), ("q3", "noul"))
     )
@@ -1074,10 +1078,25 @@ def test_auto_refuses_before_any_call_when_a_missing_request_needs_an_absent_key
     assert allowed == [frozenset()]
 
 
+def test_auto_refuses_when_only_some_missing_requests_need_the_absent_key(
+    mocked_live_eval, recorded, monkeypatch
+):
+    """The missing judgment could be paid for, but not the missing answer."""
+    _without_keys(monkeypatch, "GROQ_API_KEY")
+    missing = _unresolved_report(("q1", "judgment"), ("q2", "generation"))
+    allowed = _script_runs(mocked_live_eval, missing)
+
+    assert CliRunner().invoke(cli.main, ["eval"]).exit_code == 2
+    assert allowed == [frozenset()]
+
+
 def test_auto_with_every_key_runs_once(mocked_live_eval, recorded):
     allowed = _script_runs(mocked_live_eval, _report())
 
-    assert CliRunner().invoke(cli.main, ["eval"]).exit_code == 0
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert result.exit_code == 0
+    assert "resume it with" not in result.output  # the same command resumes it
     assert allowed == [frozenset(RecordKind)]
 
 
@@ -1095,6 +1114,7 @@ def test_refresh_writes_a_new_recording_and_leaves_the_old_one(
     assert fresh != Path(cli.DEFAULT_EVAL_RECORDING)
     assert fresh.name.startswith("eval_recording-") and fresh.suffix == ".jsonl"  # gitignored
     assert f"--recording {fresh}" in result.output  # how to resume it
+    assert f"Eval Recording: {fresh} (0 recorded calls)" in result.output
     assert allowed == [frozenset(RecordKind)]
 
 
@@ -1132,6 +1152,7 @@ def test_two_refreshes_in_one_second_write_two_recordings(tmp_path: Path):
     for _ in range(3):
         path = new_recording_path(old, now)
         path.write_text("")
+        assert path.parent == tmp_path
         names.append(path.name)
 
     assert names == [
@@ -1184,6 +1205,32 @@ def test_a_gold_set_that_cannot_be_used_is_not_a_failed_gate(
     assert "gold.json" in result.output
 
 
+def test_an_existing_gold_set_that_is_invalid_is_refused(mocked_live_eval, tmp_path: Path):
+    from lattice_rag.eval.gold_set import GoldSetError
+
+    (tmp_path / "gold.json").write_text("{}")
+    mocked_live_eval.run_evaluation.side_effect = GoldSetError("bad gold.json")
+
+    assert CliRunner().invoke(cli.main, ["eval", "--dataset", "gold.json"]).exit_code == 2
+
+
+def test_another_missing_file_is_a_crash_and_not_a_refusal(mocked_live_eval, tmp_path: Path):
+    """For example a local model's: blaming the Gold Set would mislead."""
+    (tmp_path / "gold.json").write_text("{}")
+    mocked_live_eval.run_evaluation.side_effect = FileNotFoundError("model.onnx")
+
+    result = CliRunner().invoke(cli.main, ["eval", "--dataset", "gold.json"])
+
+    assert isinstance(result.exception, FileNotFoundError)
+
+
+async def test_harness_without_a_recording_still_needs_the_jev_key(offline_services, monkeypatch):
+    _without_keys(monkeypatch, "TYPESAFE_API_KEY")
+
+    with pytest.raises(SystemExit, match="TYPESAFE_API_KEY"):
+        await cli._build_harness()
+
+
 async def test_harness_replays_a_recording_without_any_key(monkeypatch, tmp_path: Path):
     """The real router, guardrail and adapters: none may ask for a key to be built."""
     from lattice_rag.eval.recording import EvalRecording
@@ -1206,3 +1253,21 @@ async def test_harness_replays_a_recording_without_any_key(monkeypatch, tmp_path
     await judge.aclose()
     assert (await h["router"].route_query("What is LatticeDB?")).verified is False
     await cli._close_harness(h)
+
+
+def test_a_baseline_that_is_not_json_is_not_a_failed_gate(mocked_live_eval, tmp_path: Path):
+    (tmp_path / "broken.json").write_text("{oops")
+
+    result = CliRunner().invoke(cli.main, ["eval", "--baseline", "broken.json"])
+
+    assert result.exit_code == 2
+    assert "broken.json" in result.output
+
+
+@pytest.mark.parametrize("output", ["no-such-folder/run.json", "."])
+def test_a_report_that_could_not_be_written_is_refused_before_the_run(mocked_live_eval, output):
+    result = CliRunner().invoke(cli.main, ["eval", "--output", output])
+
+    assert result.exit_code == 2
+    assert "--output" in result.output
+    mocked_live_eval.run_evaluation.assert_not_called()

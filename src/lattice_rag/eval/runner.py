@@ -30,7 +30,7 @@ from lattice_rag.eval.gate import (
     metrics_for_slice,
 )
 from lattice_rag.eval.gate import format_metric as _fmt
-from lattice_rag.eval.gold_set import GoldQuery, load_gold_set
+from lattice_rag.eval.gold_set import GoldQuery, GoldSetError, load_gold_set
 from lattice_rag.eval.pinned_model import PinnedModel, QueryWatch
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.orchestration.graph import RAGOrchestrator
@@ -110,7 +110,7 @@ class EvalRunner:
         corpus_data = gold_set.corpus
 
         if not queries_data:
-            raise ValueError(f"No queries found in dataset: {ds_file}")
+            raise GoldSetError(f"No queries found in dataset: {ds_file}")
 
         if limit is not None and limit > 0:
             queries_data = queries_data[:limit]

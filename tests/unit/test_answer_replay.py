@@ -795,12 +795,20 @@ async def test_a_missing_decision_never_leads_to_a_call_of_an_allowed_kind(path,
     assert _unresolved(report) == [("q1", "route"), ("q2", "route")]
 
 
-async def test_reading_a_recording_that_may_not_grow_leaves_its_torn_last_line(path, files):
+@pytest.mark.parametrize("tail", [b'{"key": "v1:', b""], ids=["torn entry", "no newline"])
+async def test_reading_a_recording_that_may_not_grow_leaves_its_last_line(path, files, tail):
     await Run(path, "first").evaluate(files(1))
-    torn = path.read_bytes() + b'{"key": "v1:'
+    torn = path.read_bytes() + tail if tail else path.read_bytes().rstrip(b"\n")
     path.write_bytes(torn)
 
     report = await Run(path, "second", may_call=NOTHING).evaluate(files(1))
 
     assert report.completion == "complete"
     assert path.read_bytes() == torn
+
+
+async def test_a_gold_set_without_queries_is_an_invalid_gold_set(path, files):
+    from lattice_rag.eval.gold_set import GoldSetError
+
+    with pytest.raises(GoldSetError, match="No queries"):
+        await Run(path, "first").evaluate(files(0))

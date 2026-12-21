@@ -234,7 +234,7 @@ def load_baseline(path: str | Path) -> Baseline:
         raise FileNotFoundError(f"Evaluation baseline not found at: {file}")
     try:
         baseline = msgspec.json.decode(file.read_bytes(), type=Baseline)
-    except msgspec.ValidationError as e:
+    except msgspec.DecodeError as e:
         raise BaselineError(f"Invalid baseline {file}: {e}") from e
     unknown = sorted(set(baseline.metrics) - set(METRICS))
     if unknown:

@@ -650,6 +650,10 @@ def run_eval(
     except (BaselineError, FileNotFoundError) as e:
         raise click.UsageError(str(e)) from e
 
+    # Before the run, which may pay for calls, and not after it
+    if output and (Path(output).is_dir() or not Path(output).parent.is_dir()):
+        raise click.UsageError(f"--output {output} is not a file in an existing folder.")
+
     keys = load_config(require_typesafe=False)
     no_jev = [] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"]
     no_model = keys.missing_credentials(pinned.provider)
@@ -667,10 +671,9 @@ def run_eval(
         if no_jev or no_model:
             raise refuse(no_jev + no_model, "--replay refresh asks for everything again")
         recording_path = new_recording_path(recording_path, datetime.now(UTC))
-    # A kind without its key is never called: what is missing of it is unresolved
     may_call = frozenset[RecordKind]() if replay == "only" else EVERY_KIND
-    if no_jev:
-        may_call &= {RecordKind.GENERATION}
+    # `auto` can go on to call Jev without the pinned model's key (never the other way
+    # round): an answer that turns out to be missing after all is then unresolved
     if no_model:
         may_call -= {RecordKind.GENERATION}
     try:
@@ -767,8 +770,8 @@ def run_eval(
             click.echo(f"Tokens: {tokens}")
             for line in tokens_per_model:
                 click.echo(f"  {line}")
-            if (replay := replay_summary(resp)) is not None:
-                click.echo(f"Answers: {replay}")
+            if (answers := replay_summary(resp)) is not None:
+                click.echo(f"Answers: {answers}")
 
             if resp.completion != EvalCompletion.COMPLETE:
                 click.echo(
