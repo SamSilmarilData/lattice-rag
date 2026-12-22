@@ -20,9 +20,10 @@ every threshold the gate applies, so the gate's rules are visible in one place:
                                                      # both Samples
   "sampled": {                                       # see SampledMeasurement
      "recording": {"file": str, "sha256": str},
+     "gold_set_version": str,
      "queries": {id: {metric: [float, float]}},      # one score per Sample
      "prompts": {kernel_class: {id: str}},           # Sample 0's generation request keys
-     "noise": {metric: float}, "tolerance_rule": str, "notes": str,
+     "noise": {metric: float}, "tolerance_rule": str,
      "route_accuracy_samples": [float, ...], "route_accuracy": float | null}}
 ```
 
@@ -112,6 +113,7 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     """What a version 3 baseline was measured from: two Samples of one Live Tier run."""
 
     recording: RecordingRef
+    gold_set_version: str
     # Gold Set id -> metric -> its score in each Sample, in order: as many scores as Samples
     queries: dict[str, dict[str, list[float]]]
     # Kernel Class -> Gold Set id -> Sample 0's generation request, by its Eval Recording key.
@@ -120,7 +122,6 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     # Metric -> standard deviation of one query's score between Samples
     noise: dict[str, float]
     tolerance_rule: str
-    notes: str = ""
     route_accuracy_samples: list[float] = []  # advisory: never part of the tolerance
     route_accuracy: float | None = None
 

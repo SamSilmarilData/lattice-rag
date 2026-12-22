@@ -28,6 +28,7 @@ from lattice_rag.eval.gate import (
     judged_scores,
     load_baseline,
 )
+from lattice_rag.eval.gold_set import GoldSet
 from lattice_rag.eval.recording import EvalRecording
 
 BASELINE_VERSION: Final = "3.0.0"
@@ -53,14 +54,18 @@ def read_reports(path: Path) -> list[EvalRunResponse]:
 
 
 def measure_baseline(
-    path: Path, reports: Sequence[EvalRunResponse], recording_path: Path, measured_at: str
+    path: Path,
+    reports: Sequence[EvalRunResponse],
+    recording_path: Path,
+    gold_set: GoldSet,
+    measured_at: str,
 ) -> Baseline:
     """Rewrite the baseline file at ``path`` as a version 3 one measured from ``reports``.
 
     The floor and the per-query pass thresholds are policy and stay as they are.
 
     Raises:
-        BaselineError: The reports are not two complete Samples of the whole Gold Set from the
+        BaselineError: The reports are not two complete Samples of all of ``gold_set`` from the
             baseline's model, or ``recording_path`` does not hold their answers. The file is
             left as it was.
     """
@@ -80,6 +85,11 @@ def measure_baseline(
     first, second = judged
     if {q: set(s) for q, s in first.items()} != {q: set(s) for q, s in second.items()}:
         raise BaselineError("The two Samples cover different queries or metrics.")
+    if set(first) != {q.id for q in gold_set.queries}:
+        raise BaselineError(
+            f"The Samples cover {len(first)} queries, which are not the {len(gold_set.queries)} of "
+            "the Gold Set. If the run used another --dataset, name it here too."
+        )
     prompts = [_prompts(report) for report in reports]
     recording = _recording_holding(recording_path, [k for p in prompts for k in p.values()])
 
@@ -96,6 +106,7 @@ def measure_baseline(
     accuracies = [r.route_accuracy for r in reports if r.route_accuracy is not None]
     sampled = SampledMeasurement(
         recording=recording,
+        gold_set_version=gold_set.version,
         queries=queries,
         prompts={kernel: prompts[0]},
         noise={m: round(sd, 4) for m, sd in noise.items()},
@@ -134,7 +145,7 @@ def add_kernel_class(
     """Add the prompt hashes of the Kernel Class ``reports`` ran on to a version 3 baseline.
 
     Scores, noise and tolerance stay as measured. The recording reference moves to
-    ``recording_path``, which must hold the answers of every class the baseline covers.
+    ``recording_path``, which must be the measured recording with only new entries added.
 
     Returns:
         The new baseline and the class added.
@@ -157,11 +168,15 @@ def add_kernel_class(
         raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
     if {r.query_id for r in report.results} != set(sampled.queries):
         raise BaselineError("This run covers different queries than the baseline.")
-    prompts = {**sampled.prompts, kernel: _prompts(report)}
-    needed = [key for keys in prompts.values() for key in keys.values()]
-    recording = _recording_holding(recording_path, needed)
+    prompts = _prompts(report)
+    recording = _recording_holding(recording_path, list(prompts.values()))
+    if not _continues(recording_path, sampled.recording.sha256):
+        raise BaselineError(
+            f"The Eval Recording {recording_path} does not start with the one the baseline was "
+            f"measured from ({sampled.recording.file}). Make the run on a copy of that file."
+        )
     data = json.loads(path.read_text(encoding="utf-8"))
-    data["sampled"]["prompts"] = prompts
+    data["sampled"]["prompts"][kernel] = prompts
     data["sampled"]["recording"] = msgspec.to_builtins(recording)
     return _write(path, data), kernel
 
@@ -196,6 +211,12 @@ def _refuse_unless_whole(report: EvalRunResponse) -> None:
         raise BaselineError(
             f"{name} is incomplete: no scores for {', '.join(failed) or 'any query'}. Run the "
             "same command again: failures are not recorded, so only those queries are redrawn."
+        )
+    unverified = [r.query_id or "" for r in report.results if r.unverified]
+    if unverified:
+        raise BaselineError(
+            f"{name} is incomplete: Jev could not decide the Route or Chunks of "
+            f"{', '.join(unverified)}. Run the same command again to ask it again."
         )
 
 
@@ -240,6 +261,17 @@ def _prompts(report: EvalRunResponse) -> dict[str, str]:
             "made without an Eval Recording, or before reports named them."
         )
     return {q: key for q, key in prompts.items() if key is not None}
+
+
+def _continues(path: Path, sha256: str) -> bool:
+    """Whether the first lines of ``path`` are exactly the file that hashed to ``sha256``."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for line in f:
+            digest.update(line)
+            if digest.hexdigest() == sha256:
+                return True
+    return False
 
 
 def _recording_holding(path: Path, keys: Sequence[str]) -> RecordingRef:

@@ -295,6 +295,8 @@ class EvalQueryResult(msgspec.Struct, rename="camel"):
     # The Eval Recording key of the generation request behind the answer: a hash of everything
     # sent and the Sample. None whenever ``replayed`` is
     generation_key: str | None = None
+    # An Unverified Answer: Jev could not route the query or check its Chunks
+    unverified: bool = False
 
 
 class Misroute(msgspec.Struct, rename="camel"):

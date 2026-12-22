@@ -342,8 +342,7 @@ def run_eval(
                 if samples > 1:
                     click.echo(f"\nSample {resp.sample}")
                 _print_results(resp, pinned.label)
-            capped = any(r.completion == EvalCompletion.TOKEN_CAP for r in reports)
-            if capped and budget.refused_call is not None:
+            if budget.refused_call is not None:
                 needed = budget.refused_call
                 # Another refresh would open a new, empty recording
                 how = "without --replay refresh and with" if replay == "refresh" else "with"

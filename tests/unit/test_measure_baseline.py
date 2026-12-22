@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from lattice_rag.api.dtos import (
 )
 from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.gate import BaselineError, load_baseline
+from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
 from lattice_rag.vocabulary import GenerationProvider
 from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, _calls, write_files
 
@@ -77,6 +79,7 @@ class Files:
         self.baseline = folder / "baseline.json"
         self.recording = folder / "recording.jsonl"
         self.report = folder / "run.json"
+        self.dataset = folder / "gold.json"
         self.write_baseline(version="2.0.0", metrics={"faithfulness": 0.5}, pinned_model=MODEL)
 
     def write_baseline(self, **fields: Any) -> None:
@@ -92,15 +95,41 @@ class Files:
         with self.recording.open("a") as f:
             f.writelines(json.dumps({**entry, "key": key}) + "\n" for key in keys if key)
 
-    def measure(self, *reports: EvalRunResponse, record: bool = True, add: bool = False) -> Result:
+    def write_gold_set(self, ids: list[str | None]) -> None:
+        passage = {"document_id": "d", "text": "Embedded."}
+        query = {
+            "slice": "factoid", "case": "direct", "expected_route": "hybrid",
+            "reference_answer": "A.", "gold_passages": [passage],
+        }  # fmt: skip
+        gold = {
+            "version": "3.0.0",
+            "domain": "t",
+            "corpus": [{"document_id": "d", "title": "D", "text": "Embedded."}],
+            "queries": [{**query, "id": q, "query": q} for q in ids],
+        }
+        self.dataset.write_text(json.dumps(gold))
+
+    def measure(
+        self,
+        *reports: EvalRunResponse,
+        record: bool = True,
+        add: bool = False,
+        gold: list[str | None] | None = None,
+    ) -> Result:
+        """Measure ``reports``; the Gold Set holds the first one's queries unless ``gold`` says."""
         self.recording.touch()
+        ids = [r.query_id for r in reports[0].results] if reports else []
+        self.write_gold_set(gold or ids or ["a"])
         if record:
             self.record(list(reports))
         self.report.write_bytes(msgspec.json.encode(list(reports)))
         args = [str(self.report), "--baseline", str(self.baseline)]
-        args += ["--recording", str(self.recording)]
+        args += ["--recording", str(self.recording), "--dataset", str(self.dataset)]
         args += ["--add-kernel-class"] if add else []
         return CliRunner().invoke(cli.main, ["measure-baseline", *args])
+
+
+pytestmark = pytest.mark.usefixtures("small_gold_sets")
 
 
 @pytest.fixture
@@ -129,14 +158,61 @@ def test_a_baseline_says_what_it_measured(files):
     assert measured.queries["a"] == {"faithfulness": [0.9, 0.7], "answer_correctness": [0.9, 0.9]}
     assert measured.noise == {"faithfulness": 0.0707, "answer_correctness": 0.0}
     assert measured.prompts == {"arm": {"a": "a/0", "b": "b/0", "c": "c/0", "d": "d/0"}}
+    assert measured.gold_set_version == "3.0.0"
     assert measured.recording.file == "recording.jsonl"
     assert measured.recording.sha256 == hashlib.sha256(files.recording.read_bytes()).hexdigest()
     assert measured.route_accuracy_samples == [0.9, 0.95]
     assert measured.route_accuracy == 0.925
     # Floors and pass thresholds are policy: kept
     written = json.loads(files.baseline.read_text())
+    assert "2 x the standard error" in measured.tolerance_rule
+    stamp = datetime.strptime(written["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    assert abs((datetime.now(UTC) - stamp).total_seconds()) < 60
     assert written["gate_thresholds"] == {**POLICY, "max_regression_delta": 0.09}
     assert written["total_queries"] == 4
+    assert "faithfulness         mean 0.7250  noise 0.0707" in done.output
+    assert "max_regression_delta -> 0.09" in done.output
+
+
+def test_a_tolerance_that_is_a_whole_hundredth_is_not_rounded_up(files):
+    """By hand: with three queries that each moved by d, two standard errors are exactly d.
+    In floating point 0.03 comes out a hair above it."""
+    done = files.measure(sample(0, *[(0.9, 0.9)] * 3), sample(1, *[(0.87, 0.9)] * 3))
+
+    assert done.exit_code == 0, done.output
+    baseline = load_baseline(files.baseline)
+    assert baseline.gate_thresholds.max_regression_delta == 0.03
+    assert baseline.metrics["faithfulness"] == 0.885
+
+
+def test_means_are_kept_to_four_places(files):
+    scores = [(0.9, 0.9), (0.8, 0.9), (0.8, 0.9)]
+
+    assert files.measure(sample(0, *scores), sample(1, *scores)).exit_code == 0
+
+    assert load_baseline(files.baseline).metrics["faithfulness"] == 0.8333
+
+
+@pytest.mark.parametrize(
+    ("accuracies", "kept", "mean"), [((0.9, None), [0.9], 0.9), ((None, None), [], None)]
+)
+def test_a_sample_without_route_accuracy_is_left_out_of_it(files, accuracies, kept, mean):
+    reports = [sample(k, *FIRST, route_accuracy=a) for k, a in enumerate(accuracies)]
+
+    assert files.measure(*reports).exit_code == 0
+
+    measured = load_baseline(files.baseline).sampled
+    assert measured is not None
+    assert (measured.route_accuracy_samples, measured.route_accuracy) == (kept, mean)
+
+
+def test_measuring_replaces_the_version_2_measurement(files):
+    old = {"runs": [], "means": {}, "stdev": {}, "tolerance": 0.03}
+    files.write_baseline(version="2.0.0", pinned_model=MODEL, measurement=old)
+
+    assert files.measure(*GOOD).exit_code == 0
+
+    assert "measurement" not in json.loads(files.baseline.read_text())
 
 
 def test_samples_without_noise_get_the_least_tolerance(files):
@@ -212,6 +288,12 @@ def _without_keys(report: EvalRunResponse) -> EvalRunResponse:
     return msgspec.structs.replace(report, results=bare)
 
 
+def _unverified(report: EvalRunResponse) -> EvalRunResponse:
+    unchecked = msgspec.structs.replace(report.results[1], unverified=True)
+    results = [report.results[0], unchecked, *report.results[2:]]
+    return msgspec.structs.replace(report, results=results)
+
+
 GOOD = sample(0, *FIRST), sample(1, *SECOND)
 OTHER = "groq:other"
 
@@ -222,9 +304,11 @@ OTHER = "groq:other"
         ([], "this report holds none"),
         (GOOD[:1], "this report holds 0"),
         ([GOOD[0], GOOD[0]], "this report holds 0, 0"),
+        ([GOOD[1], GOOD[0]], "this report holds 1, 0"),
         ([*GOOD, sample(2, *FIRST)], "this report holds 0, 1, 2"),
         ([GOOD[0], sample(1, *SECOND, partial=True)], "Sample 1 is partial"),
         ([_failed(GOOD[0]), GOOD[1]], "Sample 0 is incomplete: no scores for b (provider_deg"),
+        ([GOOD[0], _unverified(GOOD[1])], "Sample 1 is incomplete: Jev could not decide"),
         ([sample(0), sample(1)], "no scores for any query"),
         ([GOOD[0], sample(1, *SECOND[:3])], "different queries or metrics"),
         ([GOOD[0], sample(1, *SECOND[:3], (None, 0.9))], "different queries or metrics"),
@@ -284,6 +368,48 @@ def test_a_file_that_is_no_report_is_refused(files, content):
     assert "is not an `eval --output` report" in done.output
 
 
+def test_measuring_refuses_a_baseline_with_a_malformed_pinned_model(files):
+    files.write_baseline(version="2.0.0", pinned_model="nonsense")
+
+    done = files.measure(*GOOD)
+
+    assert done.exit_code == 1
+    assert "Invalid pinned_model in the baseline" in done.output
+
+
+def test_measuring_refuses_a_malformed_recording(files):
+    files.recording.write_text("{oops\n")
+
+    done = files.measure(*GOOD)
+
+    assert done.exit_code == 1
+    assert "malformed at line 1" in done.output
+
+
+def test_measuring_without_a_baseline_file_says_so(files):
+    files.baseline.unlink()
+
+    done = files.measure(*GOOD)
+
+    assert done.exit_code == 1
+    assert "Evaluation baseline not found" in done.output
+
+
+def test_a_folder_is_no_report(tmp_path):
+    assert CliRunner().invoke(cli.main, ["measure-baseline", str(tmp_path)]).exit_code == 2
+
+
+def test_the_working_recording_is_the_default(files, monkeypatch):
+    monkeypatch.chdir(files.recording.parent)
+    files.recording = Path(DEFAULT_EVAL_RECORDING)
+    files.measure(*GOOD)
+    args = ["--baseline", str(files.baseline), "--dataset", str(files.dataset)]
+
+    done = CliRunner().invoke(cli.main, ["measure-baseline", str(files.report), *args])
+
+    assert done.exit_code == 0, done.output
+
+
 # --- Kernel Classes ------------------------------------------------------------------------
 
 
@@ -309,7 +435,9 @@ def test_a_kernel_class_is_added_without_measuring_again(files):
     assert after["sampled"]["prompts"]["avx2"] == {
         "a": "a/0", "b": "b/0/avx2", "c": "c/0", "d": "d/0",
     }  # fmt: skip
+    assert "Kernel Class avx2 added" in done.output
     assert "1 differ from arm: b" in done.output
+    assert "differ from avx2" not in done.output
     digest = hashlib.sha256(files.recording.read_bytes()).hexdigest()
     assert after["sampled"]["recording"]["sha256"] == digest
     # Everything measured stays
@@ -339,14 +467,58 @@ def test_a_kernel_class_that_cannot_be_added_changes_nothing(files, report, why)
     assert files.baseline.read_text() == before
 
 
-def test_an_added_class_needs_a_recording_that_still_holds_the_other_classes(files):
+def test_an_added_class_needs_the_measured_recording_with_entries_added(files):
+    """Here a new recording answers the same Sample 0 requests, but Sample 1 is gone."""
     files.measure(*GOOD)
+    before = files.baseline.read_text()
     files.recording.unlink()
 
-    done = files.measure(_on_avx2(GOOD[0], "a", "b", "c", "d"), add=True)
+    done = files.measure(_on_avx2(GOOD[0]), add=True)
 
     assert done.exit_code == 1
-    assert "lacks 4 of the 8 answers" in done.output
+    assert "does not start with the one the baseline was measured from" in done.output
+    assert files.baseline.read_text() == before
+
+
+def test_an_added_class_needs_its_own_answers_recorded(files):
+    files.measure(*GOOD)
+
+    done = files.measure(_on_avx2(GOOD[0], "b"), add=True, record=False)
+
+    assert done.exit_code == 1
+    assert "lacks 1 of the 4 answers" in done.output
+
+
+def test_a_third_class_continues_the_second_ones_recording(files):
+    files.measure(*GOOD)
+    files.measure(_on_avx2(GOOD[0], "b"), add=True)
+    third = msgspec.structs.replace(_on_avx2(GOOD[0], "c"), kernel_class="avx512_vnni")
+
+    assert files.measure(third, add=True).exit_code == 0
+
+    measured = load_baseline(files.baseline).sampled
+    assert measured is not None
+    assert list(measured.prompts) == ["arm", "avx2", "avx512_vnni"]
+
+
+@pytest.mark.parametrize("gold", [["a", "b", "c", "d", "e"], ["a", "b", "c", "x"]])
+def test_measuring_refuses_samples_of_another_gold_set(files, gold):
+    before = files.baseline.read_text()
+
+    done = files.measure(*GOOD, gold=gold)
+
+    assert done.exit_code == 1
+    assert "cover 4 queries, which are not the" in done.output
+    assert files.baseline.read_text() == before
+
+
+def test_adding_a_class_from_an_empty_report_is_refused(files):
+    files.measure(*GOOD)
+
+    done = files.measure(add=True)
+
+    assert done.exit_code == 1
+    assert "added from Sample 0" in done.output
 
 
 def test_a_class_is_added_only_to_a_version_3_baseline(files):
@@ -359,7 +531,6 @@ def test_a_class_is_added_only_to_a_version_3_baseline(files):
 # --- From a recorded run to a gate ----------------------------------------------------------
 
 
-@pytest.mark.usefixtures("small_gold_sets")
 async def test_kernel_classes_share_the_answers_to_identical_requests(tmp_path, monkeypatch):
     """The second class pays only for the one prompt its CPU changes."""
     path = tmp_path / "recording.jsonl"
@@ -369,6 +540,7 @@ async def test_kernel_classes_share_the_answers_to_identical_requests(tmp_path, 
     drawn = await Run(path, "first").evaluate_samples((dataset, baseline), 2)
     report.write_bytes(msgspec.json.encode(drawn))
     args = [str(report), "--baseline", str(baseline), "--recording", str(path)]
+    args += ["--dataset", str(dataset)]
     done = CliRunner().invoke(cli.main, ["measure-baseline", *args])
     assert done.exit_code == 0, done.output
 

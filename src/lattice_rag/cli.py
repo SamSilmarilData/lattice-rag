@@ -428,12 +428,21 @@ main.add_command(run_eval)
     help="The Eval Recording the run used; the baseline names it and stores its hash",
 )
 @click.option(
+    "--dataset",
+    default="eval_dataset.json",
+    show_default=True,
+    type=click.Path(path_type=Path),
+    help="The Gold Set the run used; the Samples must cover all of it",
+)
+@click.option(
     "--add-kernel-class",
     "add_class",
     is_flag=True,
     help="Only add the prompt hashes of the CPU the run was made on; its Sample 0 is enough",
 )
-def measure_baseline(report: Path, baseline: Path, recording: Path, add_class: bool) -> None:
+def measure_baseline(
+    report: Path, baseline: Path, recording: Path, dataset: Path, add_class: bool
+) -> None:
     """Set the baseline from two Samples: `eval --samples 2 --output REPORT`.
 
     Writes a version 3 baseline: per-query scores, each metric's noise between the Samples, the
@@ -443,6 +452,7 @@ def measure_baseline(report: Path, baseline: Path, recording: Path, add_class: b
     from datetime import UTC, datetime
 
     from lattice_rag.eval.gate import BaselineError, format_metric
+    from lattice_rag.eval.gold_set import GoldSetError, load_gold_set
     from lattice_rag.eval.measurement import add_kernel_class, read_reports
     from lattice_rag.eval.measurement import measure_baseline as measure
 
@@ -452,8 +462,8 @@ def measure_baseline(report: Path, baseline: Path, recording: Path, add_class: b
             measured, kernel = add_kernel_class(baseline, reports, recording)
         else:
             stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            measured = measure(baseline, reports, recording, stamp)
-    except (BaselineError, FileNotFoundError) as e:
+            measured = measure(baseline, reports, recording, load_gold_set(dataset), stamp)
+    except (BaselineError, GoldSetError, FileNotFoundError) as e:
         raise click.ClickException(str(e)) from e
 
     sampled = measured.sampled

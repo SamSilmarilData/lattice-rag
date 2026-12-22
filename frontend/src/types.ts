@@ -151,6 +151,8 @@ export interface EvalQueryResult {
   savedUsage?: TokenUsage | null;
   // Eval Recording key of the generation request behind the answer; null whenever replayed is
   generationKey?: string | null;
+  // Unverified Answer: Jev could not route the query or check its Chunks
+  unverified?: boolean;
 }
 
 // A query whose chosen Route differs from its Expected Route

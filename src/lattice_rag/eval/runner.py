@@ -359,6 +359,7 @@ class EvalRunner:
                     model=model,
                     graph_recall=graph_recall,
                     usage_by_model=usage,
+                    unverified=pipeline_state.unverified,
                 )
             except Exception as e:
                 if watch is not None and watch.unresolved is not None:

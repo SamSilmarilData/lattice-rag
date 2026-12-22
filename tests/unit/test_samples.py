@@ -125,3 +125,23 @@ async def test_a_plan_names_the_sample_of_each_missing_request(path, tmp_path):
     )
     assert plan.approximate_for == ids
     assert plan.tokens == 2 * 120
+
+
+@pytest.mark.parametrize("kind", [RecordKind.ROUTE, RecordKind.NOUL])
+async def test_a_query_jev_could_not_decide_is_reported_as_unverified(path, tmp_path, kind):
+    run = Run(path, "first")
+    run.jev[kind].fail = RuntimeError("down")
+
+    [report] = await run.evaluate_samples(write_files(tmp_path, 1), 1)
+
+    assert [r.unverified for r in report.results] == [True]
+    [again] = await Run(path, "second").evaluate_samples(write_files(tmp_path, 1), 1)
+    assert [r.unverified for r in again.results] == [False]
+
+
+def test_the_sample_is_the_first_again_after_a_query():
+    from lattice_rag.eval.current_query import current_sample, working_on
+
+    with working_on("q1", 1):
+        assert current_sample() == 1
+    assert current_sample() == 0

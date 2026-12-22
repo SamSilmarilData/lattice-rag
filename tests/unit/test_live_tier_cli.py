@@ -112,6 +112,14 @@ def test_eval_draws_samples_and_writes_one_report_for_each(mocked_live_eval, tmp
     assert result.output.index("Sample 0") < result.output.index("Sample 1")
 
 
+def test_a_run_of_one_sample_does_not_number_it(mocked_live_eval):
+    assert "Sample 0" not in CliRunner().invoke(cli.main, ["eval"]).output
+
+
+def test_a_run_of_no_samples_is_a_usage_error(mocked_live_eval):
+    assert CliRunner().invoke(cli.main, ["eval", "--samples", "0"]).exit_code == 2
+
+
 @pytest.mark.parametrize("worse", [0, 1])
 @pytest.mark.parametrize(
     ("change", "code"),
@@ -135,7 +143,6 @@ def test_an_incomplete_sample_outweighs_a_failed_gate(mocked_live_eval):
 
 
 def test_a_keyless_run_names_the_sample_that_lacks_a_request(mocked_live_eval, monkeypatch):
-    """Sample 0 is recorded in full; only Sample 1 needs the key."""
     monkeypatch.setenv("GROQ_API_KEY", "")
     entry = {
         "key": "k", "kind": "route", "requested_model": "m", "response_model": "m",
@@ -148,11 +155,12 @@ def test_a_keyless_run_names_the_sample_that_lacks_a_request(mocked_live_eval, m
         not_reached=["eval_02"],
         unresolved=[UnresolvedRequest("eval_02", RecordKind.GENERATION)],
     )
-    mocked_live_eval.run_evaluation.side_effect = [_report(), missing]
+    mocked_live_eval.run_evaluation.side_effect = [missing, missing]
 
     result = CliRunner().invoke(cli.main, ["eval", "--samples", "2"])
 
     assert result.exit_code == 2
+    assert "sample 0" not in result.output
     assert "GROQ_API_KEY" in result.output
     assert "sample 1, unresolved generation: eval_02" in " ".join(result.output.split())
 
@@ -447,9 +455,10 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
 ):
     """Only the pinned model's answers count: another provider's or model's cannot replay."""
 
-    def answer(query_id: str, provider: str, model: str) -> str:
+    def answer(query_id: str, provider: str, model: str, sample: int = 0) -> str:
         entry = {
-            "key": query_id, "kind": "generation", "query_id": query_id, "provider": provider,
+            "key": f"{query_id}/{sample}", "kind": "generation", "query_id": query_id,
+            "provider": provider, "sample": sample,
             "requested_model": model, "response_model": None, "response": {"answer": "A."},
             "usage": {}, "time": "2026-12-22T00:00:00+00:00", "latency_ms": 1.0,
         }  # fmt: skip
@@ -457,6 +466,7 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
 
     (tmp_path / eval_command.DEFAULT_EVAL_RECORDING).write_text(
         answer("mine", "groq", "some-model")
+        + answer("mine", "groq", "some-model", 1)
         + answer("other-model", "groq", "another")
         + answer("other-provider", "gemini", "some-model")
     )
@@ -464,7 +474,7 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
     result = CliRunner().invoke(cli.main, ["eval"])
 
     assert result.exit_code == 0, result.output
-    assert mocked_live_eval.made_with["recorded_answers"] == {(0, "mine")}
+    assert mocked_live_eval.made_with["recorded_answers"] == {(0, "mine"), (1, "mine")}
 
 
 @pytest.fixture
@@ -1228,6 +1238,25 @@ def test_a_capped_run_exits_incomplete_and_says_how_to_go_on(
     assert advice in result.output
 
 
+def test_a_cap_reached_in_a_later_sample_says_how_to_go_on(mocked_live_eval):
+    async def run_evaluation(**_: object) -> EvalRunResponse:
+        budget = eval_command.build_harness.call_args.kwargs["budget"]
+        if not budget.spent:
+            budget.spent = 4500
+            return _report()
+        budget.refused_call = 900
+        return msgspec.structs.replace(
+            _report(), completion=EvalCompletion.TOKEN_CAP, not_reached=["q2"]
+        )
+
+    mocked_live_eval.run_evaluation = run_evaluation
+
+    result = CliRunner().invoke(cli.main, ["eval", "--samples", "2", "--token-cap", "5000"])
+
+    assert result.exit_code == 3
+    assert "To continue, run the same command with --recording" in result.output
+
+
 def test_a_capped_refresh_is_not_continued_with_another_refresh(mocked_live_eval, recorded):
     """Another refresh would open yet another empty recording and pay for everything again."""
 
@@ -1314,6 +1343,19 @@ def test_a_plan_that_could_not_cover_a_query_exits_incomplete(planned):
     planned.planning_report = msgspec.structs.replace(_report(), results=[failed], failed_queries=1)
 
     result = CliRunner().invoke(cli.main, ["eval", "--plan"])
+
+    assert result.exit_code == 3
+    assert "Could not be planned: hi (pipeline_error)" in result.output
+
+
+def test_a_plan_whose_last_sample_missed_a_query_exits_incomplete(planned):
+    failed = EvalQueryResult(
+        query="q", passed=False, query_id="hi", error=EvalQueryError.PIPELINE_ERROR
+    )
+    bad = msgspec.structs.replace(_report(), results=[failed], failed_queries=1)
+    planned.run_evaluation = AsyncMock(side_effect=[_report(), bad])
+
+    result = CliRunner().invoke(cli.main, ["eval", "--plan", "--samples", "2"])
 
     assert result.exit_code == 3
     assert "Could not be planned: hi (pipeline_error)" in result.output

@@ -179,6 +179,7 @@ interface EvalQueryResult {
   replayed: boolean | null;          // `lattice-rag eval` only: answer replayed from its Eval Recording (true) or generated (false)
   savedUsage: TokenUsage | null;     // What a replayed answer cost when recorded; not in usageByModel
   generationKey: string | null;      // Eval Recording key of the generation request behind the answer; null whenever replayed is
+  unverified: boolean;               // Unverified Answer: Jev could not route the query or check its Chunks
 }
 
 // Generation tokens as the provider reported them; null where it gave no number, never 0.
