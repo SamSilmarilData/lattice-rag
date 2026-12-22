@@ -1,7 +1,8 @@
 # Advisories the PR gate's pip-audit step accepts (#59). One advisory id per line; "#" starts a comment.
 #
-# Every entry is a pillow 12.x advisory fixed in pillow 13.0.0. fastembed 0.8 requires
-# pillow<13.0, so the fix waits for the fastembed upgrade in #60, which deletes these entries.
+# Every entry marked "remove in #60" is a pillow 12.x advisory fixed in pillow 13.0.0. fastembed
+# 0.8 requires pillow<13.0, so the fix waits for the fastembed upgrade in #60, which deletes them.
+# An entry marked "no fix released" also affects 13.0.0 and stays until pillow releases a fix.
 # List ids, never a whole package: a new pillow advisory must still fail the gate.
 GHSA-22hg-r758-rrw9  # pillow, CVE-2026-112390; blocked by fastembed 0.8, remove in #60
 GHSA-24rc-8hj2-v98c  # pillow, CVE-2026-96638; blocked by fastembed 0.8, remove in #60
@@ -45,3 +46,4 @@ GHSA-wqgw-9xfh-qf2g  # pillow, CVE-2026-128066; blocked by fastembed 0.8, remove
 GHSA-xcvg-w56q-r89m  # pillow, CVE-2026-128067; blocked by fastembed 0.8, remove in #60
 GHSA-xgh8-jp6q-p5x8  # pillow, CVE-2026-112901; blocked by fastembed 0.8, remove in #60
 GHSA-xvh5-g6gv-559v  # pillow, CVE-2026-112902; blocked by fastembed 0.8, remove in #60
+GHSA-rr9w-vmjp-9cg9  # pillow, CVE-2026-137940; no fix released (<=13.0.0). Needs ImageMath, which we never call
