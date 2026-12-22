@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Collection
 from pathlib import Path
 from typing import Final
 
@@ -166,6 +167,30 @@ def find_problems(gold_set: GoldSet) -> list[str]:
         if not meets_slice_minimum(count)
     )
     return problems
+
+
+def select_queries(
+    gold_set: GoldSet, ids: Collection[str] = (), slices: Collection[str] = ()
+) -> list[GoldQuery]:
+    """The queries with one of ``ids`` or in one of ``slices``, in Gold Set order; all of them
+    when neither names any.
+
+    Raises:
+        GoldSetError: An id or Slice that no query has.
+    """
+    if not ids and not slices:
+        return list(gold_set.queries)
+    unknown_ids = set(ids) - {q.id for q in gold_set.queries}
+    known_slices = {q.slice for q in gold_set.queries}
+    unknown_slices = set(slices) - known_slices
+    if unknown_ids:
+        raise GoldSetError(f"No query in the Gold Set has the id {', '.join(sorted(unknown_ids))}")
+    if unknown_slices:
+        raise GoldSetError(
+            f"No query in the Gold Set is in the Slice {', '.join(sorted(unknown_slices))}; "
+            f"it has {', '.join(sorted(known_slices))}"
+        )
+    return [q for q in gold_set.queries if q.id in ids or q.slice in slices]
 
 
 def load_gold_set(path: str | Path) -> GoldSet:

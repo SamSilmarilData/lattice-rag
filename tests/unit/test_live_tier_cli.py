@@ -529,7 +529,12 @@ def test_eval_runs_the_configured_system_by_default(mocked_live_eval):
 
     assert result.exit_code == 0, result.output
     cli._build_harness.assert_awaited_once_with(
-        force_hops=None, graph_context=None, pinned=_FIXTURE_PIN, recording=ANY, db_path=ANY
+        force_hops=None,
+        graph_context=None,
+        pinned=_FIXTURE_PIN,
+        recording=ANY,
+        budget=ANY,
+        db_path=ANY,
     )
 
 
@@ -546,6 +551,7 @@ def test_eval_passes_the_experiment_arm_to_the_harness(mocked_live_eval):
         graph_context=GraphContextMode.RELATIONAL,
         pinned=_FIXTURE_PIN,
         recording=ANY,
+        budget=ANY,
         db_path=ANY,
     )
 
@@ -914,6 +920,17 @@ async def test_harness_replays_the_pinned_models_answers_from_the_recording(
     assert [a.answer for a in answers] == ["An answer."] * 3
     assert adapter.synthesize.await_count == 2
     assert [m.label for m in h["orchestrator"].pool] == ["gemini:g"]
+
+
+async def test_harness_gives_the_pinned_model_the_token_budget(offline_services, monkeypatch):
+    from lattice_rag.eval.cost import TokenBudget, TokenEstimator
+
+    _no_pinned_pace(monkeypatch)
+    budget = TokenBudget(5, TokenEstimator())
+
+    h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"), budget=budget)
+
+    assert h["pinned"].budget is budget
 
 
 def test_eval_prints_what_was_replayed_and_the_tokens_saved(mocked_live_eval):
@@ -1348,3 +1365,148 @@ def test_eval_leaves_the_served_database_alone(mocked_live_eval, monkeypatch, tm
     db_path = cli._build_harness.call_args.kwargs["db_path"]
     assert db_path != tmp_path / "served.db"
     assert not db_path.parent.exists()  # removed with the run
+
+
+# --- Plan, token cap and filters (#78) ----------------------------------------------------------
+
+
+def test_filters_reach_the_runner(mocked_live_eval):
+    args = ["--query", "q1", "--query", "q2", "--slice", "factoid"]
+    result = CliRunner().invoke(cli.main, ["eval", *args])
+
+    assert result.exit_code == 0, result.output
+    options = mocked_live_eval.run_evaluation.call_args.kwargs
+    assert (options["query_ids"], options["slices"]) == (("q1", "q2"), ("factoid",))
+
+
+def test_a_partial_run_states_no_verdict_and_exits_0(mocked_live_eval):
+    results = [EvalQueryResult(query="q", passed=False, query_id="mh_07", faithfulness=0.1)]
+    mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
+        _report(), partial=True, passed_gate=None, regression_delta=None, results=results
+    )
+
+    result = CliRunner().invoke(cli.main, ["eval", "--query", "mh_07"])
+
+    assert result.exit_code == 0, result.output
+    assert "PARTIAL RUN" in result.output
+    assert "QUALITY GATE" not in result.output
+    assert "Regression Delta" not in result.output
+    assert "mh_07" in result.output  # its own id, not its position in the run
+
+
+def test_an_unknown_query_id_is_a_usage_error(mocked_live_eval):
+    from lattice_rag.eval.gold_set import GoldSetError
+
+    mocked_live_eval.run_evaluation.side_effect = GoldSetError("no id q9")
+
+    result = CliRunner().invoke(cli.main, ["eval", "--query", "q9"])
+
+    assert result.exit_code == 2
+    assert "no id q9" in result.output
+
+
+@pytest.mark.parametrize(("args", "cap"), [([], 100_000), (["--token-cap", "5000"], 5000)])
+def test_every_run_has_a_token_cap(mocked_live_eval, args, cap):
+    CliRunner().invoke(cli.main, ["eval", *args])
+
+    assert cli._build_harness.call_args.kwargs["budget"].cap == cap
+
+
+@pytest.mark.parametrize("cap", ["0", "-1"])
+def test_a_cap_that_allows_nothing_is_a_usage_error(mocked_live_eval, cap):
+    assert CliRunner().invoke(cli.main, ["eval", "--token-cap", cap]).exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("refused_call", "advice"),
+    [
+        (900, "To continue, run the same command with --recording eval_recording.jsonl"),
+        (6000, "Raise --token-cap to at least 6,000"),  # no rerun could ever make this call
+    ],
+)
+def test_a_capped_run_exits_incomplete_and_says_how_to_go_on(
+    mocked_live_eval, refused_call, advice
+):
+    async def run_evaluation(**_: object) -> EvalRunResponse:
+        budget = cli._build_harness.call_args.kwargs["budget"]
+        budget.spent, budget.refused_call = 4500, refused_call
+        return msgspec.structs.replace(
+            _report(passed=False), completion=EvalCompletion.TOKEN_CAP, not_reached=["q2"]
+        )
+
+    mocked_live_eval.run_evaluation = run_evaluation
+
+    result = CliRunner().invoke(cli.main, ["eval", "--token-cap", "5000"])
+
+    assert result.exit_code == 3
+    assert "token cap): 1 queries not reached: q2" in result.output
+    assert f"Spent 4,500 of 5,000 tokens; the next call could use {refused_call:,}" in result.output
+    assert advice in result.output
+
+
+@pytest.fixture
+def planned(mocked_live_eval, tmp_path: Path) -> MagicMock:
+    """`--plan` over a one-query Gold Set; the runner asks for that query's Route."""
+    from lattice_rag.eval.current_query import working_on
+
+    query = {
+        "id": "hi", "query": "hello", "slice": "chitchat", "case": "direct",
+        "expected_route": "chitchat", "reference_answer": "Hi.", "gold_passages": [],
+    }  # fmt: skip
+    (tmp_path / "eval_dataset.json").write_text(
+        json.dumps({"version": "3.0.0", "domain": "t", "corpus": [], "queries": [query]})
+    )
+
+    async def run_evaluation(**_: object) -> EvalRunResponse:
+        recording = cli._build_harness.call_args.kwargs["recording"]
+        assert recording.may_call == frozenset()
+        with working_on("hi"):
+            recording.plan.decide(RecordKind.ROUTE, {})
+        return mocked_live_eval.planning_report
+
+    mocked_live_eval.planning_report = msgspec.structs.replace(_report(), results=[])
+    mocked_live_eval.run_evaluation = run_evaluation
+    return mocked_live_eval
+
+
+@pytest.mark.parametrize("args", [[], ["--replay", "refresh"]])
+def test_a_plan_needs_no_keys_and_no_recording(planned, monkeypatch, tmp_path: Path, args):
+    _without_keys(monkeypatch, *_KEYS)
+
+    result = CliRunner().invoke(cli.main, ["eval", "--plan", *args])
+
+    assert result.exit_code == 0, result.output
+    assert "route         1  hi" in result.output
+    assert "Evaluation Results" not in result.output
+    assert "stops early, resume it" not in result.output
+    assert list(tmp_path.glob("*.jsonl")) == []
+
+
+def test_a_plan_that_could_not_cover_a_query_exits_incomplete(planned):
+    failed = EvalQueryResult(
+        query="q", passed=False, query_id="hi", error=EvalQueryError.PIPELINE_ERROR
+    )
+    planned.planning_report = msgspec.structs.replace(_report(), results=[failed], failed_queries=1)
+
+    result = CliRunner().invoke(cli.main, ["eval", "--plan"])
+
+    assert result.exit_code == 3
+    assert "Could not be planned: hi (pipeline_error)" in result.output
+
+
+def test_a_plan_leaves_a_damaged_last_line_alone(planned, recorded):
+    """Opening a recording for a run repairs it; a plan only reads."""
+    with recorded.open("a") as f:
+        f.write('{"key": "v1:cut')
+    before = recorded.read_bytes()
+
+    assert CliRunner().invoke(cli.main, ["eval", "--plan"]).exit_code == 0
+    assert recorded.read_bytes() == before
+
+
+@pytest.mark.parametrize("args", [["--replay", "only"], ["--output", "run.json"]])
+def test_a_plan_refuses_options_it_would_ignore(planned, recorded, args):
+    result = CliRunner().invoke(cli.main, ["eval", "--plan", *args])
+
+    assert result.exit_code == 2
+    assert args[0] in result.output

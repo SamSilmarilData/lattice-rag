@@ -486,12 +486,16 @@ def test_the_working_recording_is_gitignored():
 
 def test_only_the_eval_command_wires_a_recording():
     src = Path(__file__).resolve().parents[2] / "src" / "lattice_rag"
-    users = sorted(
-        str(p.relative_to(src))
-        for p in src.rglob("*.py")
-        if "eval.recording" in p.read_text(encoding="utf-8")
-    )
-    assert users == ["cli.py"]
+
+    def users(module: str) -> list[str]:
+        return sorted(
+            str(p.relative_to(src))
+            for p in src.rglob("*.py")
+            if module in p.read_text(encoding="utf-8")
+        )
+
+    assert users("eval.recording") == ["cli.py", "eval/access.py"]
+    assert users("eval.access") == ["cli.py"]
 
 
 QUESTION = {"relevant_0": Noul(instructions="Is chunk_0 relevant?")}

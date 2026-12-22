@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING, Any
 import click
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from typesafe_sdk import AsyncTypeSafeClient
 
     from lattice_rag.api.dtos import EvalRunResponse
     from lattice_rag.config import AppConfig, ModelSpec
+    from lattice_rag.eval.cost import TokenBudget
     from lattice_rag.eval.recording import EvalRecording
     from lattice_rag.vocabulary import GraphContextMode, RecordKind
 
@@ -25,6 +26,8 @@ EXIT_INCOMPLETE = 3
 EXIT_CRASHED = 4
 # The working Eval Recording of `lattice-rag eval`; gitignored
 DEFAULT_EVAL_RECORDING = "eval_recording.jsonl"
+# Generation tokens one `lattice-rag eval` may spend: enough for a full pass (#71)
+DEFAULT_TOKEN_CAP = 100_000
 
 
 def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, None]:
@@ -90,6 +93,7 @@ async def _build_harness(
     graph_context: GraphContextMode | None = None,
     pinned: ModelSpec | None = None,
     recording: EvalRecording | None = None,
+    budget: TokenBudget | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build unified CLI service harness with all dependencies wired.
@@ -101,7 +105,7 @@ async def _build_harness(
     wrapped in a :class:`PinnedModel` (``harness["pinned"]``), and LLM_POOL is ignored.
     ``recording`` replays Route and Noul decisions, and the pinned model's answers, from an
     Eval Recording (eval only); its TypeSafe client factory is ``harness["jev_client_for"]``,
-    for the judge. ``db_path`` opens another database than ``LATTICEDB_PATH``.
+    for the judge. ``budget`` caps what the pinned model may spend. ``db_path`` opens another database than ``LATTICEDB_PATH``.
     """
     import dataclasses
 
@@ -152,7 +156,12 @@ async def _build_harness(
     pinned_model = (
         None
         if pinned is None
-        else PinnedModel(pinned.provider, pinned.model, ADAPTERS[pinned.provider](pinned, config))
+        else PinnedModel(
+            pinned.provider,
+            pinned.model,
+            ADAPTERS[pinned.provider](pinned, config),
+            budget=budget,
+        )
     )
     if pinned_model is None:
         pool = build_model_pool(config)
@@ -604,7 +613,7 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     click.echo("-" * 91)
     for idx, r in enumerate(resp.results):
         status_str = "✓ PASS" if r.passed else f"✗ FAIL {r.error or ''}".rstrip()
-        q_id = f"eval_{idx + 1:02d}"
+        q_id = r.query_id or f"eval_{idx + 1:02d}"
         click.echo(
             f"{q_id:<10} {format_metric(r.faithfulness):<15} "
             f"{format_metric(r.context_precision):<15} "
@@ -619,7 +628,8 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     click.echo(f"Mean Context Precision:  {format_metric(resp.mean_context_precision)}")
     click.echo(f"Mean Answer Relevance:   {format_metric(resp.mean_answer_relevance)}")
     click.echo(f"Mean Answer Correctness: {format_metric(resp.mean_answer_correctness)}")
-    click.echo(f"Max Regression Delta:    {resp.regression_delta:+.4f}")
+    if resp.regression_delta is not None:
+        click.echo(f"Max Regression Delta:    {resp.regression_delta:+.4f}")
     tokens, tokens_per_model = token_summary(resp)
     click.echo(f"Tokens: {tokens}")
     for line in tokens_per_model:
@@ -634,6 +644,8 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
         )
         for line in unresolved_lines(resp):
             click.echo(f"  {line}")
+    elif resp.partial:
+        click.echo("\nPARTIAL RUN: only the chosen queries ran, so there is no gate verdict")
     elif resp.passed_gate:
         click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")
     else:
@@ -688,6 +700,36 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     "only: make no calls, so no keys or network; what is missing is listed as unresolved. "
     "refresh: ignore the recording, leave it as it is and write a new one beside it.",
 )
+@click.option(
+    "--plan",
+    "plan_only",
+    is_flag=True,
+    help="Make no calls: list what the run would ask Jev and the pinned model for, with the "
+    "generation tokens it would probably spend. Needs no keys.",
+)
+@click.option(
+    "--token-cap",
+    type=click.IntRange(min=1),
+    default=DEFAULT_TOKEN_CAP,
+    show_default=True,
+    help="Generation tokens this run may spend. It stops, incomplete, before a call that could "
+    "exceed them; run it again to continue. Replayed answers cost nothing.",
+)
+@click.option(
+    "--query",
+    "query_ids",
+    multiple=True,
+    metavar="ID",
+    help="Run only this Gold Set query (repeatable). With --slice, runs both. The report is "
+    "partial: it has no gate verdict and cannot become a baseline.",
+)
+@click.option(
+    "--slice",
+    "slices",
+    multiple=True,
+    metavar="SLICE",
+    help="Run only this Slice (repeatable); partial, as with --query.",
+)
 @_crash_is_no_gate_result
 def run_eval(
     dataset: str,
@@ -698,11 +740,16 @@ def run_eval(
     graph_context: str | None,
     recording: str,
     replay: str,
+    plan_only: bool,
+    token_cap: int,
+    query_ids: tuple[str, ...],
+    slices: tuple[str, ...],
 ) -> None:
     """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline.
 
     \b
-    Exit codes: 0 the gate passed (or failed, with --no-fail-on-regression)
+    Exit codes: 0 the gate passed (or failed, with --no-fail-on-regression), or a partial
+                  run or a plan finished
                 1 the gate failed
                 2 the run was refused: a bad option, file or missing key
                 3 the run is incomplete, so the gate was not decided
@@ -717,9 +764,11 @@ def run_eval(
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
     from lattice_rag.eval.access import ReplayMode, RunRefusedError, open_recording
+    from lattice_rag.eval.cost import TokenBudget
     from lattice_rag.eval.gate import BaselineError, load_baseline
-    from lattice_rag.eval.gold_set import GoldSetError
+    from lattice_rag.eval.gold_set import GoldSetError, load_gold_set
     from lattice_rag.eval.pinned_model import pinned_eval_model
+    from lattice_rag.eval.plan import RunPlan
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode, RecordKind
 
@@ -728,6 +777,11 @@ def run_eval(
         pinned = pinned_eval_model(load_baseline(baseline), os.environ)
     except (BaselineError, FileNotFoundError) as e:
         raise click.UsageError(str(e)) from e
+
+    if plan_only and replay == "only":
+        raise click.UsageError("--replay only makes no calls, so there is nothing to --plan.")
+    if plan_only and output:
+        raise click.UsageError("--output is for a run's report, which a --plan does not have.")
 
     # Before the run, which may pay for calls, and not after it
     if output:
@@ -745,10 +799,13 @@ def run_eval(
             missing_jev=[] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"],
             missing_model=keys.missing_credentials(pinned.provider),
             now=datetime.now(UTC),
+            planning=plan_only,
         )
     except RunRefusedError as e:
         raise click.UsageError(str(e)) from e
     eval_recording = access.recording
+    estimator = eval_recording.token_estimator(pinned.provider, pinned.model)
+    budget = TokenBudget(token_cap, estimator)
 
     click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
     click.echo(f"Pinned Eval Model: {pinned.label}\n")
@@ -759,6 +816,16 @@ def run_eval(
             f"graph_context={graph_mode or 'from config'}\n"
         )
 
+    async def _plan(run: Callable[[], Awaitable[EvalRunResponse]]) -> EvalRunResponse:
+        gold_queries = load_gold_set(dataset).queries
+        plan = RunPlan({q.id: q.expected_route for q in gold_queries}, estimator)
+        with eval_recording.planning(plan):
+            planned = await run()
+        left = eval_recording.requests_left(pinned.provider, pinned.model)
+        for line in plan.lines(planned, cap=token_cap, requests_left=left):
+            click.echo(line)
+        return planned
+
     async def _run(scratch: str) -> EvalRunResponse:
         # The run seeds its own database, so the harness gets an empty one: the served one
         # may be locked by a server or another eval
@@ -767,6 +834,7 @@ def run_eval(
             graph_context=graph_mode,
             pinned=pinned,
             recording=eval_recording,
+            budget=budget,
             db_path=Path(scratch) / "unused.db",
         )
         judge_client = h["jev_client_for"](RecordKind.JUDGMENT)
@@ -781,13 +849,19 @@ def run_eval(
             recorded_answers=eval_recording.answered_queries(pinned.provider, pinned.model),
         )
 
-        try:
-            resp = await access.evaluate(
-                lambda: runner.run_evaluation(
-                    dataset_path=dataset, baseline_path=baseline, use_temp_db=True
-                ),
-                click.echo,
+        async def evaluate() -> EvalRunResponse:
+            return await runner.run_evaluation(
+                dataset_path=dataset,
+                baseline_path=baseline,
+                use_temp_db=True,
+                query_ids=query_ids,
+                slices=slices,
             )
+
+        try:
+            if plan_only:
+                return await _plan(evaluate)
+            resp = await access.evaluate(evaluate, click.echo)
             if output:
                 import msgspec
 
@@ -795,13 +869,24 @@ def run_eval(
                 click.echo(f"Report written to {output}")
 
             _print_results(resp, pinned.label)
+            if resp.completion == EvalCompletion.TOKEN_CAP and budget.refused_call is not None:
+                needed = budget.refused_call
+                click.echo(
+                    f"  Spent {budget.spent:,} of {token_cap:,} tokens; the next call could use "
+                    f"{needed:,}"
+                )
+                click.echo(
+                    f"  To continue, run the same command with --recording {eval_recording.path}"
+                    if needed <= token_cap
+                    else f"  Raise --token-cap to at least {needed:,}"
+                )
             return resp
         finally:
             await judge_client.aclose()
             await _close_harness(h)
 
     click.echo(f"Eval Recording: {eval_recording.path} ({len(eval_recording)} recorded calls)")
-    if replay == "refresh":
+    if replay == "refresh" and not plan_only:
         click.echo(f"If this run stops early, resume it with --recording {eval_recording.path}")
     click.echo("")
     try:
@@ -813,9 +898,12 @@ def run_eval(
         raise click.UsageError(str(e)) from e
     finally:
         eval_recording.close()
+    if plan_only:
+        # A query that failed is missing from the plan
+        sys.exit(EXIT_INCOMPLETE if resp.failed_queries else 0)
     if resp.completion != EvalCompletion.COMPLETE:
         sys.exit(EXIT_INCOMPLETE)
-    if fail_on_regression and not resp.passed_gate:
+    if fail_on_regression and resp.passed_gate is False:
         sys.exit(1)
 
 

@@ -315,6 +315,8 @@ class EvalCompletion(StrEnum):
     # Several queries in a row got no answer from the pinned model (timeouts, 5xx): the
     # provider is down, and waiting out every query's timeouts would outlast the run's job
     PROVIDER_DOWN = "provider_down"
+    # The next call could have taken the run past its token cap (``--token-cap``)
+    TOKEN_CAP = "token_cap"
     # Some queries needed a request that the Eval Recording lacks and the run might not make;
     # ``unresolved`` lists them
     UNRESOLVED = "unresolved"
@@ -353,8 +355,9 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     """
 
     total_queries: int
-    passed_gate: bool
-    regression_delta: float
+    # Both None for a ``partial`` run, which has no gate verdict
+    passed_gate: bool | None
+    regression_delta: float | None
     mean_faithfulness: float | None = None
     mean_context_precision: float | None = None
     mean_answer_relevance: float | None = None
@@ -392,6 +395,9 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     # An incomplete run never passes the gate; ``not_reached`` holds the Gold Set ids it did
     # not answer, which are not in ``results`` or any mean
     completion: EvalCompletion = EvalCompletion.COMPLETE
+    # The run was limited to chosen queries or Slices (``lattice-rag eval --query/--slice``), so
+    # its means are not comparable with the baseline's and it can never become one
+    partial: bool = False
     not_reached: list[str] = []
     # Why each of the ``not_reached`` queries of an ``unresolved`` run has no result
     unresolved: list[UnresolvedRequest] = []

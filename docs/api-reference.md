@@ -202,8 +202,8 @@ interface Misroute {
 
 interface EvalRunResponse {
   totalQueries: number;                // Total evaluated queries
-  passedGate: boolean;                 // See the gate rules below
-  regressionDelta: number;             // Worst mean delta vs the baseline's measured metrics
+  passedGate: boolean | null;          // See the gate rules below; null for a partial run
+  regressionDelta: number | null;      // Worst mean delta vs the baseline's measured metrics; null for a partial run
   meanFaithfulness: number | null;     // Means are over queries where the metric was judged
   meanContextPrecision: number | null;
   meanAnswerRelevance: number | null;
@@ -223,7 +223,8 @@ interface EvalRunResponse {
   usageByModel: Record<string, TokenUsage>;  // Summed over results, keyed "provider:model"
   totalUsage: TokenUsage | null;       // Spent by this run, over every model; null when no provider reported usage
   savedUsage: TokenUsage | null;       // Saved by replayed answers; null when none was replayed (always for Eval Jobs)
-  completion: "complete" | "daily_limit" | "short_of_requests" | "provider_down" | "unresolved";  // Always "complete" for Eval Jobs
+  completion: "complete" | "daily_limit" | "short_of_requests" | "provider_down" | "token_cap" | "unresolved";  // Always "complete" for Eval Jobs
+  partial: boolean;                    // `lattice-rag eval --query/--slice`: no gate verdict; always false for Eval Jobs
   notReached: string[];                // Gold Set ids an incomplete run has no result for
   unresolved: { queryId: string; kind: "route" | "noul" | "generation" | "judgment" }[];  // `lattice-rag eval` only: requests neither recorded nor allowed
 }

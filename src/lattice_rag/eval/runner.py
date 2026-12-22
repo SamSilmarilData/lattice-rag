@@ -30,7 +30,12 @@ from lattice_rag.eval.gate import (
     metrics_for_slice,
 )
 from lattice_rag.eval.gate import format_metric as _fmt
-from lattice_rag.eval.gold_set import GoldQuery, GoldSetError, load_gold_set
+from lattice_rag.eval.gold_set import (
+    GoldQuery,
+    GoldSetError,
+    load_gold_set,
+    select_queries,
+)
 from lattice_rag.eval.pinned_model import PinnedModel, QueryWatch
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.orchestration.graph import RAGOrchestrator
@@ -51,6 +56,7 @@ INCOMPLETE_REASONS: dict[EvalCompletion, str] = {
     EvalCompletion.DAILY_LIMIT: "daily limit",
     EvalCompletion.SHORT_OF_REQUESTS: "too few requests left",
     EvalCompletion.PROVIDER_DOWN: "provider down",
+    EvalCompletion.TOKEN_CAP: "token cap",
     EvalCompletion.UNRESOLVED: "unresolved requests",
 }
 # A pinned run stops as PROVIDER_DOWN after this many provider_degraded queries in a row
@@ -96,8 +102,17 @@ class EvalRunner:
         use_temp_db: bool = False,
         max_concurrency: int = 2,
         limit: int | None = None,
+        query_ids: Collection[str] = (),
+        slices: Collection[str] = (),
     ) -> EvalRunResponse:
-        """Execute full evaluation run against golden benchmark dataset and compare with baseline."""
+        """Execute full evaluation run against golden benchmark dataset and compare with baseline.
+
+        ``query_ids`` and ``slices`` limit the run to the queries either names; its report is
+        ``partial`` and has no gate verdict.
+
+        Raises:
+            GoldSetError: The Gold Set is invalid or has no such query or Slice.
+        """
         ds_file = Path(dataset_path)
         if not ds_file.exists():
             raise FileNotFoundError(f"Evaluation dataset not found at: {ds_file}")
@@ -106,7 +121,7 @@ class EvalRunner:
         baseline = load_baseline(baseline_path)
         pass_thresholds = baseline.gate_thresholds.pass_thresholds
 
-        queries_data: list[GoldQuery] = list(gold_set.queries)
+        queries_data = select_queries(gold_set, query_ids, slices)
         corpus_data = gold_set.corpus
 
         if not queries_data:
@@ -327,7 +342,8 @@ class EvalRunner:
                 with contextlib.suppress(Exception):
                     temp_dir_obj.cleanup()
 
-        report = _apply_gate([item for item, _ in reached], results, baseline)
+        partial = bool(query_ids or slices)
+        report = _apply_gate([item for item, _ in reached], results, baseline, partial=partial)
         if pinned is None:
             return report
         # A stop after the last query (three degraded at the end) missed nothing
@@ -343,6 +359,7 @@ class EvalRunner:
             completion=completion,
             not_reached=not_reached,
             unresolved=unresolved,
+            # Stays None for a partial run
             passed_gate=report.passed_gate and completion is EvalCompletion.COMPLETE,
         )
 
@@ -351,6 +368,9 @@ class EvalRunner:
         """Format an evaluation run response into a clean Markdown audit summary."""
         status_badge = "✅ PASSED" if report.passed_gate else "❌ REGRESSION DETECTED"
         gate_status = "PASSED" if report.passed_gate else "FAILED"
+        if report.partial:
+            status_badge = "PARTIAL"
+            gate_status = "NOT DECIDED (partial run)"
         if report.completion != EvalCompletion.COMPLETE:
             status_badge = "⚠️ INCOMPLETE"
             gate_status = "NOT DECIDED (incomplete run)"
@@ -368,7 +388,7 @@ class EvalRunner:
             *_pinned_lines(report),
             *_model_mix_lines(report),
             *_token_lines(report),
-            f"- **Regression Delta**: {report.regression_delta:+.4f}",
+            *_regression_lines(report),
             *_floor_lines(report),
             f"- **Gate Status**: {gate_status}",
             "",
@@ -403,7 +423,11 @@ class EvalRunner:
 
 
 def _apply_gate(
-    queries: list[GoldQuery], results: list[EvalQueryResult], baseline: Baseline
+    queries: list[GoldQuery],
+    results: list[EvalQueryResult],
+    baseline: Baseline,
+    *,
+    partial: bool = False,
 ) -> EvalRunResponse:
     """Apply the baseline file's gate rules to per-query results.
 
@@ -414,7 +438,8 @@ def _apply_gate(
     Known-Weak and do not fail. A baseline without ``known_good`` applies the legacy
     rule: any query below the floor fails. A metric without a baseline mean is
     reported but not regression-checked. Route Accuracy is reported alongside and never
-    gates (ADR-0002). ``results[i]`` is the result of ``queries[i]``.
+    gates (ADR-0002). ``results[i]`` is the result of ``queries[i]``. A ``partial`` run is not
+    comparable with the baseline, so it gets no verdict and no regression delta.
     """
     rules = baseline.gate_thresholds
     judged = [r for r in results if r.error is None]
@@ -444,8 +469,8 @@ def _apply_gate(
         floor_failures = [_label(r) for r in below_floor if r.query_id in known_good]
         known_weak = [_label(r) for r in below_floor if r.query_id not in known_good]
     floor_passed = not floor_failures
-    passed_gate = failed == 0 and regression_passed and floor_passed
-    min_delta = min(deltas.values(), default=0.0)
+    passed_gate = None if partial else failed == 0 and regression_passed and floor_passed
+    min_delta = None if partial else min(deltas.values(), default=0.0)
 
     logger.info(
         "eval_suite_completed",
@@ -463,6 +488,7 @@ def _apply_gate(
     return EvalRunResponse(
         total_queries=len(results),
         passed_gate=passed_gate,
+        partial=partial,
         regression_delta=min_delta,
         mean_faithfulness=means["faithfulness"],
         mean_context_precision=means["context_precision"],
@@ -679,6 +705,12 @@ def _graph_recall_lines(report: EvalRunResponse) -> list[str]:
     return lines
 
 
+def _regression_lines(report: EvalRunResponse) -> list[str]:
+    if report.regression_delta is None:
+        return []
+    return [f"- **Regression Delta**: {report.regression_delta:+.4f}"]
+
+
 def _floor_lines(report: EvalRunResponse) -> list[str]:
     if report.floor_rule == FloorRule.KNOWN_GOOD:
         rule = "Known-Good Queries only (others below it are Known-Weak, reported)"
@@ -686,7 +718,9 @@ def _floor_lines(report: EvalRunResponse) -> list[str]:
         rule = "any query (baseline has no known_good)"
     lines = [f"- **Query Floor Rule**: {rule}"]
     if report.floor_failures:
-        lines.append(f"  - below the floor, failing: {', '.join(report.floor_failures)}")
+        # A partial run fails nothing
+        failing = "below the floor" if report.partial else "below the floor, failing"
+        lines.append(f"  - {failing}: {', '.join(report.floor_failures)}")
     if report.known_weak:
         lines.append(f"  - Known-Weak, not failing: {', '.join(report.known_weak)}")
     return lines

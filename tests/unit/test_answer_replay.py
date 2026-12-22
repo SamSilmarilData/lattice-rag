@@ -7,6 +7,7 @@ adapter. Jev and Groq's HTTP transport are fake, and the recording is a real fil
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import httpx
 import numpy as np
 import pytest
 
+from lattice_rag.eval.cost import TokenBudget
 from lattice_rag.eval.pinned_model import PinnedModel
 from lattice_rag.eval.recording import EvalRecording, RecordKind
 from lattice_rag.eval.runner import EvalRunner
@@ -82,7 +84,9 @@ class FakeGroq:
                     "finish_reason": step.get("finish_reason", "stop"),
                 }
             ],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            "usage": step.get(
+                "usage", {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+            ),
         }
         for name in step.get("without", ()):
             del body[name]
@@ -154,6 +158,7 @@ class Run:
         max_tokens: int = 512,
         pace: float = 0.0,
         may_call: frozenset[RecordKind] = frozenset(RecordKind),
+        token_cap: int | None = None,
     ) -> None:
         self.recording = rec = EvalRecording(path, may_call=may_call)
         self.groq = FakeGroq(name, *script, headers=headers)
@@ -170,6 +175,11 @@ class Run:
             fixed_pace_seconds=pace,
             sleep=self.clock.sleep,
             clock=self.clock,
+            budget=(
+                None
+                if token_cap is None
+                else TokenBudget(token_cap, rec.token_estimator(GenerationProvider.GROQ, model))
+            ),
         )
         self.jev = {kind: Jev(name) for kind in RecordKind if kind != "generation"}
         self.jev[RecordKind.NOUL].reply = lambda answers: [
@@ -196,7 +206,7 @@ class Run:
     def _recorded(self, kind: RecordKind) -> Any:
         return self.recording.typesafe_client(self.jev[kind], kind, model=JEV)
 
-    async def evaluate(self, files: tuple[Path, Path], limit: int | None = None) -> Any:
+    async def evaluate(self, files: tuple[Path, Path], **options: Any) -> Any:
         evaluator = JevEvaluator(client=self._recorded(RecordKind.JUDGMENT))
         judge = evaluator.evaluate_query
 
@@ -215,53 +225,55 @@ class Run:
             ),
         )
         try:
-            return await runner.run_evaluation(*files, limit=limit)
+            return await runner.run_evaluation(*files, **options)
         finally:
             self.recording.close()
 
 
+def write_files(folder: Path, queries: int = 3, *, greeting: bool = False) -> tuple[Path, Path]:
+    """A Gold Set of factoid queries ``q1``... (and chitchat ``hi``) and a baseline."""
+    items = [
+        {
+            "id": f"q{i}",
+            "query": f"What does LatticeDB do, part {i}?",
+            "slice": "factoid",
+            "case": "direct",
+            "expected_route": "hybrid",
+            "reference_answer": "LatticeDB is an embedded graph database.",
+            "gold_passages": [{"document_id": "d1", "text": "LatticeDB is embedded"}],
+        }
+        for i in range(1, queries + 1)
+    ]
+    if greeting:
+        items.append(
+            {
+                "id": "hi",
+                "query": "hello",
+                "slice": "chitchat",
+                "case": "direct",
+                "expected_route": "chitchat",
+                "reference_answer": "A greeting.",
+                "gold_passages": [],
+            }
+        )
+    corpus = [{"document_id": "d1", "title": "D", "text": "LatticeDB is embedded."}]
+    ds = folder / "ds.json"
+    ds.write_text(
+        json.dumps({"version": "3.0.0", "domain": "t", "corpus": corpus, "queries": items}),
+        encoding="utf-8",
+    )
+    base = folder / "base.json"
+    gates = {"max_regression_delta": 0.06, "min_query_floor": 0.0, "pass_thresholds": PASS}
+    base.write_text(
+        json.dumps({"version": "2.0.0", "metrics": {}, "gate_thresholds": gates}),
+        encoding="utf-8",
+    )
+    return ds, base
+
+
 @pytest.fixture
 def files(tmp_path: Path) -> Any:
-    def write(queries: int = 3, *, greeting: bool = False) -> tuple[Path, Path]:
-        items = [
-            {
-                "id": f"q{i}",
-                "query": f"What does LatticeDB do, part {i}?",
-                "slice": "factoid",
-                "case": "direct",
-                "expected_route": "hybrid",
-                "reference_answer": "LatticeDB is an embedded graph database.",
-                "gold_passages": [{"document_id": "d1", "text": "LatticeDB is embedded"}],
-            }
-            for i in range(1, queries + 1)
-        ]
-        if greeting:
-            items.append(
-                {
-                    "id": "hi",
-                    "query": "hello",
-                    "slice": "chitchat",
-                    "case": "direct",
-                    "expected_route": "chitchat",
-                    "reference_answer": "A greeting.",
-                    "gold_passages": [],
-                }
-            )
-        corpus = [{"document_id": "d1", "title": "D", "text": "LatticeDB is embedded."}]
-        ds = tmp_path / "ds.json"
-        ds.write_text(
-            json.dumps({"version": "3.0.0", "domain": "t", "corpus": corpus, "queries": items}),
-            encoding="utf-8",
-        )
-        base = tmp_path / "base.json"
-        gates = {"max_regression_delta": 0.06, "min_query_floor": 0.0, "pass_thresholds": PASS}
-        base.write_text(
-            json.dumps({"version": "2.0.0", "metrics": {}, "gate_thresholds": gates}),
-            encoding="utf-8",
-        )
-        return ds, base
-
-    return write
+    return functools.partial(write_files, tmp_path)
 
 
 @pytest.fixture
