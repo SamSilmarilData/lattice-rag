@@ -167,8 +167,9 @@ export interface Misroute {
 // expected entities whose pipeline ran). Unjudged and advisory: it never fails the gate.
 export interface EvalRunResponse {
   totalQueries: number;
-  passedGate: boolean;
-  regressionDelta: number;
+  // Both null for a partial run, which has no gate verdict (never for Eval Jobs)
+  passedGate: boolean | null;
+  regressionDelta: number | null;
   meanFaithfulness: number | null;
   meanContextPrecision: number | null;
   meanAnswerRelevance: number | null;
@@ -204,10 +205,12 @@ export interface EvalRunResponse {
   // The Pinned Eval Model ('provider:model') of a `lattice-rag eval` run; null for Eval
   // Jobs, which use the production Model Pool
   pinnedModel: string | null;
-  // 'daily_limit', 'short_of_requests' (fewer requests left than the rest needed) or
-  // 'provider_down' (three provider_degraded queries in a row): the
+  // 'daily_limit', 'short_of_requests' (fewer requests left than the rest needed),
+  // 'provider_down' (three provider_degraded queries in a row) or 'token_cap': the
   // run stopped; notReached lists the Gold Set ids it never answered, in no result or mean
   completion: EvalCompletion;
+  // `lattice-rag eval` limited to chosen queries or Slices; always false for Eval Jobs
+  partial: boolean;
   notReached: string[];
   // For completion 'unresolved': the first request each unreached query needed that its Eval
   // Recording lacks and the run could not make. Always empty for Eval Jobs
@@ -219,6 +222,7 @@ export type EvalCompletion =
   | 'daily_limit'
   | 'short_of_requests'
   | 'provider_down'
+  | 'token_cap'
   | 'unresolved';
 
 export interface UnresolvedRequest {

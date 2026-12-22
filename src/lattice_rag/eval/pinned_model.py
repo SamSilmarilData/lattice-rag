@@ -27,6 +27,7 @@ from lattice_rag.config import (
     default_llm_pool,
     parse_model_spec,
 )
+from lattice_rag.eval.cost import TokenBudget
 from lattice_rag.eval.gate import Baseline, BaselineError
 from lattice_rag.generation.resilient_synthesizer import (
     PoolMember,
@@ -150,7 +151,9 @@ class PinnedModel:
         fixed_pace_seconds: float | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        budget: TokenBudget | None = None,
     ) -> None:
+        """``budget`` caps the tokens the run may spend; ``None`` leaves it uncapped."""
         self.provider = provider
         self.model = model
         self.client = client
@@ -161,6 +164,7 @@ class PinnedModel:
         )
         self._sleep = sleep
         self._clock = clock
+        self.budget = budget
         # Why the run stopped; None while it goes on
         self.stopped_for: EvalCompletion | None = None
         self._last_call_at: float | None = None
@@ -292,13 +296,25 @@ class PinnedModel:
 
         A stated retry delay over two minutes is the daily limit; a 429 that states none
         waits ``UNSTATED_RETRY_SECONDS``, and those assumed waits add up toward the same two
-        minutes. Raises :class:`RunStoppedError` once the run has stopped, and the adapter's
-        error at once for anything but a 429 (a timeout, a 5xx). ``outcome`` gets the last
-        call's facts, as an adapter's would.
+        minutes. A call that could take the run past its token budget stops the run instead.
+        Raises :class:`RunStoppedError` once the run has stopped, and the adapter's error at
+        once for anything but a 429 (a timeout, a 5xx). ``outcome`` gets the last call's facts,
+        as an adapter's would.
         """
         assumed = 0.0
+        budget = self.budget
+        request = (
+            {}
+            if budget is None
+            else self.client.generation_request(
+                query, context_chunks, graph_context, max_tokens=max_tokens
+            )
+        )
         while True:
             if self.stopped_for is not None:
+                self._refuse()
+            if budget is not None and not budget.allows(request):
+                self.stop(EvalCompletion.TOKEN_CAP, spent=budget.spent, cap=budget.cap)
                 self._refuse()
             await self._pace()
             attempt = ProviderOutcome()
@@ -308,6 +324,8 @@ class PinnedModel:
                     query, context_chunks, graph_context, max_tokens=max_tokens, outcome=attempt
                 )
             except Exception as e:
+                if budget is not None and attempt.usage is not None:
+                    budget.spend(request, attempt.usage)
                 stated = attempt.rate_limit.retry_after_seconds if attempt.rate_limit else None
                 if stated is None and not _is_rate_limit(e):
                     _hand_over(attempt, outcome)
@@ -322,6 +340,8 @@ class PinnedModel:
                 continue
             self.last_latency_ms = (self._clock() - started) * 1000
             self._plan_next_call(attempt)
+            if budget is not None:
+                budget.spend(request, attempt.usage)
             _hand_over(attempt, outcome)
             if not answer.strip() and (watch := _watching.get()) is not None:
                 watch.no_answer_text = True

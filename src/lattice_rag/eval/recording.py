@@ -30,8 +30,10 @@ import structlog
 from pydantic import BaseModel
 from typesafe_sdk import ChoiceAnswer, SystemOneResponse
 
+from lattice_rag.eval.cost import TokenEstimator
 from lattice_rag.eval.current_query import current_query_id
 from lattice_rag.eval.pinned_model import PinnedModel, current_watch
+from lattice_rag.eval.plan import RunPlan
 from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.generation.resilient_synthesizer import PoolMember, ProviderOutcome
 from lattice_rag.token_usage import TokenUsage
@@ -185,6 +187,7 @@ class EvalRecording:
         """
         self.path = Path(path)
         self.may_call = may_call
+        self.plan: RunPlan | None = None
         self._entries: dict[str, Entry] = {}
         self._file: IO[bytes] | None = None
         self._load()
@@ -235,6 +238,17 @@ class EvalRecording:
             yield
         finally:
             self.may_call = allowed
+
+    @contextmanager
+    def planning(self, plan: RunPlan) -> Iterator[None]:
+        """Make no call inside this block: ``plan`` notes each missing request and stands in
+        for its response."""
+        self.plan = plan
+        try:
+            with self.replay_only():
+                yield
+        finally:
+            self.plan = None
 
     def replay(self, key: str, kind: RecordKind) -> Entry | None:
         """The recorded entry for ``key``, or ``None`` when the caller is to make the call.
@@ -288,10 +302,38 @@ class EvalRecording:
         Their prompts may have changed since, so they may, but need not, be asked again.
         """
         return frozenset(
-            e.query_id
-            for e in self._entries.values()
-            if e.query_id is not None and (e.provider, e.requested_model) == (provider, model)
+            e.query_id for e in self._answers_of(provider, model) if e.query_id is not None
         )
+
+    def _answers_of(self, provider: GenerationProvider, model: str) -> Iterator[Entry]:
+        """The recorded answers from one model, in the order they were made."""
+        return (
+            e
+            for e in self._entries.values()
+            if (e.provider, e.requested_model) == (provider, model)
+        )
+
+    def token_estimator(self, provider: GenerationProvider, model: str) -> TokenEstimator:
+        """An estimator fitted to what this recording's answers from the model cost."""
+        return TokenEstimator(
+            (e.request, msgspec.convert(e.usage, TokenUsage))
+            for e in self._answers_of(provider, model)
+            if e.request is not None
+        )
+
+    def requests_left(self, provider: GenerationProvider, model: str) -> tuple[int, str] | None:
+        """How many requests the model's provider last said were left, and when it said so;
+        ``None`` when no recorded answer says."""
+        said = [
+            (e.time, e.rate_limit.remaining_requests)
+            for e in self._answers_of(provider, model)
+            if e.rate_limit is not None and e.rate_limit.remaining_requests is not None
+        ]
+        if not said:
+            return None
+        # Entries are in the order they were made, so of two in one second the last is newer
+        when, left = said[-1]
+        return left, when
 
 
 class RecordingTypeSafeClient:
@@ -320,6 +362,11 @@ class RecordingTypeSafeClient:
     ) -> SystemOneResponse:
         requested = model or self.model
         key = request_key(self.kind, requested, state, questions, self.sample)
+        plan = self._recording.plan
+        if plan is not None and self._recording.lookup(key) is None:
+            assumed = plan.decide(self.kind, questions)
+            if assumed is not None:
+                return assumed
         recorded = self._recording.replay(key, self.kind)
         if recorded is not None:
             return _response_of(recorded)
@@ -388,6 +435,9 @@ class RecordingGenerationClient:
             query, context_chunks, graph_context, max_tokens=max_tokens
         )
         key = generation_key(pinned.provider, request, SAMPLE)
+        plan = self._recording.plan
+        if plan is not None and self._recording.lookup(key) is None:
+            return plan.answer(request)
         recorded = self._recording.replay(key, RecordKind.GENERATION)
         if recorded is not None:
             outcome.truncated = recorded.truncated

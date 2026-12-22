@@ -143,6 +143,11 @@ def measure(reports: Sequence[EvalRunResponse], measured_at: str = "") -> Measur
     if len(reports) < 2:
         raise BaselineError("Measuring judge variance needs at least two Live Tier runs")
     for i, report in enumerate(reports, start=1):
+        if report.partial:
+            raise BaselineError(
+                f"Report {i} is partial: it covers only the queries its run was limited to. "
+                "A baseline needs the whole Gold Set."
+            )
         if report.completion != EvalCompletion.COMPLETE:
             raise BaselineError(
                 f"Report {i} is incomplete ({report.completion}): it lacks results for "
