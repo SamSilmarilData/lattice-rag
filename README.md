@@ -118,6 +118,7 @@ lattice-rag/
 │       └── runner.py            # Ephemeral isolated database evaluation runner & regression gate
 └── tests/
     ├── unit/                    # Hermetic unit tests (eval, storage, security, config, routing, generation, caching, ingestion, retrieval)
+    ├── hermetic/                # Real local models, no keys (Hermetic Tier canary, reranker)
     └── integration/             # Live E2E tests (LatticeDB + FastEmbed + Groq + TypeSafe + Phase 7 Benchmarks)
 ```
 
@@ -311,6 +312,9 @@ Run the automated test suite:
 ```bash
 # Hermetic unit suite (what CI runs; mock keys, no network)
 pytest tests/unit/
+
+# Real local models, no keys (downloads the ONNX models on first run)
+pytest tests/hermetic/
 
 # Integration suite (needs real GROQ/TYPESAFE keys and downloads ONNX models)
 pytest tests/integration/
