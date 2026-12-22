@@ -1,7 +1,7 @@
 """What a Live Tier run's generation costs: estimates before a call, and a cap on the run (#78).
 
-Only generation tokens count. TypeSafe bills Jev by input tokens at a price that does not
-matter here (#71), and no free-tier quota limits it.
+Only generation tokens count. Jev's are left out: TypeSafe's price per input token makes them
+a negligible part of a run's cost (#71).
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ from lattice_rag.config import DEFAULT_LLM_MAX_TOKENS
 from lattice_rag.token_usage import TokenUsage
 
 # Used until the recording holds an answer from the model. On 2026-12-22, 14 answers from
-# gemini-3.5-flash-lite measured 3.9 characters per prompt token, and answers of about 65 tokens
-# on hybrid and 290 on massive_context, which is the rarer Route
+# gemini-3.5-flash-lite measured 3.9 characters per prompt token, and answers of 88 tokens on
+# hybrid (6 of them) and 323 on massive_context (8), which is the rarer Route in the Gold Set
 _CHARS_PER_TOKEN: Final = 4.0
 _ANSWER_TOKENS: Final = 150
 

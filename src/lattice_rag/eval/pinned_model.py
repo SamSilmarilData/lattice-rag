@@ -297,8 +297,9 @@ class PinnedModel:
         A stated retry delay over two minutes is the daily limit; a 429 that states none
         waits ``UNSTATED_RETRY_SECONDS``, and those assumed waits add up toward the same two
         minutes. A call that could take the run past its token budget stops the run instead.
-        Raises :class:`RunStoppedError` once the run has stopped, and the adapter's error at once for anything but a 429 (a timeout, a 5xx). ``outcome`` gets the last
-        call's facts, as an adapter's would.
+        Raises :class:`RunStoppedError` once the run has stopped, and the adapter's error at
+        once for anything but a 429 (a timeout, a 5xx). ``outcome`` gets the last call's facts,
+        as an adapter's would.
         """
         assumed = 0.0
         budget = self.budget
