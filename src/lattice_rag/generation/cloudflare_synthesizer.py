@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -66,9 +65,8 @@ class CloudflareSynthesizer:
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
     ) -> None:
-        """Without both credentials (arguments, CLOUDFLARE_API_TOKEN and
-        CLOUDFLARE_ACCOUNT_ID) every call raises, so the pool falls through to its next
-        member instead of failing boot.
+        """Without both credentials every call raises, so the pool falls through to its next
+        member instead of failing boot. The environment is never read for them.
 
         ``timeout_seconds`` bounds each call: the whole buffered request, and each event
         (the first included) of a stream.
@@ -76,8 +74,8 @@ class CloudflareSynthesizer:
         self.model = model
         self.max_tokens = max_tokens
         self.timeout_seconds = timeout_seconds
-        self._token = api_token or os.environ.get("CLOUDFLARE_API_TOKEN")
-        self._account_id = account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+        self._token = api_token
+        self._account_id = account_id
         # The adapter applies its own timeouts
         self.client = client or httpx.AsyncClient(timeout=None)
 

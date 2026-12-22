@@ -73,10 +73,8 @@ async def test_gemini_synthesizer_error_sanitization(mock_gemini_client):
 
 
 @pytest.mark.asyncio
-async def test_gemini_without_key_constructs_and_raises_on_use(monkeypatch):
+async def test_gemini_without_key_constructs_and_raises_on_use():
     """A missing GEMINI_API_KEY must not crash construction; calls raise so the cascade degrades."""
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     synthesizer = GeminiSynthesizer(api_key=None)
     assert synthesizer.client is None
     with pytest.raises(RuntimeError, match="not configured"):

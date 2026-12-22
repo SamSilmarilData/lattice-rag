@@ -161,14 +161,10 @@ async def test_a_stream_that_stalls_midway_times_out():
         await asyncio.wait_for(_drain(adapter), timeout=2)
 
 
-@pytest.mark.parametrize("missing", ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"])
-async def test_missing_credentials_raise_on_use_not_on_construction(
-    monkeypatch: pytest.MonkeyPatch, missing: str
-):
-    credentials = {"CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ACCOUNT_ID": "a", missing: ""}
-    for name, value in credentials.items():
-        monkeypatch.setenv(name, value)
-    adapter = CloudflareSynthesizer(model=MODEL)
+@pytest.mark.parametrize("missing", ["api_token", "account_id"])
+async def test_missing_credentials_raise_on_use_not_on_construction(missing: str):
+    credentials = {"api_token": "t", "account_id": "a", missing: ""}
+    adapter = CloudflareSynthesizer(model=MODEL, **credentials)
 
     with pytest.raises(RuntimeError, match="not configured"):
         await adapter.synthesize("q", [])

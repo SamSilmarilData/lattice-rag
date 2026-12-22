@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -80,8 +79,8 @@ class GroqSynthesizer:
     ) -> None:
         """Initializes the AsyncGroq client with configurable model and API key.
 
-        Without a key (argument or GROQ_API_KEY) the client stays unset and every call
-        raises, so the pool falls through to its next member instead of failing boot.
+        Without a key the client stays unset and every call raises, so the pool falls through
+        to its next member instead of failing boot. The environment is never read for one.
 
         ``timeout_seconds`` bounds each call: the whole buffered request, and each chunk
         (the first included) of a stream. A timeout raises like any provider failure.
@@ -92,14 +91,13 @@ class GroqSynthesizer:
         self.model = model
         self.max_tokens = max_tokens
         self.timeout_seconds = timeout_seconds
-        resolved_key = api_key or os.environ.get("GROQ_API_KEY")
         self.client: AsyncGroq | None
         if client is not None:
             self.client = client
-        elif resolved_key:
+        elif api_key:
             # No SDK retries either: waiting out a 429 here would stall the whole pool
             self.client = AsyncGroq(
-                api_key=resolved_key,
+                api_key=api_key,
                 max_retries=0,
                 timeout=timeout_seconds,
                 http_client=DefaultAsyncHttpxClient(

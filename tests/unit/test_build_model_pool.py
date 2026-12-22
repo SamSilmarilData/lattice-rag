@@ -31,6 +31,36 @@ def _config(*pool: ModelSpec, **overrides) -> AppConfig:
     return dataclasses.replace(base, llm_pool=pool or base.llm_pool, **overrides)
 
 
+@pytest.mark.parametrize(
+    ("provider", "empty"),
+    [
+        (GenerationProvider.GROQ, {"groq_api_key": SecretStr("")}),
+        (GenerationProvider.GEMINI, {"gemini_api_key": SecretStr("")}),
+        (GenerationProvider.CLOUDFLARE, {"cloudflare_api_token": SecretStr("")}),
+        (GenerationProvider.CLOUDFLARE, {"cloudflare_account_id": ""}),
+    ],
+)
+async def test_an_empty_key_in_the_config_turns_its_provider_off_whatever_the_environment_holds(
+    monkeypatch: pytest.MonkeyPatch, provider: GenerationProvider, empty: dict[str, object]
+):
+    for name in (
+        "GROQ_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID",
+    ):
+        monkeypatch.setenv(name, "from-the-environment")
+    credentials = {"cloudflare_api_token": SecretStr("t"), "cloudflare_account_id": "a"}
+    config = _config(ModelSpec(provider, "m"), **{**credentials, **empty})
+
+    [member] = build_model_pool(config)
+
+    assert config.missing_credentials(provider)
+    with pytest.raises(RuntimeError, match="not configured"):
+        await member.client.synthesize("q", [])
+
+
 def test_pool_members_follow_the_configured_order_with_their_adapters():
     pool = build_model_pool(
         _config(

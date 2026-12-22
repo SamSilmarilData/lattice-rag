@@ -315,7 +315,10 @@ def load_config(require_typesafe: bool = True) -> AppConfig:
     return AppConfig(
         typesafe_api_key=SecretStr(typesafe_key),
         groq_api_key=SecretStr(os.environ.get("GROQ_API_KEY", "")),
-        gemini_api_key=SecretStr(os.environ.get("GEMINI_API_KEY", "")),
+        # Google's SDK names it GOOGLE_API_KEY
+        gemini_api_key=SecretStr(
+            os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY", "")
+        ),
         cloudflare_api_token=SecretStr(os.environ.get("CLOUDFLARE_API_TOKEN", "")),
         cloudflare_account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID", ""),
         admin_api_key=SecretStr(os.environ.get("ADMIN_API_KEY", "")),
