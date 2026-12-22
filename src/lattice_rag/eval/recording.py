@@ -369,10 +369,8 @@ class RecordingTypeSafeClient:
             if assumed is not None:
                 return assumed
         recorded = self._recording.replay(key, self.kind)
-        watch = current_watch()
-        if watch is not None and self.kind is RecordKind.JUDGMENT:
-            watch.judgment_key = key
         if recorded is not None:
+            self._judged(key)
             return _response_of(recorded)
 
         if self._client is None:
@@ -400,7 +398,13 @@ class RecordingTypeSafeClient:
                 latency_ms=round(latency_ms, 1),
             )
         )
+        self._judged(key)
         return response
+
+    def _judged(self, key: str) -> None:
+        """Tell the running query's watch which recorded judgment its scores come from."""
+        if self.kind is RecordKind.JUDGMENT and (watch := current_watch()) is not None:
+            watch.judgment_key = key
 
     async def aclose(self) -> None:
         if self._client is not None:

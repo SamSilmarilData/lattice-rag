@@ -325,6 +325,7 @@ OTHER = "groq:other"
         ([*GOOD, sample(2, *FIRST)], "this report holds 0, 1, 2"),
         ([GOOD[0], sample(1, *SECOND, partial=True)], "Sample 1 is partial"),
         ([_failed(GOOD[0]), GOOD[1]], "Sample 0 is incomplete: no scores for b (provider_deg"),
+        ([GOOD[0], sample(1, *SECOND, gold_set_sha256="other")], "used another Gold Set than"),
         ([GOOD[0], _unverified(GOOD[1])], "Sample 1 is incomplete: Jev could not decide"),
         ([sample(0), sample(1)], "no scores for any query"),
         ([GOOD[0], sample(1, *SECOND[:3])], "different queries or metrics"),

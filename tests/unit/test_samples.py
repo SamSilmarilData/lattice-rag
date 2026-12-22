@@ -160,3 +160,12 @@ async def test_a_result_names_the_judgment_behind_its_scores(path, tmp_path):
     assert other.results[0].generation_key == fresh.results[0].generation_key
     assert other.results[0].judgment_key != fresh.results[0].judgment_key
     assert fresh.gold_set_sha256 == other.gold_set_sha256 is not None
+
+
+async def test_a_query_without_a_judgment_names_none(path, tmp_path):
+    run = Run(path, "first")
+    run.jev[RecordKind.JUDGMENT].fail = RuntimeError("down")
+
+    [report] = await run.evaluate_samples(write_files(tmp_path, 1), 1)
+
+    assert [(r.error, r.judgment_key) for r in report.results] == [("judge_error", None)]
