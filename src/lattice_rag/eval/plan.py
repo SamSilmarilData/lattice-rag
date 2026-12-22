@@ -104,7 +104,8 @@ class RunPlan:
         lines.append(f"Token cap: {cap:,} ({verdict})")
         if requests_left is not None:
             left, when = requests_left
-            lines.append(f"Requests left when the provider last said: {left} (at {when})")
+            short = f": fewer than the {requests} this run needs" if left < requests else ""
+            lines.append(f"Requests left when the provider last said: {left} (at {when}){short}")
         if report.failed_queries:
             failed = [f"{r.query_id} ({r.error})" for r in report.results if r.error is not None]
             lines.append(f"Could not be planned: {', '.join(failed)}")

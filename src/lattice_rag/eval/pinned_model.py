@@ -323,6 +323,8 @@ class PinnedModel:
                     query, context_chunks, graph_context, max_tokens=max_tokens, outcome=attempt
                 )
             except Exception as e:
+                if budget is not None and attempt.usage is not None:
+                    budget.spend(request, attempt.usage)
                 stated = attempt.rate_limit.retry_after_seconds if attempt.rate_limit else None
                 if stated is None and not _is_rate_limit(e):
                     _hand_over(attempt, outcome)

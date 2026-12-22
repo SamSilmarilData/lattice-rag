@@ -8,10 +8,15 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
+from lattice_rag.eval.cost import TokenBudget, TokenEstimator
+from lattice_rag.eval.pinned_model import PinnedModel
+from lattice_rag.token_usage import TokenUsage
+from lattice_rag.vocabulary import GenerationProvider
 from tests.unit.test_answer_replay import Run, write_files
 
 pytestmark = pytest.mark.usefixtures("small_gold_sets")
@@ -74,12 +79,51 @@ async def test_an_answer_without_reported_usage_counts_as_its_worst_case(tmp_pat
     assert report.completion == "token_cap"
 
 
+def test_usage_without_a_total_counts_as_the_worst_case():
+    budget = TokenBudget(10_000, TokenEstimator())
+
+    budget.spend({"max_tokens": 5000, "messages": "x" * 400}, TokenUsage(prompt=100))
+
+    assert budget.spent == 5100
+
+
+async def test_the_budget_weighs_the_request_as_it_is_sent():
+    """massive_context has a larger answer budget, and graph triples lengthen the prompt."""
+    seen: list[Any] = []
+    client = MagicMock()
+    client.generation_request = lambda *args, **kwargs: seen.append((args, kwargs)) or {}
+    client.synthesize = AsyncMock(return_value="An answer.")
+    pinned = PinnedModel(
+        GenerationProvider.GROQ, "m", client, budget=TokenBudget(100_000, TokenEstimator())
+    )
+
+    await pinned.synthesize("q", [{"text": "t"}], {"nodes": []}, max_tokens=1536)
+
+    assert seen == [(("q", [{"text": "t"}], {"nodes": []}), {"max_tokens": 1536})]
+
+
 async def test_a_blank_answer_counts_toward_the_cap(tmp_path: Path):
     run = _run(tmp_path / "r.jsonl", "first", *[{**BIG, "text": ""}] * 5)
 
     await run.evaluate(write_files(tmp_path, 5))
 
     assert run.groq.questions == ["q1", "q2"]
+
+
+async def test_a_failed_call_that_reports_usage_counts_toward_the_cap(tmp_path: Path):
+    """Cloudflare's adapter reports what a reasoning-only answer cost, then raises."""
+    run = _run(tmp_path / "r.jsonl", "first")
+
+    async def synthesize(*_: Any, outcome: Any, **__: Any) -> str:
+        outcome.usage = TokenUsage(prompt=400, completion=44_600, total=45_000)
+        raise RuntimeError("no text")
+
+    run.pinned.client.synthesize = synthesize
+
+    report = await run.evaluate(write_files(tmp_path, 5))
+
+    assert run.pinned.budget.spent == 90_000
+    assert report.completion == "token_cap"
 
 
 async def test_a_rate_limited_call_spends_nothing(tmp_path: Path):

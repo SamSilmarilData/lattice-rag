@@ -804,7 +804,7 @@ def run_eval(
     except RunRefusedError as e:
         raise click.UsageError(str(e)) from e
     eval_recording = access.recording
-    estimator = eval_recording.token_estimator(pinned.provider, pinned.model)
+    estimator = access.history.token_estimator(pinned.provider, pinned.model)
     budget = TokenBudget(token_cap, estimator)
 
     click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
@@ -821,7 +821,7 @@ def run_eval(
         plan = RunPlan({q.id: q.expected_route for q in gold_queries}, estimator)
         with eval_recording.planning(plan):
             planned = await run()
-        left = eval_recording.requests_left(pinned.provider, pinned.model)
+        left = access.history.requests_left(pinned.provider, pinned.model)
         for line in plan.lines(planned, cap=token_cap, requests_left=left):
             click.echo(line)
         return planned
@@ -871,12 +871,14 @@ def run_eval(
             _print_results(resp, pinned.label)
             if resp.completion == EvalCompletion.TOKEN_CAP and budget.refused_call is not None:
                 needed = budget.refused_call
+                # Another refresh would open a new, empty recording
+                how = "without --replay refresh and with" if replay == "refresh" else "with"
                 click.echo(
                     f"  Spent {budget.spent:,} of {token_cap:,} tokens; the next call could use "
                     f"{needed:,}"
                 )
                 click.echo(
-                    f"  To continue, run the same command with --recording {eval_recording.path}"
+                    f"  To continue, run the same command {how} --recording {eval_recording.path}"
                     if needed <= token_cap
                     else f"  Raise --token-cap to at least {needed:,}"
                 )

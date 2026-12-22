@@ -302,17 +302,23 @@ class EvalRecording:
         Their prompts may have changed since, so they may, but need not, be asked again.
         """
         return frozenset(
-            e.query_id
+            e.query_id for e in self._answers_of(provider, model) if e.query_id is not None
+        )
+
+    def _answers_of(self, provider: GenerationProvider, model: str) -> Iterator[Entry]:
+        """The recorded answers from one model, in the order they were made."""
+        return (
+            e
             for e in self._entries.values()
-            if e.query_id is not None and (e.provider, e.requested_model) == (provider, model)
+            if (e.provider, e.requested_model) == (provider, model)
         )
 
     def token_estimator(self, provider: GenerationProvider, model: str) -> TokenEstimator:
         """An estimator fitted to what this recording's answers from the model cost."""
         return TokenEstimator(
             (e.request, msgspec.convert(e.usage, TokenUsage))
-            for e in self._entries.values()
-            if e.request is not None and (e.provider, e.requested_model) == (provider, model)
+            for e in self._answers_of(provider, model)
+            if e.request is not None
         )
 
     def requests_left(self, provider: GenerationProvider, model: str) -> tuple[int, str] | None:
@@ -320,10 +326,8 @@ class EvalRecording:
         ``None`` when no recorded answer says."""
         said = [
             (e.time, e.rate_limit.remaining_requests)
-            for e in self._entries.values()
-            if (e.provider, e.requested_model) == (provider, model)
-            and e.rate_limit is not None
-            and e.rate_limit.remaining_requests is not None
+            for e in self._answers_of(provider, model)
+            if e.rate_limit is not None and e.rate_limit.remaining_requests is not None
         ]
         if not said:
             return None

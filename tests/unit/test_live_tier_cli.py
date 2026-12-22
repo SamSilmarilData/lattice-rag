@@ -86,6 +86,7 @@ def test_eval_writes_the_report_to_output(mocked_live_eval, tmp_path: Path):
     result = CliRunner().invoke(cli.main, ["eval", "--output", str(out)])
 
     assert result.exit_code == 0, result.output
+    assert "Max Regression Delta:    +0.0000" in result.output
     written = msgspec.json.decode(out.read_bytes(), type=EvalRunResponse)
     assert written.mean_answer_correctness == 0.85
     assert written.results[0].query == "q"
@@ -1421,6 +1422,7 @@ def test_a_cap_that_allows_nothing_is_a_usage_error(mocked_live_eval, cap):
     ("refused_call", "advice"),
     [
         (900, "To continue, run the same command with --recording eval_recording.jsonl"),
+        (5000, "To continue, run the same command with --recording eval_recording.jsonl"),
         (6000, "Raise --token-cap to at least 6,000"),  # no rerun could ever make this call
     ],
 )
@@ -1442,6 +1444,26 @@ def test_a_capped_run_exits_incomplete_and_says_how_to_go_on(
     assert "token cap): 1 queries not reached: q2" in result.output
     assert f"Spent 4,500 of 5,000 tokens; the next call could use {refused_call:,}" in result.output
     assert advice in result.output
+
+
+def test_a_capped_refresh_is_not_continued_with_another_refresh(mocked_live_eval, recorded):
+    """Another refresh would open yet another empty recording and pay for everything again."""
+
+    async def run_evaluation(**_: object) -> EvalRunResponse:
+        cli._build_harness.call_args.kwargs["budget"].refused_call = 900
+        return msgspec.structs.replace(
+            _report(passed=False), completion=EvalCompletion.TOKEN_CAP, not_reached=["q2"]
+        )
+
+    mocked_live_eval.run_evaluation = run_evaluation
+
+    output = CliRunner().invoke(cli.main, ["eval", "--replay", "refresh"]).output
+
+    # The new file, not the one the refresh ignored
+    assert (
+        "To continue, run the same command without --replay refresh and with "
+        "--recording eval_recording-" in output
+    )
 
 
 @pytest.fixture
@@ -1482,6 +1504,27 @@ def test_a_plan_needs_no_keys_and_no_recording(planned, monkeypatch, tmp_path: P
     assert list(tmp_path.glob("*.jsonl")) == []
 
 
+def test_a_plan_of_a_refresh_estimates_from_the_recording_it_ignores(
+    planned, monkeypatch, tmp_path: Path
+):
+    from lattice_rag.eval import access
+
+    fitted: list[str] = []
+    real = access.EvalRecording.token_estimator
+
+    def token_estimator(self: access.EvalRecording, *args: object) -> object:
+        fitted.append(self.path.name)
+        return real(self, *args)
+
+    monkeypatch.setattr(access.EvalRecording, "token_estimator", token_estimator)
+    (tmp_path / cli.DEFAULT_EVAL_RECORDING).write_text("")
+
+    result = CliRunner().invoke(cli.main, ["eval", "--plan", "--replay", "refresh"])
+
+    assert result.exit_code == 0, result.output
+    assert fitted == [cli.DEFAULT_EVAL_RECORDING]
+
+
 def test_a_plan_that_could_not_cover_a_query_exits_incomplete(planned):
     failed = EvalQueryResult(
         query="q", passed=False, query_id="hi", error=EvalQueryError.PIPELINE_ERROR
@@ -1492,6 +1535,39 @@ def test_a_plan_that_could_not_cover_a_query_exits_incomplete(planned):
 
     assert result.exit_code == 3
     assert "Could not be planned: hi (pipeline_error)" in result.output
+
+
+def test_a_plan_reads_the_pinned_models_usage_and_remaining_requests(
+    planned, tmp_path: Path, monkeypatch
+):
+    from lattice_rag.eval.current_query import working_on
+
+    entry = {
+        "key": "v1:a", "kind": "generation", "query_id": "hi", "provider": "groq",
+        "requested_model": "some-model", "response_model": None, "response": {"answer": "a"},
+        "request": {"max_tokens": 50, "messages": "x" * 100},
+        "usage": {"prompt": 100, "completion": 7, "total": 107},
+        "rate_limit": {"remaining_requests": 0},
+        "time": "2026-12-22T00:00:00+00:00", "latency_ms": 1.0,
+    }  # fmt: skip
+    (tmp_path / cli.DEFAULT_EVAL_RECORDING).write_text(json.dumps(entry) + "\n")
+
+    async def run_evaluation(**_: object) -> EvalRunResponse:
+        made_with = cli._build_harness.call_args.kwargs
+        with working_on("hi"):
+            made_with["recording"].plan.answer({"max_tokens": 50, "messages": "x" * 200})
+        # The run's own cap is fitted to the same measurements: 200 for the prompt, 50 to answer
+        assert not made_with["budget"].allows({"max_tokens": 50, "messages": "x" * 200})
+        assert made_with["budget"].refused_call == 250
+        return planned.planning_report
+
+    planned.run_evaluation = run_evaluation
+
+    output = CliRunner().invoke(cli.main, ["eval", "--plan", "--token-cap", "240"]).output
+
+    assert "~207 (estimated) in 1 requests" in output
+    assert "Token cap: 240 (over it" in output
+    assert "last said: 0 (at 2026-12-22T00:00:00+00:00): fewer than the 1 this run needs" in output
 
 
 def test_a_plan_leaves_a_damaged_last_line_alone(planned, recorded):

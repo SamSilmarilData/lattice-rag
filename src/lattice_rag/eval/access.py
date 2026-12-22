@@ -42,6 +42,8 @@ class RunAccess:
     missing_model: list[str]
     # Replay without calls first, to see whether the recording leaves anything to ask
     check_first: bool
+    # Where estimates come from: the run's recording, or the one a planned refresh ignores
+    history: EvalRecording
 
     async def evaluate(
         self, run: Callable[[], Awaitable[EvalRunResponse]], say: Callable[[str], None]
@@ -88,6 +90,7 @@ def open_recording(
         RunRefusedError: The mode needs a missing key or recording, or the file is malformed.
     """
     no_jev, no_model = list(missing_jev), list(missing_model)
+    ignored = path
     if mode is ReplayMode.ONLY and not path.exists():
         raise RunRefusedError(f"There is no Eval Recording at {path} to replay.")
     if mode is ReplayMode.REFRESH:
@@ -103,13 +106,16 @@ def open_recording(
         may_call -= {RecordKind.GENERATION}
     try:
         recording = EvalRecording(path, may_call=may_call)
+        history = recording
+        if planning and mode is ReplayMode.REFRESH:
+            history = EvalRecording(ignored, may_call=frozenset())
     except ValueError as e:
         raise RunRefusedError(str(e)) from e
     # Without every key, `auto` first has to see what the recording leaves to ask
     check_first = mode is ReplayMode.AUTO and bool(no_jev or no_model) and not planning
     if check_first and not len(recording):
         raise _keys_missing(no_jev + no_model, f"nothing is recorded in {path}")
-    return RunAccess(recording, no_jev, no_model, check_first)
+    return RunAccess(recording, no_jev, no_model, check_first, history)
 
 
 def _keys_missing(names: list[str], why: str) -> RunRefusedError:

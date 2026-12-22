@@ -45,7 +45,10 @@ async def test_only_the_chosen_queries_run(path: Path, tmp_path: Path, chosen, r
     ("chosen", "named"),
     [
         ({"query_ids": ["q1", "q9", "q8"]}, "q8, q9"),
-        ({"slices": ["factoid", "multihop"]}, "multihop"),  # a real Slice this set lacks
+        (
+            {"slices": ["factoid", "multihop"]},
+            "multihop; it has factoid",
+        ),  # a real Slice this set lacks
     ],
 )
 async def test_an_unknown_id_or_slice_is_refused_before_any_call(
@@ -93,6 +96,12 @@ async def test_a_partial_run_lists_queries_below_the_floor_without_failing_them(
 
     markdown = EvalRunner.format_markdown_report(report)
     assert "  - below the floor: q1" in markdown
+
+    whole = EvalRunner.format_markdown_report(
+        await Run(path, "first").evaluate((dataset, baseline))
+    )
+    assert "  - below the floor, failing: q1" in whole
+    assert "- **Regression Delta**: +0.0000" in whole
 
 
 async def test_a_whole_run_is_not_partial(path: Path, tmp_path: Path):
