@@ -142,7 +142,10 @@ def test_an_incomplete_sample_outweighs_a_failed_gate(mocked_live_eval):
     assert CliRunner().invoke(cli.main, ["eval", "--samples", "2"]).exit_code == 3
 
 
-def test_a_keyless_run_names_the_sample_that_lacks_a_request(mocked_live_eval, monkeypatch):
+@pytest.mark.parametrize("first_lacks_it", [True, False])
+def test_a_keyless_run_names_the_sample_that_lacks_a_request(
+    mocked_live_eval, monkeypatch, first_lacks_it
+):
     monkeypatch.setenv("GROQ_API_KEY", "")
     entry = {
         "key": "k", "kind": "route", "requested_model": "m", "response_model": "m",
@@ -155,7 +158,10 @@ def test_a_keyless_run_names_the_sample_that_lacks_a_request(mocked_live_eval, m
         not_reached=["eval_02"],
         unresolved=[UnresolvedRequest("eval_02", RecordKind.GENERATION)],
     )
-    mocked_live_eval.run_evaluation.side_effect = [missing, missing]
+    mocked_live_eval.run_evaluation.side_effect = [
+        missing if first_lacks_it else _report(),
+        missing,
+    ]
 
     result = CliRunner().invoke(cli.main, ["eval", "--samples", "2"])
 

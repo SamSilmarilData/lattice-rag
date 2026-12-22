@@ -395,8 +395,30 @@ def test_measuring_without_a_baseline_file_says_so(files):
     assert "Evaluation baseline not found" in done.output
 
 
-def test_a_folder_is_no_report(tmp_path):
-    assert CliRunner().invoke(cli.main, ["measure-baseline", str(tmp_path)]).exit_code == 2
+@pytest.mark.parametrize("content", [None, "{oops"])
+def test_a_gold_set_that_cannot_be_read_is_refused(files, content):
+    files.measure(*GOOD)
+    if content is None:
+        files.dataset.unlink()
+    else:
+        files.dataset.write_text(content)
+    args = ["--baseline", str(files.baseline), "--recording", str(files.recording)]
+    args += ["--dataset", str(files.dataset)]
+
+    done = CliRunner().invoke(cli.main, ["measure-baseline", str(files.report), *args])
+
+    assert done.exit_code == 1
+    assert "Gold Set" in done.output
+
+
+def test_a_folder_is_no_report(files, tmp_path):
+    files.recording.touch()
+    args = ["--recording", str(files.recording)]
+
+    done = CliRunner().invoke(cli.main, ["measure-baseline", str(tmp_path), *args])
+
+    assert done.exit_code == 2
+    assert "is a directory" in done.output
 
 
 def test_the_working_recording_is_the_default(files, monkeypatch):
@@ -501,7 +523,7 @@ def test_a_third_class_continues_the_second_ones_recording(files):
     assert list(measured.prompts) == ["arm", "avx2", "avx512_vnni"]
 
 
-@pytest.mark.parametrize("gold", [["a", "b", "c", "d", "e"], ["a", "b", "c", "x"]])
+@pytest.mark.parametrize("gold", [["a", "b", "c", "d", "e"], ["a", "b", "c"]])
 def test_measuring_refuses_samples_of_another_gold_set(files, gold):
     before = files.baseline.read_text()
 
