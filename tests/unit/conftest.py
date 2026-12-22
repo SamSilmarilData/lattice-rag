@@ -13,7 +13,7 @@ import pytest
 
 def _is_this_machine(host: str | bytes | None) -> bool:
     name = host.decode() if isinstance(host, bytes) else host
-    if not name or name == "localhost":
+    if name is None or name == "localhost":
         return True
     try:
         return ipaddress.ip_address(name).is_loopback
@@ -75,11 +75,12 @@ def no_outside_network() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def isolated_database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Give each unit test its own LatticeDB file.
+def isolated_storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Give each unit test its own LatticeDB file and an in-process Redis.
 
-    Without it, a test that boots the app opens the ``LATTICEDB_PATH`` from ``.env``, the
-    developer's real database, and tests running in parallel fight over its lock. A test
-    that sets ``LATTICEDB_PATH`` itself still wins: its ``setenv`` runs after this one.
+    Without it, a test that boots the app uses the ``LATTICEDB_PATH`` and ``REDIS_URL`` from
+    ``.env``: the developer's real database, whose lock parallel tests fight over, and their
+    real Redis. A test that sets either itself still wins: its ``setenv`` runs after this one.
     """
     monkeypatch.setenv("LATTICEDB_PATH", str(tmp_path / "unit.db"))
+    monkeypatch.setenv("REDIS_URL", "embedded")

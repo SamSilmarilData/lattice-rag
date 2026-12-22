@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import socket
 import subprocess
 import sys
@@ -110,6 +111,11 @@ def test_every_unit_test_runs_with_the_outside_network_refused(
     assert "tried to leave the machine: getaddrinfo('provider.invalid')" in run.stdout
 
 
+def test_a_unit_test_never_uses_the_redis_or_database_from_the_environment(tmp_path: Path):
+    assert os.environ["REDIS_URL"] == "embedded"
+    assert Path(os.environ["LATTICEDB_PATH"]).parent == tmp_path
+
+
 def test_a_swallowed_outside_connection_still_fails_the_test_and_names_the_host():
     """As the Model Pool does: it swallows a provider's error and falls through to the FAQ."""
     with (
@@ -173,7 +179,7 @@ def test_connect_ex_still_returns_its_result():
         assert client.connect_ex(server.getsockname()) == 0
 
 
-@pytest.mark.parametrize("host", [None, "", "localhost", b"localhost", "::1"])
+@pytest.mark.parametrize("host", [None, "localhost", b"localhost", "::1"])
 def test_looking_up_this_machine_is_allowed(host: str | bytes | None):
     with outside_network_refused():
         found = socket.getaddrinfo(host, 80, type=socket.SOCK_STREAM)
