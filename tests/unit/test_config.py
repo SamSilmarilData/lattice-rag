@@ -23,6 +23,22 @@ def test_load_config_success(monkeypatch: pytest.MonkeyPatch):
     assert cfg.port == 8888
 
 
+@pytest.mark.parametrize(
+    ("gemini", "google", "expected"),
+    [("g", "other", "g"), ("", "other", "other"), (None, "other", "other"), (None, None, "")],
+)
+def test_the_gemini_key_may_be_named_google_api_key(
+    monkeypatch: pytest.MonkeyPatch, gemini: str | None, google: str | None, expected: str
+):
+    for name, value in (("GEMINI_API_KEY", gemini), ("GOOGLE_API_KEY", google)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    assert load_config().gemini_api_key.get_secret_value() == expected
+
+
 def test_load_config_missing_typesafe_key_raises_exit(monkeypatch: pytest.MonkeyPatch):
     """Verify load_config fails fast if TYPESAFE_API_KEY is not set."""
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)

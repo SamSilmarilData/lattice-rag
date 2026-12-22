@@ -79,9 +79,8 @@ async def test_groq_synthesizer_error_sanitization(mock_groq_client):
 
 
 @pytest.mark.asyncio
-async def test_groq_without_key_constructs_and_raises_on_use(monkeypatch):
+async def test_groq_without_key_constructs_and_raises_on_use():
     """A missing GROQ_API_KEY must not crash construction; calls raise so the cascade degrades."""
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
     synthesizer = GroqSynthesizer(api_key=None)
     assert synthesizer.client is None
     with pytest.raises(RuntimeError, match="not configured"):

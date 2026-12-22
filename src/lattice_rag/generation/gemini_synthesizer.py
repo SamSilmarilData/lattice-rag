@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -86,8 +85,8 @@ class GeminiSynthesizer:
     ) -> None:
         """Initializes the Gemini genai client with configurable model and API key.
 
-        Without a key (argument, GEMINI_API_KEY or GOOGLE_API_KEY) the client stays unset
-        and every call raises, so the pool falls through instead of failing boot.
+        Without a key the client stays unset and every call raises, so the pool falls through
+        instead of failing boot. The environment is never read for one.
 
         ``timeout_seconds`` bounds each call: the whole buffered request, and each chunk
         (the first included) of a stream. A timeout raises like any provider failure.
@@ -100,15 +99,12 @@ class GeminiSynthesizer:
         self.thinking = thinking
         self.max_output_tokens = max_output_tokens
         self.timeout_seconds = timeout_seconds
-        resolved_key = (
-            api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        )
         self.client: genai.Client | None
         if client is not None:
             self.client = client
-        elif resolved_key:
+        elif api_key:
             self.client = genai.Client(
-                api_key=resolved_key,
+                api_key=api_key,
                 http_options=types.HttpOptions(timeout=int(timeout_seconds * 1000)),
             )
         else:
