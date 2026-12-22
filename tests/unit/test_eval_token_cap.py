@@ -133,6 +133,7 @@ async def test_a_rate_limited_call_spends_nothing(tmp_path: Path):
     await run.evaluate(write_files(tmp_path, 2))
 
     assert run.groq.questions == ["q1", "q2", "q2"]
+    assert run.pinned.budget.spent == 90_000
 
 
 async def test_without_a_cap_nothing_is_counted(tmp_path: Path):

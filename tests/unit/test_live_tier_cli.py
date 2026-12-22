@@ -1048,6 +1048,14 @@ def test_only_mode_without_a_recording_is_a_usage_error(mocked_live_eval):
     mocked_live_eval.run_evaluation.assert_not_called()
 
 
+def test_auto_without_keys_names_every_missing_one(mocked_live_eval, recorded, monkeypatch):
+    _without_keys(monkeypatch, *_KEYS)
+
+    output = CliRunner().invoke(cli.main, ["eval"]).output
+
+    assert "TYPESAFE_API_KEY, GROQ_API_KEY not set: replaying first" in output
+
+
 def test_auto_without_keys_reports_a_fully_recorded_run(mocked_live_eval, recorded, monkeypatch):
     _without_keys(monkeypatch, *_KEYS)
     allowed = _script_runs(mocked_live_eval, _report())

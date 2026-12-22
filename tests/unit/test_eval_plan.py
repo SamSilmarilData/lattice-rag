@@ -166,6 +166,12 @@ def test_usage_without_its_parts_is_not_measured(usage):
     assert TokenEstimator([(request, usage)]).expected(request) == 1150
 
 
+def test_a_prompt_reported_as_zero_tokens_does_not_break_the_estimate():
+    request = {"max_tokens": 10, "messages": "x" * 4000}
+
+    assert TokenEstimator([(request, TokenUsage(prompt=0, completion=9))]).at_most(request) == 1010
+
+
 def test_the_plan_in_words():
     """One known prompt, and one Jev has not decided. The larger request comes first: a run
     keeps the largest answer budget free, whichever call comes last."""
