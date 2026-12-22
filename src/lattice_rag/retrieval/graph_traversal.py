@@ -16,7 +16,8 @@ DEFAULT_HOPS = 1
 
 
 class GraphTraverser:
-    """Stage 2: 1-hop (2 when forced) graph traversal over LatticeDB edges (in-process pointer walk)."""
+    """Stage 2: 1-hop (2 when forced) graph traversal over LatticeDB edges (in-process
+    pointer walk)."""
 
     def __init__(self, store: LatticeStore, forced_hops: int | None = None):
         """Initialize GraphTraverser.
@@ -24,8 +25,9 @@ class GraphTraverser:
         Args:
             store: The LatticeDB store instance.
             forced_hops: Walk this many hops on the retrieval Route (``hybrid``) instead
-                of :data:`DEFAULT_HOPS`; ``massive_context`` keeps its own. Eval-only: the Route ablation (#46,
-                ADR-0003) sets it through ``lattice-rag eval --force-hops``; the app never does.
+                of :data:`DEFAULT_HOPS`; ``massive_context`` keeps its own. Eval-only: the
+                Route ablation (#46, ADR-0003) sets it through ``lattice-rag eval --force-hops``;
+                the app never does.
         """
         if forced_hops is not None and forced_hops not in (1, 2):
             raise ValueError(f"forced_hops must be 1 or 2 hops, got {forced_hops}")

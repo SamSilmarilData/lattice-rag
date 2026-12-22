@@ -120,7 +120,7 @@ class DocumentIngester:
         chunk_overlap: int | None = None,
         replace: bool = False,
     ) -> IngestStats:
-        """Ingest a text document: chunk, embed, extract entities/relations, and commit to LatticeDB.
+        """Ingest a text document: chunk, embed, extract entities/relations, commit to LatticeDB.
 
         With ``replace``, an existing document with this ``doc_id`` is deleted and the new
         version inserted in one transaction; a failed replace leaves the old one intact.

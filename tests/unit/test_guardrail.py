@@ -31,7 +31,7 @@ async def test_guardrail_empty_chunks():
 
 @pytest.mark.asyncio
 async def test_guardrail_filtering_above_and_below_threshold():
-    """Verify batched Noul filtering prunes chunks below threshold=0.50 and preserves those above."""
+    """Verify batched Noul filtering prunes chunks below threshold=0.50 and keeps those above."""
     mock_client = AsyncMock()
     # 3 chunks: chunk 0 passes (0.85), chunk 1 fails (0.30), chunk 2 passes (0.60)
     mock_response = SimpleNamespace(

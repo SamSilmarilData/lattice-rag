@@ -61,6 +61,7 @@ lattice-rag/
 ├── eval_dataset.json            # Gold Set v2 (format 2.0.0): corpus + 30 sliced queries with verbatim Gold Passages
 ├── eval_baseline.json           # Tracked main-branch baseline metrics & gate thresholds
 ├── .github/workflows/           # GitHub Actions CI/CD workflows
+│   ├── audit.yml                # Daily dependency audit
 │   ├── eval-gate.yml            # PR gate: lint, unit tests, studio build, Hermetic Tier
 │   └── live-tier.yml            # Advisory Live Tier (Jev-judged), on demand
 ├── docs/                        # In-depth architectural guides

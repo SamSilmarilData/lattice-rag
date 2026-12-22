@@ -13,7 +13,6 @@ import re
 from pathlib import Path
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 DIAGRAMS = ROOT / "docs" / "diagrams"
@@ -70,12 +69,8 @@ def test_d10_shows_the_baseline_gate_numbers(variant: str) -> None:
 
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_d10_shows_the_tools_the_lint_job_runs(variant: str) -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/eval-gate.yml").read_text("utf-8"))
-    runs = [
-        step["run"]
-        for step in workflow["jobs"]["lint"]["steps"]
-        if "run" in step and step["name"] != "Install Dependencies"
-    ]
-    tools = " · ".join(dict.fromkeys(run.split()[0] for run in runs))
+    # The lint job runs this script (test_check_script.py)
+    script = (ROOT / "scripts/check.sh").read_text("utf-8")
+    tools = " · ".join(dict.fromkeys(re.findall(r"^ +step (\S+)", script, re.M)))
 
     assert tools in _texts(DIAGRAMS / f"d10-cicd-pipeline-{variant}", "text")
