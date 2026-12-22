@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -114,3 +118,19 @@ def test_server_main_boots_without_typesafe_key(monkeypatch):
     server.main(port=9124)
     assert started["served"] is True
     assert started["port"] == 9124
+
+
+def test_importing_the_cli_loads_no_heavy_module():
+    """Every command, `--help` included, pays for what ``cli.py`` imports at the top."""
+    code = "import sys; old = {*sys.modules}; import lattice_rag.cli; print(*{*sys.modules} - old)"
+    # This checkout's code, also from a worktree
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env
+    )
+
+    loaded = set(out.stdout.split())
+    ours = {m for m in loaded if m.startswith("lattice_rag.")}
+    assert ours == {"lattice_rag.cli", "lattice_rag.eval_command", "lattice_rag.harness"}
+    packages = {m.split(".")[0] for m in loaded} - sys.stdlib_module_names
+    assert packages == {"click", "lattice_rag"}

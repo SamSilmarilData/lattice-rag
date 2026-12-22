@@ -34,9 +34,9 @@ def _wire_total(body: dict[str, Any]) -> int:
 
 
 async def sample(member: str, queries: int) -> int:
-    from lattice_rag.cli import _build_harness, _close_harness
     from lattice_rag.eval import EvalRunner, JevEvaluator
     from lattice_rag.eval.runner import token_summary
+    from lattice_rag.harness import build_harness, close_harness
 
     responses: list[tuple[int, int]] = []
     header_names: set[str] = set()
@@ -53,7 +53,7 @@ async def sample(member: str, queries: int) -> int:
         return response
 
     httpx.AsyncClient.send = recording_send  # type: ignore[method-assign]
-    harness = await _build_harness()
+    harness = await build_harness()
     judge = JevEvaluator(api_key=harness["config"].typesafe_api_key)
     try:
         report = await EvalRunner(
@@ -63,7 +63,7 @@ async def sample(member: str, queries: int) -> int:
         ).run_evaluation(limit=queries)
     finally:
         await judge.close()
-        await _close_harness(harness)
+        await close_harness(harness)
         httpx.AsyncClient.send = send  # type: ignore[method-assign]
 
     total, per_model = token_summary(report)

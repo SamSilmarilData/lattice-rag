@@ -339,6 +339,6 @@ Result (2026-10-27, Model Pool, `long_context` Slice, 10 queries, 0 errors; fait
 
 0.50 and 0.35 are within the 0.06 tolerance, a tie, so the per-route threshold is kept: **`GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD=0.35`** is the default. Skip does not beat the best threshold by more than 0.06 on any metric, so `GUARDRAIL_SKIP_MASSIVE_CONTEXT` stays `false` (a skipped guardrail would leave every `massive_context` answer Unverified and out of Tier 1; `test_phase5_switches.py` checks this). Caveat: the arms were answered by a mix of pool models, and only 2 of 10 queries had the same model in all three arms, so this comparison is noisier than #47's.
 
-The kept configuration of #47 and #48 is the `AppConfig` default, which `app.py` `lifespan()` and `cli.py` `_build_harness()` both read, and is recorded in `.env.example`. An arm overrides it through the environment.
+The kept configuration of #47 and #48 is the `AppConfig` default, which `app.py` `lifespan()` and `harness.py` `build_harness()` both read, and is recorded in `.env.example`. An arm overrides it through the environment.
 
 Container images are built by Cloud Run from source at deploy time (`scripts/deploy_cloud_run.sh`); CI neither builds nor publishes them. Run `scripts/check_image.sh` on a Mac before deploying a change to the `Dockerfile` or the dependencies: it builds the image with Apple's `container`, checks its dependency versions against `pyproject.toml`, and boots the server.
