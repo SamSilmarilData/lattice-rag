@@ -51,7 +51,7 @@ def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, Non
 
 
 def _print_results(resp: EvalRunResponse, pinned: str) -> None:
-    """Print a run's scores per query, its means and tokens, and whether the gate passed."""
+    """Print one Sample's scores per query, its means and tokens, and whether the gate passed."""
     from lattice_rag.api.dtos import EvalCompletion
     from lattice_rag.eval.gate import format_metric
     from lattice_rag.eval.runner import (
@@ -187,6 +187,15 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     metavar="SLICE",
     help="Run only this Slice (repeatable); partial, as with --query.",
 )
+@click.option(
+    "--samples",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="Draw this many Samples: each asks again for every Route, Noul decision and answer. "
+    "Samples already recorded are replayed, so raising the number pays only for the new ones. "
+    "Each is gated on its own, and --output becomes a list with one report per Sample.",
+)
 @_crash_is_no_gate_result
 def run_eval(
     dataset: str,
@@ -201,12 +210,13 @@ def run_eval(
     token_cap: int,
     query_ids: tuple[str, ...],
     slices: tuple[str, ...],
+    samples: int,
 ) -> None:
     """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline.
 
     \b
-    Exit codes: 0 the gate passed (or failed, with --no-fail-on-regression), or a partial
-                  run or a plan finished
+    Exit codes: 0 the gate passed for every Sample (or failed, with
+                  --no-fail-on-regression), or a partial run or a plan finished
                 1 the gate failed
                 2 the run was refused: a bad option, file or missing key
                 3 the run is incomplete, so the gate was not decided
@@ -273,7 +283,7 @@ def run_eval(
             f"graph_context={graph_mode or 'from config'}\n"
         )
 
-    async def _plan(run: Callable[[], Awaitable[EvalRunResponse]]) -> EvalRunResponse:
+    async def _plan(run: Callable[[], Awaitable[list[EvalRunResponse]]]) -> list[EvalRunResponse]:
         gold_queries = load_gold_set(dataset).queries
         plan = RunPlan({q.id: q.expected_route for q in gold_queries}, estimator)
         with eval_recording.planning(plan):
@@ -283,7 +293,7 @@ def run_eval(
             click.echo(line)
         return planned
 
-    async def _run(scratch: str) -> EvalRunResponse:
+    async def _run(scratch: str) -> list[EvalRunResponse]:
         # The run seeds its own database, so the harness gets an empty one: the served one
         # may be locked by a server or another eval
         h = await build_harness(
@@ -306,27 +316,33 @@ def run_eval(
             recorded_answers=eval_recording.answered_queries(pinned.provider, pinned.model),
         )
 
-        async def evaluate() -> EvalRunResponse:
-            return await runner.run_evaluation(
+        async def evaluate() -> list[EvalRunResponse]:
+            return await runner.run_samples(
                 dataset_path=dataset,
                 baseline_path=baseline,
                 use_temp_db=True,
                 query_ids=query_ids,
                 slices=slices,
+                samples=samples,
             )
 
         try:
             if plan_only:
                 return await _plan(evaluate)
-            resp = await access.evaluate(evaluate, click.echo)
+            reports = await access.evaluate(evaluate, click.echo)
             if output:
                 import msgspec
 
-                Path(output).write_bytes(msgspec.json.encode(resp))
+                Path(output).write_bytes(
+                    msgspec.json.encode(reports if samples > 1 else reports[0])
+                )
                 click.echo(f"Report written to {output}")
 
-            _print_results(resp, pinned.label)
-            if resp.completion == EvalCompletion.TOKEN_CAP and budget.refused_call is not None:
+            for resp in reports:
+                if samples > 1:
+                    click.echo(f"\nSample {resp.sample}")
+                _print_results(resp, pinned.label)
+            if budget.refused_call is not None:
                 needed = budget.refused_call
                 # Another refresh would open a new, empty recording
                 how = "without --replay refresh and with" if replay == "refresh" else "with"
@@ -339,7 +355,7 @@ def run_eval(
                     if needed <= token_cap
                     else f"  Raise --token-cap to at least {needed:,}"
                 )
-            return resp
+            return reports
         finally:
             await judge_client.aclose()
             await close_harness(h)
@@ -350,7 +366,7 @@ def run_eval(
     click.echo("")
     try:
         with tempfile.TemporaryDirectory() as scratch:
-            resp = asyncio.run(_run(scratch))
+            reports = asyncio.run(_run(scratch))
     except (GoldSetError, RunRefusedError, FileNotFoundError) as e:
         if isinstance(e, FileNotFoundError) and Path(dataset).exists():
             raise
@@ -359,8 +375,8 @@ def run_eval(
         eval_recording.close()
     if plan_only:
         # A query that failed is missing from the plan
-        sys.exit(EXIT_INCOMPLETE if resp.failed_queries else 0)
-    if resp.completion != EvalCompletion.COMPLETE:
+        sys.exit(EXIT_INCOMPLETE if any(r.failed_queries for r in reports) else 0)
+    if any(r.completion != EvalCompletion.COMPLETE for r in reports):
         sys.exit(EXIT_INCOMPLETE)
-    if fail_on_regression and resp.passed_gate is False:
+    if fail_on_regression and any(r.passed_gate is False for r in reports):
         sys.exit(1)

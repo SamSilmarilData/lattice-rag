@@ -32,6 +32,7 @@ def _state(*, degraded: bool, provider: str, model: str | None = None) -> Simple
         degraded=degraded,
         route="hybrid",
         route_verified=True,
+        unverified=False,
         provider=provider,
         model=model,
         usage_by_model={},
@@ -58,7 +59,7 @@ def files(tmp_path: Path) -> tuple[Path, Path]:
     base.write_text(
         json.dumps(
             {
-                "version": "3.0.0",
+                "version": "2.0.0",
                 "metrics": {"faithfulness": 0.85},
                 "gate_thresholds": {
                     "max_regression_delta": 0.06,
@@ -118,6 +119,8 @@ async def test_healthy_retry_is_judged_normally(files):
     res = resp.results[0]
     assert res.error is None
     assert (res.provider, res.model) == ("groq", "openai/gpt-oss-120b")
+    # The production Model Pool, as in an Eval Job: nothing a baseline could be measured from
+    assert (resp.pinned_model, resp.kernel_class, resp.gold_set_sha256) == (None, None, None)
 
 
 async def test_healthy_first_answer_is_not_retried_and_records_provider(files):

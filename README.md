@@ -224,8 +224,9 @@ lattice-rag eval --plan
 # Only some queries or Slices, spending at most 20k generation tokens (a partial report: no gate verdict)
 lattice-rag eval --query eval_07 --slice multihop --token-cap 20000
 
-# Re-measure the baseline and tolerance from three Live Tier reports, each run with its own new --recording file
-lattice-rag measure-baseline run1.json run2.json run3.json
+# Re-measure the baseline and tolerance from two Samples (independent draws); recorded Samples are replayed
+lattice-rag eval --samples 2 --recording eval_recording-baseline.jsonl --output samples.json
+lattice-rag measure-baseline samples.json --recording eval_recording-baseline.jsonl
 ```
 
 ---

@@ -8,12 +8,12 @@ keeping every candidate Chunk. Prompts built on an assumption are marked approxi
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 from typesafe_sdk import SystemOneResponse
 
-from lattice_rag.eval.current_query import current_query_id
+from lattice_rag.eval.current_query import current_query_id, current_sample
 from lattice_rag.vocabulary import RecordKind, Route
 
 if TYPE_CHECKING:
@@ -40,7 +40,8 @@ class RunPlan:
         self._headroom = 0
 
     def missing(self) -> dict[RecordKind, list[str]]:
-        """The query ids whose request of each kind is not recorded; no kind without one."""
+        """The query ids whose request of each kind is not recorded, each with its Sample after
+        the first; no kind without one."""
         return {kind: ids for kind, ids in self._missing.items() if ids}
 
     @property
@@ -78,14 +79,19 @@ class RunPlan:
     def _note(self, kind: RecordKind) -> str:
         query_id = current_query_id()
         assert query_id is not None, "a plan is made inside an eval run"
-        self._missing[kind].append(query_id)
+        sample = current_sample()
+        self._missing[kind].append(f"{query_id} (sample {sample})" if sample else query_id)
         return query_id
 
     def lines(
-        self, report: EvalRunResponse, *, cap: int, requests_left: tuple[int, str] | None = None
+        self,
+        reports: Sequence[EvalRunResponse],
+        *,
+        cap: int,
+        requests_left: tuple[int, str] | None = None,
     ) -> list[str]:
-        """The plan in words. ``report`` is what the planning pass returned: a query that
-        failed in it could not be planned. ``requests_left`` is what the provider last said."""
+        """The plan in words. ``reports`` is what the planning pass returned: a query that
+        failed in one could not be planned. ``requests_left`` is what the provider last said."""
         lines = ["Calls a run would make (none was made):"]
         for kind in _KINDS:
             ids = self._missing[kind]
@@ -106,7 +112,9 @@ class RunPlan:
             left, when = requests_left
             short = f": fewer than the {requests} this run needs" if left < requests else ""
             lines.append(f"Requests left when the provider last said: {left} (at {when}){short}")
-        if report.failed_queries:
-            failed = [f"{r.query_id} ({r.error})" for r in report.results if r.error is not None]
+        failed = [
+            f"{r.query_id} ({r.error})" for p in reports for r in p.results if r.error is not None
+        ]
+        if failed:
             lines.append(f"Could not be planned: {', '.join(failed)}")
         return lines

@@ -25,7 +25,7 @@ PASS_THRESHOLDS = {
 
 def _baseline(**metrics: float) -> dict:
     return {
-        "version": "3.0.0",
+        "version": "2.0.0",
         "metrics": metrics
         or {"faithfulness": 0.85, "context_precision": 0.80, "answer_relevance": 0.88},
         "gate_thresholds": {

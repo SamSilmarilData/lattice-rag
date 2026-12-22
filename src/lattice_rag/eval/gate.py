@@ -4,51 +4,47 @@ The baseline file (``eval_baseline.json``) holds the measured mean of each metri
 every threshold the gate applies, so the gate's rules are visible in one place:
 
 ```
-{ "version": "2.0.0", "updated_at": str, "total_queries": int,
+{ "version": "3.0.0", "updated_at": str, "total_queries": int,
+  "pinned_model": str,                               # the Pinned Eval Model, as an LLM_POOL
+                                                     # member (provider:model)
   "metrics": {"faithfulness": float, ...},          # measured means; a metric absent here
                                                      # is reported but not regression-checked
   "gate_thresholds": {
      "max_regression_delta": float,                  # allowed drop of any mean vs "metrics"
      "min_query_floor": float,                       # no judged metric of a Known-Good Query
-                                                     # below this (of any query, without
-                                                     # "known_good"); others are Known-Weak
+                                                     # below this; others are Known-Weak
      "route_accuracy_floor": float,                  # optional; ADVISORY, reported, never gates
      "pass_thresholds": {"faithfulness": float, "context_precision": float,
                          "answer_relevance": float, "answer_correctness": float}},
-  "measurement": {                                   # optional; written by measure-baseline
-     "runs": [{metric: mean}, ...], "means": {...}, "stdev": {...},
-     "tolerance": float, "tolerance_rule": str, "measured_at": str,
-     "notes": str,                                   # notes: the runs' Model Pool mix
-     "route_accuracy_runs": [float, ...],            # ADVISORY; runs with nothing scored
-     "route_accuracy": float | null},                # are skipped; never sets the tolerance
-  "known_good": [str, ...],                         # optional; written by measure-baseline:
-                                                     # Gold Set ids that cleared the floor in
-                                                     # every run. Absent: any-query floor rule
-  "pinned_model": str}                               # optional; the Pinned Eval Model, as an
-                                                     # LLM_POOL member (provider:model). Absent:
-                                                     # the default pool's first member
+  "known_good": [str, ...],                          # Gold Set ids that cleared the floor in
+                                                     # both Samples
+  "sampled": {                                       # see SampledMeasurement
+     "recording": {"file": str, "sha256": str},
+     "gold_set_version": str, "gold_set_sha256": str,
+     "queries": {id: {metric: [float, float]}},      # one score per Sample
+     "prompts": {kernel_class: {id: str}},           # Sample 0's generation request keys
+     "noise": {metric: float}, "tolerance_rule": str,
+     "route_accuracy_samples": [float, ...], "route_accuracy": float | null}}
 ```
 
-``metrics`` and ``max_regression_delta`` come from ``measurement`` (``lattice-rag
-measure-baseline`` over three ``lattice-rag eval --output`` reports); the floor and the
-per-query pass thresholds are policy and are set by hand. ``known_good`` comes from the
-same reports, so the gate fails on new failures rather than on every hard query.
+``lattice-rag measure-baseline`` writes all of it from two Samples (``eval/measurement.py``)
+except the floors and the per-query pass thresholds, which are policy and are set by hand.
+``known_good`` lets the gate fail on new failures rather than on every hard query.
+
+Version 2 files still load, and both versions gate by the same rules until #80. They hold
+``measurement`` (three runs' means) instead of ``sampled``, ``known_good`` may be absent (then
+any query below the floor fails), and so may ``pinned_model`` (then it is the default Model
+Pool's first member).
 """
 
 from __future__ import annotations
 
-import json
-import math
-import statistics
-from collections import Counter
-from collections.abc import Sequence
-from itertools import combinations
 from pathlib import Path
 from typing import Final
 
 import msgspec
 
-from lattice_rag.api.dtos import EvalCompletion, EvalQueryResult, EvalRunResponse
+from lattice_rag.api.dtos import EvalQueryResult
 
 METRICS: Final = ("faithfulness", "context_precision", "answer_relevance", "answer_correctness")
 
@@ -92,26 +88,43 @@ class GateThresholds(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     route_accuracy_floor: float | None = None
 
 
-TOLERANCE_SIGMAS: Final = 2.0
-MIN_TOLERANCE: Final = 0.01
-TOLERANCE_RULE: Final = (
-    "max_regression_delta = 2 x the largest per-metric sample standard deviation of the "
-    "run means, rounded up to 0.01 (minimum 0.01); metrics = mean of the run means"
-)
-
-
 class Measurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """Repeated Live Tier runs that the baseline means and tolerance were derived from."""
+    """Repeated Live Tier runs behind a version 2 baseline. Nothing writes these any more."""
 
     runs: list[dict[str, float]]  # per-run means, one dict per run, in run order
     means: dict[str, float]
     stdev: dict[str, float]  # sample standard deviation of the run means
     tolerance: float
-    tolerance_rule: str = TOLERANCE_RULE
+    tolerance_rule: str = ""
     measured_at: str = ""
     notes: str = ""
     route_accuracy_runs: list[float] = []  # advisory: recorded, never part of the tolerance
     route_accuracy: float | None = None  # mean of route_accuracy_runs
+
+
+class RecordingRef(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """The Eval Recording a baseline was measured from."""
+
+    file: str  # its name, without the folder it was in
+    sha256: str
+
+
+class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """What a version 3 baseline was measured from: two Samples of one Live Tier run."""
+
+    recording: RecordingRef
+    gold_set_version: str
+    gold_set_sha256: str
+    # Gold Set id -> metric -> its score in each Sample, in order: as many scores as Samples
+    queries: dict[str, dict[str, list[float]]]
+    # Kernel Class -> Gold Set id -> Sample 0's generation request, by its Eval Recording key.
+    # Queries no model answers (chitchat) have none
+    prompts: dict[str, dict[str, str]]
+    # Metric -> standard deviation of one query's score between Samples
+    noise: dict[str, float]
+    tolerance_rule: str
+    route_accuracy_samples: list[float] = []  # advisory: never part of the tolerance
+    route_accuracy: float | None = None
 
 
 class Baseline(msgspec.Struct, frozen=True):
@@ -120,8 +133,11 @@ class Baseline(msgspec.Struct, frozen=True):
     version: str
     gate_thresholds: GateThresholds
     metrics: dict[str, float] = {}
+    # Version 2 only
     measurement: Measurement | None = None
-    # Known-Good Queries: Gold Set ids that cleared the floor in every baseline run.
+    # Version 3 only
+    sampled: SampledMeasurement | None = None
+    # Known-Good Queries: Gold Set ids that cleared the floor in every baseline run or Sample.
     # None (absent) keeps the legacy rule: any query below the floor fails.
     known_good: list[str] | None = None
     # The Pinned Eval Model every Live Tier answer comes from, as an LLM_POOL member
@@ -129,117 +145,8 @@ class Baseline(msgspec.Struct, frozen=True):
     pinned_model: str | None = None
 
 
-def _run_means(report: EvalRunResponse) -> dict[str, float]:
-    means = {m: getattr(report, f"mean_{m}") for m in METRICS}
-    return {m: v for m, v in means.items() if v is not None}
-
-
-def measure(reports: Sequence[EvalRunResponse], measured_at: str = "") -> Measurement:
-    """Derive baseline means and the regression tolerance from repeated Live Tier runs.
-
-    Only metrics judged in every run are measured. The tolerance is two sample standard
-    deviations of the noisiest metric, so a rerun of unchanged code stays inside it.
-    """
-    if len(reports) < 2:
-        raise BaselineError("Measuring judge variance needs at least two Live Tier runs")
-    for i, report in enumerate(reports, start=1):
-        if report.partial:
-            raise BaselineError(
-                f"Report {i} is partial: it covers only the queries its run was limited to. "
-                "A baseline needs the whole Gold Set."
-            )
-        if report.completion != EvalCompletion.COMPLETE:
-            raise BaselineError(
-                f"Report {i} is incomplete ({report.completion}): it lacks results for "
-                f"{len(report.not_reached)} of its queries. Finish that run first."
-            )
-    for (i, first), (j, second) in combinations(enumerate(reports, start=1), 2):
-        if _repeats(first, second):
-            raise BaselineError(
-                f"Reports {i} and {j} score most queries exactly alike, so they replayed the "
-                "same recorded answers and measure no variance. Give each run its own new "
-                "--recording file."
-            )
-    runs = [_run_means(r) for r in reports]
-    common = [m for m in METRICS if all(m in run for run in runs)]
-    means = {m: round(statistics.fmean(run[m] for run in runs), 4) for m in common}
-    stdev = {m: round(statistics.stdev(run[m] for run in runs), 4) for m in common}
-    widest = TOLERANCE_SIGMAS * max(stdev.values(), default=0.0)
-    tolerance = max(MIN_TOLERANCE, math.ceil(round(widest * 100, 6)) / 100)
-    route_accuracy_runs = [r.route_accuracy for r in reports if r.route_accuracy is not None]
-    return Measurement(
-        runs=runs,
-        means=means,
-        stdev=stdev,
-        tolerance=tolerance,
-        measured_at=measured_at,
-        notes=_model_mix_note(reports),
-        route_accuracy_runs=route_accuracy_runs,
-        route_accuracy=(
-            round(statistics.fmean(route_accuracy_runs), 4) if route_accuracy_runs else None
-        ),
-    )
-
-
-def _repeats(first: EvalRunResponse, second: EvalRunResponse) -> bool:
-    """Whether two reports hold the same draw: most queries judged in both score exactly alike.
-
-    Independent draws differ in some decimal of nearly every query. Most, not all, because a
-    query that failed in one run is generated again in the next.
-    """
-    scores = {r.query_id: judged_scores(r) for r in first.results if r.error is None}
-    both = [
-        judged_scores(r) == scores[r.query_id]
-        for r in second.results
-        if r.error is None and r.query_id is not None and r.query_id in scores
-    ]
-    return sum(both) * 2 > len(both)
-
-
-def known_good_queries(
-    reports: Sequence[EvalRunResponse], min_query_floor: float
-) -> list[str] | None:
-    """Return the Known-Good Queries: ids that cleared the floor in every run.
-
-    Clearing means the query ran in that run without error and every judged metric is
-    at or above ``min_query_floor`` (a Noul veto zeroes faithfulness, so it does not
-    clear). Returns ``None`` when any result has no ``query_id`` (a report written
-    before ids were recorded), since those runs cannot name the queries.
-    """
-    results = [r for report in reports for r in report.results]
-    if not results or any(r.query_id is None for r in results):
-        return None
-    cleared_per_run = [
-        {r.query_id for r in report.results if _clears_floor(r, min_query_floor)}
-        for report in reports
-    ]
-    cleared = set.intersection(*cleared_per_run)
-    order = [r.query_id for r in reports[0].results]
-    return [qid for qid in order if qid is not None and qid in cleared]
-
-
-def _clears_floor(result: EvalQueryResult, min_query_floor: float) -> bool:
-    scores = judged_scores(result)
-    return (
-        result.error is None
-        and bool(scores)
-        and all(score >= min_query_floor for score in scores.values())
-    )
-
-
-def _model_mix_note(reports: Sequence[EvalRunResponse]) -> str:
-    """Which models answered across the runs, so a baseline says what it measured."""
-    mix: Counter[str] = Counter()
-    for report in reports:
-        mix.update(report.answers_by_model)
-    if not mix:
-        return ""
-    counts = ", ".join(f"{who} {n}" for who, n in mix.most_common())
-    return f"Model mix over {len(reports)} runs: {counts}"
-
-
 def load_baseline(path: str | Path) -> Baseline:
-    """Load and validate the baseline file; every threshold is required."""
+    """Load and validate a version 2 or 3 baseline file; every threshold is required."""
     file = Path(path)
     if not file.is_file():
         raise FileNotFoundError(f"Evaluation baseline not found at: {file}")
@@ -250,34 +157,15 @@ def load_baseline(path: str | Path) -> Baseline:
     unknown = sorted(set(baseline.metrics) - set(METRICS))
     if unknown:
         raise BaselineError(f"Invalid baseline {file}: unknown metrics {unknown}")
+    major = baseline.version.split(".")[0]
+    if major not in {"2", "3"}:
+        raise BaselineError(f"Invalid baseline {file}: unsupported version {baseline.version!r}")
+    if major == "3":
+        needed = ("sampled", "known_good", "pinned_model")
+        missing = [name for name in needed if getattr(baseline, name) is None]
+        if missing:
+            raise BaselineError(f"Invalid baseline {file}: version 3 needs {', '.join(missing)}")
     return baseline
-
-
-def write_measurement(
-    path: str | Path,
-    measurement: Measurement,
-    total_queries: int,
-    known_good: list[str] | None = None,
-) -> None:
-    """Record a measurement in the baseline file: means, tolerance, raw runs, Known-Good.
-
-    ``known_good`` of ``None`` removes any earlier list, so the gate falls back to the
-    any-query floor rather than trusting ids from another measurement. The query floor
-    and per-query pass thresholds are policy and stay as they are.
-    """
-    file = Path(path)
-    load_baseline(file)  # refuse to rewrite a baseline that is already invalid
-    data = json.loads(file.read_text(encoding="utf-8"))
-    data["updated_at"] = measurement.measured_at or data.get("updated_at", "")
-    data["total_queries"] = total_queries
-    data["metrics"] = measurement.means
-    data["gate_thresholds"]["max_regression_delta"] = measurement.tolerance
-    data["measurement"] = msgspec.to_builtins(measurement)
-    if known_good is None:
-        data.pop("known_good", None)
-    else:
-        data["known_good"] = known_good
-    file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def judged_scores(result: EvalQueryResult) -> dict[str, float]:

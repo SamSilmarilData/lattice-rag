@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from lattice_rag.eval.gate import BaselineError, measure
 from lattice_rag.eval.gold_set import GoldSetError
 from lattice_rag.eval.runner import EvalRunner
 from tests.unit.test_answer_replay import Run, write_files
@@ -110,15 +109,3 @@ async def test_a_whole_run_is_not_partial(path: Path, tmp_path: Path):
     assert report.partial is False
     assert report.passed_gate is not None
     assert report.regression_delta is not None
-
-
-async def test_a_partial_report_cannot_become_a_baseline(tmp_path: Path):
-    reports = [
-        await Run(tmp_path / f"{name}.jsonl", name).evaluate(
-            write_files(tmp_path), slices=["factoid"]
-        )
-        for name in ("a", "b")
-    ]
-
-    with pytest.raises(BaselineError, match="Report 1 is partial"):
-        measure(reports)

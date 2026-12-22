@@ -494,7 +494,8 @@ def test_only_the_eval_command_wires_a_recording():
             if module in p.read_text(encoding="utf-8")
         )
 
-    assert users("eval.recording") == ["eval/access.py", "harness.py"]
+    assert users("eval.recording") == ["eval/access.py", "eval/measurement.py", "harness.py"]
+    assert users("eval.measurement") == ["cli.py"]
     assert users("eval.access") == ["eval_command.py"]
 
 

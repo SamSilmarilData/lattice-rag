@@ -46,9 +46,9 @@ class RunAccess:
     history: EvalRecording
 
     async def evaluate(
-        self, run: Callable[[], Awaitable[EvalRunResponse]], say: Callable[[str], None]
-    ) -> EvalRunResponse:
-        """``run()``, after a pass without calls when a key is missing.
+        self, run: Callable[[], Awaitable[list[EvalRunResponse]]], say: Callable[[str], None]
+    ) -> list[EvalRunResponse]:
+        """``run()``, one report per Sample, after a pass without calls when a key is missing.
 
         Raises:
             RunRefusedError: The recording lacks a request that needs a missing key.
@@ -61,14 +61,20 @@ class RunAccess:
         )
         with self.recording.replay_only():
             replayed = await run()
-        if not replayed.unresolved:
+        unresolved = [u for report in replayed for u in report.unresolved]
+        if not unresolved:
             return replayed
         # Only a missing judgment is sure to need no answer: a new decision can change the
         # prompt, and finding out would already be a paid call. A new answer is judged anew
-        only_judging = all(u.kind is RecordKind.JUDGMENT for u in replayed.unresolved)
+        only_judging = all(u.kind is RecordKind.JUDGMENT for u in unresolved)
         needed = self.missing_jev if only_judging else self.missing_jev + self.missing_model
         if needed:
-            raise _keys_missing(needed, "; ".join(["not recorded", *unresolved_lines(replayed)]))
+            lines = [
+                f"sample {report.sample}, {line}" if report.sample else line
+                for report in replayed
+                for line in unresolved_lines(report)
+            ]
+            raise _keys_missing(needed, "; ".join(["not recorded", *lines]))
         return await run()
 
 

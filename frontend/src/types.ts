@@ -149,6 +149,13 @@ export interface EvalQueryResult {
   replayed?: boolean | null;
   // What a replayed answer cost when it was recorded; not spent, so not in usageByModel
   savedUsage?: TokenUsage | null;
+  // Eval Recording key of the generation request behind the answer; null whenever replayed is
+  generationKey?: string | null;
+  // Eval Recording key of the judge's request (context, answer and reference answer); null when
+  // the query was not judged or the run had no recording
+  judgmentKey?: string | null;
+  // Unverified Answer: Jev could not route the query or check its Chunks
+  unverified?: boolean;
 }
 
 // A query whose chosen Route differs from its Expected Route
@@ -215,6 +222,12 @@ export interface EvalRunResponse {
   // For completion 'unresolved': the first request each unreached query needed that its Eval
   // Recording lacks and the run could not make. Always empty for Eval Jobs
   unresolved: UnresolvedRequest[];
+  // Which Sample this report is of; always 0 for Eval Jobs
+  sample: number;
+  // The Kernel Class the prompts were built on; null when unknown or for Eval Jobs
+  kernelClass: string | null;
+  // Hash of the Gold Set's content; null for Eval Jobs
+  goldSetSha256: string | null;
 }
 
 export type EvalCompletion =

@@ -51,7 +51,7 @@ def files(tmp_path: Path) -> tuple[Path, Path]:
         ],
     }
     baseline = {
-        "version": "3.0.0",
+        "version": "2.0.0",
         "metrics": {"faithfulness": 0.85},
         "gate_thresholds": {
             "max_regression_delta": 0.03,

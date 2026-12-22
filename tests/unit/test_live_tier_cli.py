@@ -70,6 +70,15 @@ def mocked_live_eval(monkeypatch, tmp_path: Path):
     runner = MagicMock()
     runner.run_evaluation = AsyncMock(return_value=_report())
 
+    async def run_samples(*, samples: int, **kwargs: object) -> list[EvalRunResponse]:
+        """One ``run_evaluation`` per Sample, so a test can script each report."""
+        return [
+            msgspec.structs.replace(await runner.run_evaluation(**kwargs), sample=k)
+            for k in range(samples)
+        ]
+
+    runner.run_samples = run_samples
+
     def make_runner(**kwargs: object) -> MagicMock:
         runner.made_with = kwargs
         return runner
@@ -91,6 +100,75 @@ def test_eval_writes_the_report_to_output(mocked_live_eval, tmp_path: Path):
     written = msgspec.json.decode(out.read_bytes(), type=EvalRunResponse)
     assert written.mean_answer_correctness == 0.85
     assert written.results[0].query == "q"
+
+
+def test_eval_draws_samples_and_writes_one_report_for_each(mocked_live_eval, tmp_path: Path):
+    out = tmp_path / "run.json"
+
+    result = CliRunner().invoke(cli.main, ["eval", "--samples", "2", "--output", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert [r["sample"] for r in json.loads(out.read_text())] == [0, 1]
+    assert result.output.index("Sample 0") < result.output.index("Sample 1")
+
+
+def test_a_run_of_one_sample_does_not_number_it(mocked_live_eval):
+    assert "Sample 0" not in CliRunner().invoke(cli.main, ["eval"]).output
+
+
+def test_a_run_of_no_samples_is_a_usage_error(mocked_live_eval):
+    assert CliRunner().invoke(cli.main, ["eval", "--samples", "0"]).exit_code == 2
+
+
+@pytest.mark.parametrize("worse", [0, 1])
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [({"passed_gate": False}, 1), ({"completion": EvalCompletion.DAILY_LIMIT}, 3)],
+)
+def test_one_bad_sample_decides_the_exit_code(mocked_live_eval, worse, change, code):
+    reports = [_report(), _report()]
+    reports[worse] = msgspec.structs.replace(reports[worse], **change)
+    mocked_live_eval.run_evaluation.side_effect = reports
+
+    assert CliRunner().invoke(cli.main, ["eval", "--samples", "2"]).exit_code == code
+
+
+def test_an_incomplete_sample_outweighs_a_failed_gate(mocked_live_eval):
+    mocked_live_eval.run_evaluation.side_effect = [
+        _report(passed=False),
+        msgspec.structs.replace(_report(), completion=EvalCompletion.DAILY_LIMIT),
+    ]
+
+    assert CliRunner().invoke(cli.main, ["eval", "--samples", "2"]).exit_code == 3
+
+
+@pytest.mark.parametrize("first_lacks_it", [True, False])
+def test_a_keyless_run_names_the_sample_that_lacks_a_request(
+    mocked_live_eval, monkeypatch, first_lacks_it
+):
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    entry = {
+        "key": "k", "kind": "route", "requested_model": "m", "response_model": "m",
+        "response": {}, "usage": {}, "time": "2026-12-23T00:00:00+00:00", "latency_ms": 1.0,
+    }  # fmt: skip
+    Path(eval_command.DEFAULT_EVAL_RECORDING).write_text(json.dumps(entry) + "\n")
+    missing = msgspec.structs.replace(
+        _report(),
+        completion=EvalCompletion.UNRESOLVED,
+        not_reached=["eval_02"],
+        unresolved=[UnresolvedRequest("eval_02", RecordKind.GENERATION)],
+    )
+    mocked_live_eval.run_evaluation.side_effect = [
+        missing if first_lacks_it else _report(),
+        missing,
+    ]
+
+    result = CliRunner().invoke(cli.main, ["eval", "--samples", "2"])
+
+    assert result.exit_code == 2
+    assert "sample 0" not in result.output
+    assert "GROQ_API_KEY" in result.output
+    assert "sample 1, unresolved generation: eval_02" in " ".join(result.output.split())
 
 
 def test_eval_writes_the_report_even_when_the_gate_fails(mocked_live_eval, tmp_path: Path):
@@ -218,10 +296,10 @@ def test_a_stopped_run_exits_incomplete_and_says_why_and_what_it_missed(
     assert "eval_02, eval_03" in result.output
 
 
-# --- Baseline measurement from repeated Live Tier runs ---------------------------------
+# --- The baseline the tests above start from ---
 
 _BASELINE = {
-    "version": "3.0.0",
+    "version": "2.0.0",
     "updated_at": "2026-01-01T00:00:00Z",
     "total_queries": 3,
     "metrics": {"faithfulness": 0.5},
@@ -236,275 +314,6 @@ _BASELINE = {
         },
     },
 }
-
-
-def _run_file(tmp_path: Path, name: str, faithfulness: float, precision: float) -> str:
-    report = EvalRunResponse(
-        total_queries=3,
-        passed_gate=False,
-        regression_delta=0.0,
-        mean_faithfulness=faithfulness,
-        mean_context_precision=precision,
-        mean_answer_relevance=0.9,
-        mean_answer_correctness=None,  # never judged in any run
-    )
-    path = tmp_path / name
-    path.write_bytes(msgspec.json.encode(report))
-    return str(path)
-
-
-def test_measure_baseline_sets_means_and_two_sigma_tolerance(tmp_path: Path):
-    """Faithfulness 0.80/0.84/0.88 has mean 0.84 and sample sd 0.04, so 2 sd = 0.08,
-    the widest of the metrics; precision is constant (sd 0)."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    runs = [
-        _run_file(tmp_path, "r1.json", 0.80, 0.70),
-        _run_file(tmp_path, "r2.json", 0.84, 0.70),
-        _run_file(tmp_path, "r3.json", 0.88, 0.70),
-    ]
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 0, result.output
-    from lattice_rag.eval.gate import load_baseline
-
-    loaded = load_baseline(baseline)
-    assert loaded.metrics == pytest.approx(
-        {"faithfulness": 0.84, "context_precision": 0.70, "answer_relevance": 0.9}
-    )
-    assert loaded.gate_thresholds.max_regression_delta == pytest.approx(0.08)
-    # Floor and per-query thresholds are policy, not measurements: untouched
-    assert loaded.gate_thresholds.min_query_floor == 0.5
-    assert loaded.gate_thresholds.pass_thresholds.faithfulness == 0.7
-    assert loaded.measurement is not None
-    assert [r["faithfulness"] for r in loaded.measurement.runs] == [0.80, 0.84, 0.88]
-    assert loaded.measurement.stdev["faithfulness"] == pytest.approx(0.04)
-    assert "2" in loaded.measurement.tolerance_rule
-
-
-def test_measure_baseline_notes_record_the_model_mix(tmp_path: Path):
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    mixes = [
-        {"groq:qwen/qwen3.8-27b": 2, "groq:openai/gpt-oss-120b": 1},
-        {"groq:qwen/qwen3.8-27b": 3},
-    ]
-    runs = []
-    for i, mix in enumerate(mixes):
-        path = tmp_path / f"r{i}.json"
-        path.write_bytes(
-            msgspec.json.encode(
-                EvalRunResponse(
-                    total_queries=3,
-                    passed_gate=True,
-                    regression_delta=0.0,
-                    mean_faithfulness=0.8 + i / 100,
-                    answers_by_model=mix,
-                )
-            )
-        )
-        runs.append(str(path))
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 0, result.output
-    from lattice_rag.eval.gate import load_baseline
-
-    measurement = load_baseline(baseline).measurement
-    assert measurement is not None
-    assert measurement.notes == (
-        "Model mix over 2 runs: groq:qwen/qwen3.8-27b 5, groq:openai/gpt-oss-120b 1"
-    )
-
-
-def test_measure_baseline_records_route_accuracy_per_run_and_mean(tmp_path: Path):
-    """Route Accuracy is advisory, so it is recorded next to the means but sets no tolerance."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    runs = []
-    for i, accuracy in enumerate([0.975, 0.9625, None]):
-        path = tmp_path / f"r{i}.json"
-        path.write_bytes(
-            msgspec.json.encode(
-                EvalRunResponse(
-                    total_queries=3,
-                    passed_gate=True,
-                    regression_delta=0.0,
-                    mean_faithfulness=0.8,
-                    route_accuracy=accuracy,
-                )
-            )
-        )
-        runs.append(str(path))
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 0, result.output
-    from lattice_rag.eval.gate import load_baseline
-
-    measurement = load_baseline(baseline).measurement
-    assert measurement is not None
-    assert measurement.route_accuracy_runs == [0.975, 0.9625]  # a run with none scored is skipped
-    assert measurement.route_accuracy == pytest.approx(0.9688)
-    assert measurement.tolerance == pytest.approx(0.01)  # Route Accuracy never widens it
-
-
-def test_measure_baseline_needs_at_least_two_runs(tmp_path: Path):
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    run = _run_file(tmp_path, "r1.json", 0.8, 0.7)
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", run, "--baseline", str(baseline)])
-
-    assert result.exit_code != 0
-    assert "at least two" in result.output
-    assert json.loads(baseline.read_text()) == _BASELINE
-
-
-def _scored(qid: str, faithfulness: float, error: EvalQueryError | None = None) -> EvalQueryResult:
-    if error is not None:
-        return EvalQueryResult(query=qid, passed=False, error=error, query_id=qid)
-    return EvalQueryResult(
-        query=qid, passed=True, faithfulness=faithfulness, answer_correctness=0.9, query_id=qid
-    )
-
-
-def _run_with_results(tmp_path: Path, name: str, results: list[EvalQueryResult]) -> str:
-    report = EvalRunResponse(
-        total_queries=len(results),
-        passed_gate=False,
-        regression_delta=0.0,
-        mean_faithfulness=0.8,
-        results=results,
-    )
-    path = tmp_path / name
-    path.write_bytes(msgspec.json.encode(report))
-    return str(path)
-
-
-def test_measure_baseline_records_queries_that_cleared_the_floor_in_every_run(tmp_path: Path):
-    """good clears 0.50 in both runs; flaky misses once; erred fails once; vetoed has a
-    Noul veto (faithfulness zeroed) once. Only good is a Known-Good Query."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    runs = [
-        _run_with_results(
-            tmp_path,
-            "r1.json",
-            [
-                _scored("good", 0.9),
-                _scored("flaky", 0.9),
-                _scored("erred", 0.9),
-                _scored("vetoed", 0.0),
-            ],
-        ),
-        _run_with_results(
-            tmp_path,
-            "r2.json",
-            [
-                _scored("good", 0.5),
-                _scored("flaky", 0.49),
-                _scored("erred", 0, EvalQueryError.JUDGE_ERROR),
-                _scored("vetoed", 0.9),
-            ],
-        ),
-    ]
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 0, result.output
-    from lattice_rag.eval.gate import load_baseline
-
-    assert load_baseline(baseline).known_good == ["good"]
-    assert "known_good -> 1 of 4" in result.output
-
-
-def test_measure_baseline_without_query_ids_leaves_known_good_unset(tmp_path: Path):
-    """Reports written before ids were recorded cannot name Known-Good Queries."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    runs = [_run_file(tmp_path, f"r{i}.json", 0.8 + i / 100, 0.7) for i in range(2)]
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 0, result.output
-    assert "known_good" not in json.loads(baseline.read_text())
-    assert "any query below the floor fails" in result.output
-
-
-@pytest.mark.parametrize(
-    "third",
-    [
-        [0.91, 0.82, 0.73],  # every query repeats the first run
-        [0.91, 0.82, 0.40],  # one was generated again, e.g. after a failure in the first run
-    ],
-)
-def test_measure_baseline_refuses_runs_that_repeat_the_same_answers(tmp_path: Path, third):
-    """Runs sharing an Eval Recording replay one draw, so their variance would read as zero."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    runs = [
-        _run_with_results(tmp_path, f"r{i}.json", [_scored(f"q{n}", v) for n, v in enumerate(vs)])
-        for i, vs in enumerate([[0.91, 0.82, 0.73], [0.90, 0.80, 0.70], third], start=1)
-    ]
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 1
-    assert "Reports 1 and 3" in result.output
-    assert "--recording" in result.output
-    assert json.loads(baseline.read_text()) == _BASELINE
-
-
-def test_measure_baseline_accepts_independent_runs_that_agree_on_a_few_queries(tmp_path: Path):
-    """Half the queries scoring alike is not yet a repeated run, and failed ones never count."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    down = EvalQueryError.PROVIDER_DEGRADED
-    runs = [
-        _run_with_results(
-            tmp_path, f"r{i}.json", [_scored("a", 1.0), _scored("b", v), _scored("c", 0, down)]
-        )
-        for i, v in enumerate([0.8, 0.9])
-    ]
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 0, result.output
-
-
-@pytest.mark.parametrize("failed_run", [0, 1])
-def test_measure_baseline_compares_only_queries_judged_in_both_runs(tmp_path: Path, failed_run):
-    """Half the queries failed in one run; the other half are the same recorded answers."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    down = EvalQueryError.PROVIDER_DEGRADED
-    runs = [
-        _run_with_results(
-            tmp_path,
-            f"r{i}.json",
-            [_scored("a", 0.8, down if i == failed_run else None), _scored("b", 0.9)],
-        )
-        for i in range(2)
-    ]
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 1
-    assert "Reports 1 and 2" in result.output
-
-
-def test_measure_baseline_does_not_compare_reports_without_query_ids(tmp_path: Path):
-    """Reports from before ids were recorded predate replay and cannot be matched up."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    result_without_id = EvalQueryResult(query="q", passed=True, faithfulness=0.9)
-    runs = [_run_with_results(tmp_path, f"r{i}.json", [result_without_id]) for i in range(2)]
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 0, result.output
 
 
 def test_eval_passes_configured_degraded_retry_delay(monkeypatch, mocked_live_eval):
@@ -652,9 +461,10 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
 ):
     """Only the pinned model's answers count: another provider's or model's cannot replay."""
 
-    def answer(query_id: str, provider: str, model: str) -> str:
+    def answer(query_id: str, provider: str, model: str, sample: int = 0) -> str:
         entry = {
-            "key": query_id, "kind": "generation", "query_id": query_id, "provider": provider,
+            "key": f"{query_id}/{sample}", "kind": "generation", "query_id": query_id,
+            "provider": provider, "sample": sample,
             "requested_model": model, "response_model": None, "response": {"answer": "A."},
             "usage": {}, "time": "2026-12-22T00:00:00+00:00", "latency_ms": 1.0,
         }  # fmt: skip
@@ -662,6 +472,7 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
 
     (tmp_path / eval_command.DEFAULT_EVAL_RECORDING).write_text(
         answer("mine", "groq", "some-model")
+        + answer("mine", "groq", "some-model", 1)
         + answer("other-model", "groq", "another")
         + answer("other-provider", "gemini", "some-model")
     )
@@ -669,7 +480,7 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
     result = CliRunner().invoke(cli.main, ["eval"])
 
     assert result.exit_code == 0, result.output
-    assert mocked_live_eval.made_with["recorded_answers"] == {"mine"}
+    assert mocked_live_eval.made_with["recorded_answers"] == {(0, "mine"), (1, "mine")}
 
 
 @pytest.fixture
@@ -1321,26 +1132,6 @@ def test_a_folder_as_baseline_is_a_usage_error(mocked_live_eval):
     assert CliRunner().invoke(cli.main, ["eval", "--baseline", "."]).exit_code == 2
 
 
-@pytest.mark.parametrize("completion", [c for c in EvalCompletion if c != EvalCompletion.COMPLETE])
-def test_measure_baseline_refuses_an_incomplete_report(tmp_path: Path, completion):
-    """Its means and Known-Good Queries would cover only the queries it reached."""
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps(_BASELINE))
-    runs = [
-        _run_with_results(tmp_path, f"r{i}.json", [_scored("a", v)])
-        for i, v in ((1, 0.8), (2, 0.9))
-    ]
-    partial = msgspec.json.decode(Path(runs[1]).read_bytes(), type=EvalRunResponse)
-    partial = msgspec.structs.replace(partial, completion=completion, not_reached=["b"])
-    Path(runs[1]).write_bytes(msgspec.json.encode(partial))
-
-    result = CliRunner().invoke(cli.main, ["measure-baseline", *runs, "--baseline", str(baseline)])
-
-    assert result.exit_code == 1
-    assert "Report 2 is incomplete" in result.output
-    assert json.loads(baseline.read_text()) == _BASELINE
-
-
 @pytest.mark.parametrize("args", [[], ["--no-fail-on-regression"]])
 def test_a_crash_is_never_reported_as_a_failed_gate(mocked_live_eval, args):
     """Whatever breaks, exit 1 stays the gate's; the traceback is printed without secrets."""
@@ -1453,6 +1244,25 @@ def test_a_capped_run_exits_incomplete_and_says_how_to_go_on(
     assert advice in result.output
 
 
+def test_a_cap_reached_in_a_later_sample_says_how_to_go_on(mocked_live_eval):
+    async def run_evaluation(**_: object) -> EvalRunResponse:
+        budget = eval_command.build_harness.call_args.kwargs["budget"]
+        if not budget.spent:
+            budget.spent = 4500
+            return _report()
+        budget.refused_call = 900
+        return msgspec.structs.replace(
+            _report(), completion=EvalCompletion.TOKEN_CAP, not_reached=["q2"]
+        )
+
+    mocked_live_eval.run_evaluation = run_evaluation
+
+    result = CliRunner().invoke(cli.main, ["eval", "--samples", "2", "--token-cap", "5000"])
+
+    assert result.exit_code == 3
+    assert "To continue, run the same command with --recording" in result.output
+
+
 def test_a_capped_refresh_is_not_continued_with_another_refresh(mocked_live_eval, recorded):
     """Another refresh would open yet another empty recording and pay for everything again."""
 
@@ -1539,6 +1349,19 @@ def test_a_plan_that_could_not_cover_a_query_exits_incomplete(planned):
     planned.planning_report = msgspec.structs.replace(_report(), results=[failed], failed_queries=1)
 
     result = CliRunner().invoke(cli.main, ["eval", "--plan"])
+
+    assert result.exit_code == 3
+    assert "Could not be planned: hi (pipeline_error)" in result.output
+
+
+def test_a_plan_whose_last_sample_missed_a_query_exits_incomplete(planned):
+    failed = EvalQueryResult(
+        query="q", passed=False, query_id="hi", error=EvalQueryError.PIPELINE_ERROR
+    )
+    bad = msgspec.structs.replace(_report(), results=[failed], failed_queries=1)
+    planned.run_evaluation = AsyncMock(side_effect=[_report(), bad])
+
+    result = CliRunner().invoke(cli.main, ["eval", "--plan", "--samples", "2"])
 
     assert result.exit_code == 3
     assert "Could not be planned: hi (pipeline_error)" in result.output

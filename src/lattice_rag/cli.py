@@ -6,7 +6,7 @@ from typing import Any
 
 import click
 
-from lattice_rag.eval_command import run_eval
+from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, run_eval
 from lattice_rag.harness import build_harness, close_harness
 
 
@@ -413,58 +413,79 @@ main.add_command(run_eval)
 
 
 @main.command(name="measure-baseline")
-@click.argument("reports", nargs=-1, required=True, type=click.Path(exists=True))
-@click.option("--baseline", default="eval_baseline.json", help="Baseline file to update")
-def measure_baseline(reports: tuple[str, ...], baseline: str) -> None:
-    """Set baseline means and tolerance from repeated `eval --output` reports.
+@click.argument("report", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--baseline",
+    default="eval_baseline.json",
+    type=click.Path(path_type=Path),
+    help="Baseline file to update",
+)
+@click.option(
+    "--recording",
+    default=DEFAULT_EVAL_RECORDING,
+    show_default=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The Eval Recording the run used; the baseline names it and stores its hash",
+)
+@click.option(
+    "--dataset",
+    default="eval_dataset.json",
+    show_default=True,
+    type=click.Path(path_type=Path),
+    help="The Gold Set the run used; the Samples must cover all of it",
+)
+@click.option(
+    "--add-kernel-class",
+    "add_class",
+    is_flag=True,
+    help="Only add the prompt hashes of the CPU the run was made on; its Sample 0 is enough",
+)
+def measure_baseline(
+    report: Path, baseline: Path, recording: Path, dataset: Path, add_class: bool
+) -> None:
+    """Set the baseline from two Samples: `eval --samples 2 --output REPORT`.
 
-    Run the Live Tier three times on unchanged code, each time with its own new --recording
-    file, then pass the three reports here. Runs that share a recording replay the same
-    answers and measure no variance, so they are refused.
-    Also records known_good: the Gold Set ids that cleared min_query_floor in every run.
+    Writes a version 3 baseline: per-query scores, each metric's noise between the Samples, the
+    means and tolerance derived from them, Known-Good Queries and prompt hashes. Refuses partial,
+    incomplete or mixed-model input. The floors and pass thresholds are kept.
     """
     from datetime import UTC, datetime
 
-    import msgspec
+    from lattice_rag.eval.gate import BaselineError, format_metric
+    from lattice_rag.eval.gold_set import GoldSetError, load_gold_set
+    from lattice_rag.eval.measurement import add_kernel_class, read_reports
+    from lattice_rag.eval.measurement import measure_baseline as measure
 
-    from lattice_rag.api.dtos import EvalRunResponse
-    from lattice_rag.eval.gate import (
-        BaselineError,
-        format_metric,
-        known_good_queries,
-        load_baseline,
-        measure,
-        write_measurement,
-    )
-
-    runs = [msgspec.json.decode(Path(p).read_bytes(), type=EvalRunResponse) for p in reports]
-    sizes = {r.total_queries for r in runs}
-    if len(sizes) != 1:
-        raise click.ClickException(f"Reports cover different query counts: {sorted(sizes)}")
-    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
-        floor = load_baseline(baseline).gate_thresholds.min_query_floor
-        measurement = measure(runs, measured_at=stamp)
-        known_good = known_good_queries(runs, floor)
-        total = sizes.pop()
-        write_measurement(baseline, measurement, total_queries=total, known_good=known_good)
-    except BaselineError as e:
+        reports = read_reports(report)
+        if add_class:
+            measured, kernel = add_kernel_class(baseline, reports, recording)
+        else:
+            stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            measured = measure(baseline, reports, recording, load_gold_set(dataset), stamp)
+    except (BaselineError, GoldSetError, FileNotFoundError) as e:
         raise click.ClickException(str(e)) from e
 
-    for metric, mean in measurement.means.items():
+    sampled = measured.sampled
+    assert sampled is not None, "both write a version 3 baseline"
+    if add_class:
+        added = sampled.prompts[kernel]
+        click.echo(f"Kernel Class {kernel} added to {baseline}: {len(added)} prompts")
+        for other, prompts in sampled.prompts.items():
+            if other != kernel:
+                differ = [q for q in added if added[q] != prompts.get(q)]
+                click.echo(f"  {len(differ)} differ from {other}: {', '.join(differ) or '-'}")
+        return
+    for metric, mean in measured.metrics.items():
         click.echo(
-            f"{metric:<20} mean {format_metric(mean)}  sd {format_metric(measurement.stdev[metric])}"
+            f"{metric:<20} mean {format_metric(mean)}  noise {format_metric(sampled.noise[metric])}"
         )
-    click.echo(f"max_regression_delta -> {measurement.tolerance:.2f} (written to {baseline})")
-    if known_good is None:
-        click.echo(
-            "known_good not recorded: the reports carry no query ids, "
-            "so any query below the floor fails the gate"
-        )
-    else:
-        click.echo(
-            f"known_good -> {len(known_good)} of {total} queries cleared the floor every run"
-        )
+    tolerance = measured.gate_thresholds.max_regression_delta
+    click.echo(f"max_regression_delta -> {tolerance:.2f} (written to {baseline})")
+    click.echo(
+        f"known_good -> {len(measured.known_good or [])} of {len(sampled.queries)} queries "
+        "cleared the floor in both Samples"
+    )
 
 
 if __name__ == "__main__":

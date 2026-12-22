@@ -1,0 +1,314 @@
+"""Measuring a version 3 baseline from two Samples of one Live Tier run (#79).
+
+``lattice-rag eval --samples 2 --output run.json`` draws the Samples and ``lattice-rag
+measure-baseline run.json`` turns them into a baseline that says what it measured: the Pinned
+Eval Model, the Eval Recording, each query's scores and prompt, and each metric's noise.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import statistics
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+import msgspec
+
+from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
+from lattice_rag.config import parse_model_spec
+from lattice_rag.eval.gate import (
+    METRICS,
+    Baseline,
+    BaselineError,
+    RecordingRef,
+    SampledMeasurement,
+    judged_scores,
+    load_baseline,
+)
+from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
+from lattice_rag.eval.recording import EvalRecording
+
+BASELINE_VERSION: Final = "3.0.0"
+BASELINE_SAMPLES: Final = 2
+MIN_TOLERANCE: Final = 0.01
+TOLERANCE_RULE: Final = (
+    "max_regression_delta = 2 x the standard error of a mean difference when every query is "
+    "redrawn with one candidate Sample, sd x sqrt((1/2 + 1/1) / n), for the metric where it is "
+    "largest, rounded up to 0.01 (minimum 0.01); sd = root mean square over the n judged queries "
+    "of the per-query sample standard deviation between the two Samples"
+)
+
+
+def read_reports(path: Path) -> list[EvalRunResponse]:
+    """The reports in an ``eval --output`` file: one, or a list with one per Sample."""
+    try:
+        reports = msgspec.json.decode(
+            path.read_bytes(), type=EvalRunResponse | list[EvalRunResponse]
+        )
+    except msgspec.DecodeError as e:
+        raise BaselineError(f"{path} is not an `eval --output` report: {e}") from e
+    return reports if isinstance(reports, list) else [reports]
+
+
+def measure_baseline(
+    path: Path,
+    reports: Sequence[EvalRunResponse],
+    recording_path: Path,
+    gold_set: GoldSet,
+    measured_at: str,
+) -> Baseline:
+    """Rewrite the baseline file at ``path`` as a version 3 one measured from ``reports``.
+
+    The floor and the per-query pass thresholds are policy and stay as they are.
+
+    Raises:
+        BaselineError: The reports are not two complete Samples of all of ``gold_set`` from the
+            baseline's model, or ``recording_path`` does not hold their answers. The file is
+            left as it was.
+    """
+    baseline = load_baseline(path)
+    drawn = [r.sample for r in reports]
+    if drawn != list(range(BASELINE_SAMPLES)):
+        raise BaselineError(
+            f"A baseline is measured from Samples 0 and 1 of one run, and this report holds "
+            f"{', '.join(map(str, drawn)) or 'none'}. Draw them with `lattice-rag eval "
+            f"--samples {BASELINE_SAMPLES} --output <file>`: recorded Samples are replayed."
+        )
+    for report in reports:
+        _refuse_unless_whole(report)
+    model = _pinned_label(baseline, reports)
+    kernel = _kernel_class(reports)
+    judged = [{r.query_id or "": judged_scores(r) for r in report.results} for report in reports]
+    first, second = judged
+    if {q: set(s) for q, s in first.items()} != {q: set(s) for q, s in second.items()}:
+        raise BaselineError("The two Samples cover different queries or metrics.")
+    used = gold_set_sha256(gold_set)
+    if any(r.gold_set_sha256 != used for r in reports):
+        raise BaselineError(
+            "This run used another Gold Set than the one given here: a different --dataset, or "
+            "the file was edited since."
+        )
+    prompts = _prompts(reports[0])
+    recording = _recording_behind(recording_path, reports)
+
+    queries = {
+        q: {m: [scores[q][m] for scores in judged] for m in first[q]}
+        for q in first  # in Gold Set order
+    }
+    summary = _summarize(queries)
+    accuracies = [r.route_accuracy for r in reports if r.route_accuracy is not None]
+    sampled = SampledMeasurement(
+        recording=recording,
+        gold_set_version=gold_set.version,
+        gold_set_sha256=used,
+        queries=queries,
+        prompts={kernel: prompts},
+        noise=summary.noise,
+        tolerance_rule=TOLERANCE_RULE,
+        route_accuracy_samples=accuracies,
+        route_accuracy=round(statistics.fmean(accuracies), 4) if accuracies else None,
+    )
+    floor = baseline.gate_thresholds.min_query_floor
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("measurement", None)
+    data |= {
+        "version": BASELINE_VERSION,
+        "updated_at": measured_at,
+        "total_queries": len(queries),
+        "pinned_model": baseline.pinned_model or model,
+        "metrics": summary.means,
+        "known_good": [
+            q
+            for q, scores in queries.items()
+            if all(s >= floor for draws in scores.values() for s in draws)
+        ],
+        "sampled": msgspec.to_builtins(sampled),
+    }
+    data["gate_thresholds"]["max_regression_delta"] = summary.tolerance
+    return _write(path, data)
+
+
+def add_kernel_class(
+    path: Path, reports: Sequence[EvalRunResponse], recording_path: Path
+) -> tuple[Baseline, str]:
+    """Add the prompt hashes of the Kernel Class ``reports`` ran on to a version 3 baseline.
+
+    Scores, noise and tolerance stay as measured. The recording reference moves to
+    ``recording_path``, which must be the measured recording with only new entries added.
+
+    Returns:
+        The new baseline and the class added.
+
+    Raises:
+        BaselineError: The baseline is not version 3 or already covers the class, or the run is
+            not a complete Sample 0 of its queries from its model. The file is left as it was.
+    """
+    baseline = load_baseline(path)
+    sampled = baseline.sampled
+    if sampled is None:
+        raise BaselineError(f"{path} is no version 3 baseline: measure one first.")
+    if not reports or reports[0].sample != 0:
+        raise BaselineError("A Kernel Class is added from Sample 0, which this report lacks.")
+    report = reports[0]
+    _refuse_unless_whole(report)
+    _pinned_label(baseline, [report])
+    kernel = _kernel_class([report])
+    if kernel in sampled.prompts:
+        raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
+    if report.gold_set_sha256 != sampled.gold_set_sha256:
+        raise BaselineError("This run used another Gold Set than the baseline.")
+    prompts = _prompts(report)
+    recording = _recording_behind(recording_path, [report])
+    if not _continues(recording_path, sampled.recording.sha256):
+        raise BaselineError(
+            f"The Eval Recording {recording_path} does not start with the one the baseline was "
+            f"measured from ({sampled.recording.file}). Make the run on a copy of that file."
+        )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["sampled"]["prompts"][kernel] = prompts
+    data["sampled"]["recording"] = msgspec.to_builtins(recording)
+    return _write(path, data), kernel
+
+
+def _write(path: Path, data: dict[str, object]) -> Baseline:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return load_baseline(path)
+
+
+@dataclass(frozen=True)
+class _Summary:
+    """The statistics of a baseline: mean and noise per metric, and the tolerance."""
+
+    means: dict[str, float]
+    noise: dict[str, float]
+    tolerance: float
+
+
+def _summarize(queries: Mapping[str, Mapping[str, Sequence[float]]]) -> _Summary:
+    """Derive the statistics from each query's scores per metric and Sample (``TOLERANCE_RULE``)."""
+    per_query = 1 / BASELINE_SAMPLES + 1  # one candidate Sample
+    means: dict[str, float] = {}
+    noise: dict[str, float] = {}
+    widest = 0.0
+    for metric in METRICS:
+        draws = [scores[metric] for scores in queries.values() if metric in scores]
+        if not draws:
+            continue
+        # The mean of the variances, not of the deviations: it is what the standard error adds up
+        sd = math.sqrt(statistics.fmean(statistics.variance(d) for d in draws))
+        means[metric] = round(statistics.fmean(s for d in draws for s in d), 4)
+        noise[metric] = round(sd, 4)
+        widest = max(widest, 2 * sd * math.sqrt(per_query / len(draws)))
+    # The inner round drops floating-point dust that would push a whole hundredth up by one
+    tolerance = max(MIN_TOLERANCE, math.ceil(round(widest * 100, 6)) / 100)
+    return _Summary(means, noise, tolerance)
+
+
+def _refuse_unless_whole(report: EvalRunResponse) -> None:
+    """Refuse a Sample that lacks a result or a score for some Gold Set query."""
+    name = f"Sample {report.sample}"
+    if report.partial:
+        raise BaselineError(
+            f"{name} is partial: it covers only the queries its run was limited to. "
+            "A baseline needs the whole Gold Set."
+        )
+    if report.completion != EvalCompletion.COMPLETE:
+        raise BaselineError(
+            f"{name} is incomplete ({report.completion}): it lacks results for "
+            f"{len(report.not_reached)} of its queries. Run the same command again to finish it."
+        )
+    failed = [f"{r.query_id} ({r.error})" for r in report.results if not judged_scores(r)]
+    if failed or not report.results:
+        raise BaselineError(
+            f"{name} is incomplete: no scores for {', '.join(failed) or 'any query'}. Run the "
+            "same command again: failures are not recorded, so only those queries are redrawn."
+        )
+    unverified = [r.query_id or "" for r in report.results if r.unverified]
+    if unverified:
+        raise BaselineError(
+            f"{name} is incomplete: Jev could not decide the Route or Chunks of "
+            f"{', '.join(unverified)}. Run the same command again to ask it again."
+        )
+
+
+def _pinned_label(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> str:
+    """The one model every answer came from, which is the one the baseline pins if it pins any."""
+    pinned = {r.pinned_model for r in reports}
+    model = next(iter(pinned))
+    if model is None or len(pinned) > 1 or any(set(r.answers_by_model) - {model} for r in reports):
+        answered = {who for r in reports for who in r.answers_by_model}
+        raise BaselineError(
+            "A baseline needs every answer from one Pinned Eval Model; these came from "
+            f"{', '.join(sorted(answered)) or 'none'}."
+        )
+    if baseline.pinned_model is not None:
+        try:
+            expected = parse_model_spec(baseline.pinned_model).label
+        except ValueError as e:
+            raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
+        if expected != model:
+            raise BaselineError(f"The baseline pins {expected}, but {model} answered.")
+    return model
+
+
+def _kernel_class(reports: Sequence[EvalRunResponse]) -> str:
+    kernels = {r.kernel_class for r in reports}
+    kernel = next(iter(kernels))
+    if kernel is None or len(kernels) > 1:
+        raise BaselineError(
+            "The prompts belong to one Kernel Class, and this run names "
+            f"{', '.join(sorted(k or 'an unknown one' for k in kernels))}."
+        )
+    return kernel
+
+
+def _prompts(report: EvalRunResponse) -> dict[str, str]:
+    """Each generated query's request key; a query no model answered (chitchat) has none."""
+    return {r.query_id or "": r.generation_key for r in report.results if r.generation_key}
+
+
+def _continues(path: Path, sha256: str) -> bool:
+    """Whether the first lines of ``path`` are exactly the file that hashed to ``sha256``."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for line in f:
+            digest.update(line)
+            if digest.hexdigest() == sha256:
+                return True
+    return False
+
+
+def _recording_behind(path: Path, reports: Sequence[EvalRunResponse]) -> RecordingRef:
+    """A reference to the recording at ``path``, once it is known to hold what ``reports`` scored.
+
+    A generation key says only what was asked, and another recording can hold another answer to
+    it. The judge's request holds the answer itself, so its key ties the scores to this file.
+    """
+    keys: list[str] = []
+    for report in reports:
+        unnamed = [
+            r.query_id or ""
+            for r in report.results
+            if r.judgment_key is None or (r.model is not None and r.generation_key is None)
+        ]
+        if unnamed:
+            raise BaselineError(
+                f"Sample {report.sample} names no recorded request for {', '.join(unnamed)}: it "
+                "was made without an Eval Recording, or before reports named them."
+            )
+        keys += [k for r in report.results for k in (r.generation_key, r.judgment_key) if k]
+    try:
+        recording = EvalRecording(path, may_call=frozenset())
+    except ValueError as e:
+        raise BaselineError(str(e)) from e
+    missing = sum(recording.lookup(key) is None for key in keys)
+    if missing:
+        raise BaselineError(
+            f"The Eval Recording {path} lacks {missing} of the {len(keys)} answers and "
+            "judgments this baseline needs: name the run's own file with --recording."
+        )
+    return RecordingRef(file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())

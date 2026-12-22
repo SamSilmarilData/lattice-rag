@@ -178,7 +178,7 @@ def test_the_plan_in_words():
     plan = RunPlan({"q1": "hybrid", "q2": "hybrid"}, TokenEstimator())
     with working_on("q1"):
         plan.answer({"max_tokens": 5000, "messages": "x" * 400})
-    known = "\n".join(plan.lines(_report([]), cap=5100))
+    known = "\n".join(plan.lines([_report([])], cap=5100))
     with working_on("q2"):
         plan.decide(RecordKind.ROUTE, {"route": None})
         plan.answer({"max_tokens": 1000, "messages": "x" * 400})
@@ -190,11 +190,11 @@ def test_the_plan_in_words():
         EvalQueryResult(query="", passed=True, query_id="q1"),
         EvalQueryResult(query="", passed=False, query_id="q2", error=EvalQueryError.JUDGE_ERROR),
     ]
-    lines = "\n".join(plan.lines(_report(results), cap=5350))
+    lines = "\n".join(plan.lines([_report(results)], cap=5350))
     assert "~500 (approximate) in 2 requests" in lines
     assert "the prompt of 1 queries" in lines
     assert "5,350 (enough)" in lines  # 500 expected, and 4,850 more if q1's answer is long
-    assert "over it" in "\n".join(plan.lines(_report([]), cap=5349))
+    assert "over it" in "\n".join(plan.lines([_report([])], cap=5349))
     assert "Could not be planned: q2 (judge_error)" in lines
 
 
@@ -260,7 +260,7 @@ async def test_a_query_that_failed_is_reported_and_not_planned(path, tmp_path, m
     with run.recording.planning(plan):
         report = await run.evaluate(write_files(tmp_path, 1))
 
-    lines = "\n".join(plan.lines(report, cap=100))
+    lines = "\n".join(plan.lines([report], cap=100))
     assert "Could not be planned: q1 (pipeline_error)" in lines
 
 
@@ -282,7 +282,7 @@ async def test_a_plan_shows_the_requests_the_provider_last_said_were_left(path, 
     assert remaining[0] == 60
     plan = await _plan(path, files)
     report = await Run(path, "none", may_call=NOTHING).evaluate(files)
-    assert "last said: 60 (at " in "\n".join(plan.lines(report, cap=1, requests_left=remaining))
+    assert "last said: 60 (at " in "\n".join(plan.lines([report], cap=1, requests_left=remaining))
 
 
 @pytest.mark.parametrize(("left", "warns"), [(1, True), (2, False), (0, True)])
@@ -291,7 +291,7 @@ async def test_the_plan_compares_its_requests_with_those_left(path, tmp_path, le
     plan = await _plan(path, files)
     report = await Run(path, "none", may_call=NOTHING).evaluate(files)
 
-    lines = "\n".join(plan.lines(report, cap=100_000, requests_left=(left, "2026-12-22")))
+    lines = "\n".join(plan.lines([report], cap=100_000, requests_left=(left, "2026-12-22")))
 
     assert ("fewer than the 2 this run needs" in lines) is warns
 
@@ -303,5 +303,5 @@ async def test_the_plan_warns_when_the_cap_would_stop_the_run(path, tmp_path):
     report = await Run(path, "none", may_call=NOTHING).evaluate(files)
 
     assert plan.tokens < 4_000
-    assert "over it" in "\n".join(plan.lines(report, cap=5_000))
-    assert "over it" not in "\n".join(plan.lines(report, cap=10_000))
+    assert "over it" in "\n".join(plan.lines([report], cap=5_000))
+    assert "over it" not in "\n".join(plan.lines([report], cap=10_000))
