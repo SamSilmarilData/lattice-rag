@@ -1,0 +1,119 @@
+"""Which recording an eval run uses, and which calls and keys it may use (#77).
+
+``lattice-rag eval`` decides this before any paid call: a run that would need a key it does
+not have is refused, not degraded.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from lattice_rag.eval.recording import EVERY_KIND, EvalRecording, new_recording_path
+from lattice_rag.eval.runner import unresolved_lines
+from lattice_rag.vocabulary import RecordKind
+
+if TYPE_CHECKING:
+    from lattice_rag.api.dtos import EvalRunResponse
+
+
+class RunRefusedError(ValueError):
+    """The run may not start: a missing key, or a recording it cannot use."""
+
+
+class ReplayMode(StrEnum):
+    """How a run uses its Eval Recording (``--replay``)."""
+
+    AUTO = "auto"
+    ONLY = "only"
+    REFRESH = "refresh"
+
+
+@dataclass(frozen=True)
+class RunAccess:
+    """The opened recording of a run, and the keys the environment lacks."""
+
+    recording: EvalRecording
+    missing_jev: list[str]
+    missing_model: list[str]
+    # Replay without calls first, to see whether the recording leaves anything to ask
+    check_first: bool
+
+    async def evaluate(
+        self, run: Callable[[], Awaitable[EvalRunResponse]], say: Callable[[str], None]
+    ) -> EvalRunResponse:
+        """``run()``, after a pass without calls when a key is missing.
+
+        Raises:
+            RunRefusedError: The recording lacks a request that needs a missing key.
+        """
+        if not self.check_first:
+            return await run()
+        say(
+            f"{', '.join(self.missing_jev + self.missing_model)} not set: replaying first, "
+            "without calls, to see whether the recording leaves anything that needs it\n"
+        )
+        with self.recording.replay_only():
+            replayed = await run()
+        if not replayed.unresolved:
+            return replayed
+        # Only a missing judgment is sure to need no answer: a new decision can change the
+        # prompt, and finding out would already be a paid call. A new answer is judged anew
+        only_judging = all(u.kind is RecordKind.JUDGMENT for u in replayed.unresolved)
+        needed = self.missing_jev if only_judging else self.missing_jev + self.missing_model
+        if needed:
+            raise _keys_missing(needed, "; ".join(["not recorded", *unresolved_lines(replayed)]))
+        return await run()
+
+
+def open_recording(
+    path: Path,
+    mode: ReplayMode,
+    *,
+    missing_jev: Iterable[str],
+    missing_model: Iterable[str],
+    now: datetime,
+    planning: bool = False,
+) -> RunAccess:
+    """Open the recording a run in ``mode`` uses, allowing only the calls it has keys for.
+
+    ``missing_jev`` and ``missing_model`` name the absent credentials of Jev and of the Pinned
+    Eval Model. ``planning`` opens it for a run plan, which makes no calls and needs no keys.
+
+    Raises:
+        RunRefusedError: The mode needs a missing key or recording, or the file is malformed.
+    """
+    no_jev, no_model = list(missing_jev), list(missing_model)
+    if mode is ReplayMode.ONLY and not path.exists():
+        raise RunRefusedError(f"There is no Eval Recording at {path} to replay.")
+    if mode is ReplayMode.REFRESH:
+        if (no_jev or no_model) and not planning:
+            raise _keys_missing(no_jev + no_model, "--replay refresh asks for everything again")
+        path = new_recording_path(path, now)
+    # A kind without its key is never called, so a missing request of it is unresolved
+    # instead of falling back to an unverified Route or unchecked Chunks
+    may_call = frozenset[RecordKind]() if planning or mode is ReplayMode.ONLY else EVERY_KIND
+    if no_jev:
+        may_call &= {RecordKind.GENERATION}
+    if no_model:
+        may_call -= {RecordKind.GENERATION}
+    try:
+        recording = EvalRecording(path, may_call=may_call)
+    except ValueError as e:
+        raise RunRefusedError(str(e)) from e
+    # Without every key, `auto` first has to see what the recording leaves to ask
+    check_first = mode is ReplayMode.AUTO and bool(no_jev or no_model) and not planning
+    if check_first and not len(recording):
+        raise _keys_missing(no_jev + no_model, f"nothing is recorded in {path}")
+    return RunAccess(recording, no_jev, no_model, check_first)
+
+
+def _keys_missing(names: list[str], why: str) -> RunRefusedError:
+    return RunRefusedError(
+        f"This run needs {', '.join(names)}: {why}. Set it in the environment or .env (in "
+        "CI, as a repository secret). Refusing to run a skipped or degraded evaluation."
+    )

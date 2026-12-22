@@ -605,11 +605,11 @@ def test_eval_refuses_a_malformed_recording(mocked_live_eval, tmp_path: Path):
 
 @pytest.mark.parametrize("run_fails", [False, True], ids=["run ends", "run raises"])
 def test_eval_closes_the_recording(monkeypatch, mocked_live_eval, run_fails):
-    from lattice_rag.eval import recording as recording_module
+    from lattice_rag.eval import access
 
-    opened: list[recording_module.EvalRecording] = []
+    opened: list[access.EvalRecording] = []
 
-    class Spy(recording_module.EvalRecording):
+    class Spy(access.EvalRecording):
         closes = 0
 
         def close(self) -> None:
@@ -617,7 +617,7 @@ def test_eval_closes_the_recording(monkeypatch, mocked_live_eval, run_fails):
             super().close()
 
     monkeypatch.setattr(
-        recording_module,
+        access,
         "EvalRecording",
         lambda path, **kw: opened.append(Spy(path, **kw)) or opened[-1],
     )

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
     from typesafe_sdk import AsyncTypeSafeClient
 
+    from lattice_rag.api.dtos import EvalRunResponse
     from lattice_rag.config import AppConfig, ModelSpec
     from lattice_rag.eval.recording import EvalRecording
     from lattice_rag.vocabulary import GraphContextMode, RecordKind
@@ -583,6 +584,65 @@ def benchmark(
     asyncio.run(_run())
 
 
+def _print_results(resp: EvalRunResponse, pinned: str) -> None:
+    """Print a run's scores per query, its means and tokens, and whether the gate passed."""
+    from lattice_rag.api.dtos import EvalCompletion
+    from lattice_rag.eval.gate import format_metric
+    from lattice_rag.eval.runner import (
+        INCOMPLETE_REASONS,
+        answer_origin,
+        replay_summary,
+        token_summary,
+        unresolved_lines,
+    )
+
+    click.echo("\n=================== Evaluation Results ===================")
+    click.echo(
+        f"{'Query ID':<10} {'Faithfulness':<15} {'Precision':<15} {'Relevance':<15} "
+        f"{'Correctness':<15} {'Answer':<10} {'Status':<10}"
+    )
+    click.echo("-" * 91)
+    for idx, r in enumerate(resp.results):
+        status_str = "✓ PASS" if r.passed else f"✗ FAIL {r.error or ''}".rstrip()
+        q_id = f"eval_{idx + 1:02d}"
+        click.echo(
+            f"{q_id:<10} {format_metric(r.faithfulness):<15} "
+            f"{format_metric(r.context_precision):<15} "
+            f"{format_metric(r.answer_relevance):<15} "
+            f"{format_metric(r.answer_correctness):<15} {answer_origin(r):<10} {status_str:<10}"
+        )
+
+    click.echo("=" * 91)
+    click.echo(f"Total Evaluated Queries: {resp.total_queries}")
+    click.echo(f"Failed (not judged):     {resp.failed_queries}")
+    click.echo(f"Mean Faithfulness:       {format_metric(resp.mean_faithfulness)}")
+    click.echo(f"Mean Context Precision:  {format_metric(resp.mean_context_precision)}")
+    click.echo(f"Mean Answer Relevance:   {format_metric(resp.mean_answer_relevance)}")
+    click.echo(f"Mean Answer Correctness: {format_metric(resp.mean_answer_correctness)}")
+    click.echo(f"Max Regression Delta:    {resp.regression_delta:+.4f}")
+    tokens, tokens_per_model = token_summary(resp)
+    click.echo(f"Tokens: {tokens}")
+    for line in tokens_per_model:
+        click.echo(f"  {line}")
+    if (answers := replay_summary(resp)) is not None:
+        click.echo(f"Answers: {answers}")
+
+    if resp.completion != EvalCompletion.COMPLETE:
+        click.echo(
+            f"\n✗ INCOMPLETE ({pinned}: {INCOMPLETE_REASONS[resp.completion]}): "
+            f"{len(resp.not_reached)} queries not reached: {', '.join(resp.not_reached)}"
+        )
+        for line in unresolved_lines(resp):
+            click.echo(f"  {line}")
+    elif resp.passed_gate:
+        click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")
+    else:
+        click.echo(
+            "\n✗ CI/CD QUALITY GATE FAILED (failed query, floor violation, or regression; "
+            "thresholds are in the baseline file)"
+        )
+
+
 @main.command(name="eval")
 @click.option("--dataset", default="eval_dataset.json", help="Path to evaluation dataset")
 @click.option("--baseline", default="eval_baseline.json", help="Path to baseline scores")
@@ -653,20 +713,13 @@ def run_eval(
     import tempfile
     from datetime import UTC, datetime
 
-    from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
+    from lattice_rag.api.dtos import EvalCompletion
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
-    from lattice_rag.eval.gate import BaselineError, format_metric, load_baseline
+    from lattice_rag.eval.access import ReplayMode, RunRefusedError, open_recording
+    from lattice_rag.eval.gate import BaselineError, load_baseline
     from lattice_rag.eval.gold_set import GoldSetError
     from lattice_rag.eval.pinned_model import pinned_eval_model
-    from lattice_rag.eval.recording import EVERY_KIND, EvalRecording, new_recording_path
-    from lattice_rag.eval.runner import (
-        INCOMPLETE_REASONS,
-        answer_origin,
-        replay_summary,
-        token_summary,
-        unresolved_lines,
-    )
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode, RecordKind
 
@@ -684,37 +737,18 @@ def run_eval(
             raise click.UsageError(f"--output {output} is not a file that can be written.")
 
     keys = load_config(require_typesafe=False)
-    no_jev = [] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"]
-    no_model = keys.missing_credentials(pinned.provider)
 
-    def refuse(missing: list[str], why: str) -> click.UsageError:
-        return click.UsageError(
-            f"This run needs {', '.join(missing)}: {why}. Set it in the environment or .env (in "
-            "CI, as a repository secret). Refusing to run a skipped or degraded evaluation."
-        )
-
-    recording_path = Path(recording)
-    if replay == "only" and not recording_path.exists():
-        raise click.UsageError(f"There is no Eval Recording at {recording} to replay.")
-    if replay == "refresh":
-        if no_jev or no_model:
-            raise refuse(no_jev + no_model, "--replay refresh asks for everything again")
-        recording_path = new_recording_path(recording_path, datetime.now(UTC))
-    # A kind without its key is never called, so a missing request of it is unresolved
-    # instead of falling back to an unverified Route or unchecked Chunks
-    may_call = frozenset[RecordKind]() if replay == "only" else EVERY_KIND
-    if no_jev:
-        may_call &= {RecordKind.GENERATION}
-    if no_model:
-        may_call -= {RecordKind.GENERATION}
     try:
-        eval_recording = EvalRecording(recording_path, may_call=may_call)
-    except ValueError as e:
+        access = open_recording(
+            Path(recording),
+            ReplayMode(replay),
+            missing_jev=[] if keys.typesafe_api_key else ["TYPESAFE_API_KEY"],
+            missing_model=keys.missing_credentials(pinned.provider),
+            now=datetime.now(UTC),
+        )
+    except RunRefusedError as e:
         raise click.UsageError(str(e)) from e
-    # Without every key, `auto` first has to see what the recording leaves to ask
-    check_first = replay == "auto" and bool(no_jev or no_model)
-    if check_first and not len(eval_recording):
-        raise refuse(no_jev + no_model, f"nothing is recorded in {recording_path}")
+    eval_recording = access.recording
 
     click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
     click.echo(f"Pinned Eval Model: {pinned.label}\n")
@@ -724,30 +758,6 @@ def run_eval(
             f"Experiment arm: force_hops={force_hops or 'per-route'} "
             f"graph_context={graph_mode or 'from config'}\n"
         )
-
-    async def _evaluate(runner: EvalRunner) -> EvalRunResponse:
-        async def evaluate() -> EvalRunResponse:
-            return await runner.run_evaluation(
-                dataset_path=dataset, baseline_path=baseline, use_temp_db=True
-            )
-
-        if not check_first:
-            return await evaluate()
-        click.echo(
-            f"{', '.join(no_jev + no_model)} not set: replaying first, without calls, to see "
-            "whether the recording leaves anything that needs it\n"
-        )
-        with eval_recording.replay_only():
-            replayed = await evaluate()
-        if not replayed.unresolved:
-            return replayed
-        # Only a missing judgment is sure to need no answer: a new decision can change the
-        # prompt, and finding out would already be a paid call. A new answer is judged anew
-        only_judging = all(u.kind is RecordKind.JUDGMENT for u in replayed.unresolved)
-        needed = no_jev if only_judging else no_jev + no_model
-        if needed:
-            raise refuse(needed, "; ".join(["not recorded", *unresolved_lines(replayed)]))
-        return await evaluate()
 
     async def _run(scratch: str) -> EvalRunResponse:
         # The run seeds its own database, so the harness gets an empty one: the served one
@@ -772,71 +782,32 @@ def run_eval(
         )
 
         try:
-            resp = await _evaluate(runner)
+            resp = await access.evaluate(
+                lambda: runner.run_evaluation(
+                    dataset_path=dataset, baseline_path=baseline, use_temp_db=True
+                ),
+                click.echo,
+            )
             if output:
                 import msgspec
 
                 Path(output).write_bytes(msgspec.json.encode(resp))
                 click.echo(f"Report written to {output}")
 
-            click.echo("\n=================== Evaluation Results ===================")
-            click.echo(
-                f"{'Query ID':<10} {'Faithfulness':<15} {'Precision':<15} {'Relevance':<15} "
-                f"{'Correctness':<15} {'Answer':<10} {'Status':<10}"
-            )
-            click.echo("-" * 91)
-            for idx, r in enumerate(resp.results):
-                status_str = "✓ PASS" if r.passed else f"✗ FAIL {r.error or ''}".rstrip()
-                q_id = f"eval_{idx + 1:02d}"
-                click.echo(
-                    f"{q_id:<10} {format_metric(r.faithfulness):<15} "
-                    f"{format_metric(r.context_precision):<15} "
-                    f"{format_metric(r.answer_relevance):<15} "
-                    f"{format_metric(r.answer_correctness):<15} {answer_origin(r):<10} {status_str:<10}"
-                )
-
-            click.echo("=" * 91)
-            click.echo(f"Total Evaluated Queries: {resp.total_queries}")
-            click.echo(f"Failed (not judged):     {resp.failed_queries}")
-            click.echo(f"Mean Faithfulness:       {format_metric(resp.mean_faithfulness)}")
-            click.echo(f"Mean Context Precision:  {format_metric(resp.mean_context_precision)}")
-            click.echo(f"Mean Answer Relevance:   {format_metric(resp.mean_answer_relevance)}")
-            click.echo(f"Mean Answer Correctness: {format_metric(resp.mean_answer_correctness)}")
-            click.echo(f"Max Regression Delta:    {resp.regression_delta:+.4f}")
-            tokens, tokens_per_model = token_summary(resp)
-            click.echo(f"Tokens: {tokens}")
-            for line in tokens_per_model:
-                click.echo(f"  {line}")
-            if (answers := replay_summary(resp)) is not None:
-                click.echo(f"Answers: {answers}")
-
-            if resp.completion != EvalCompletion.COMPLETE:
-                click.echo(
-                    f"\n✗ INCOMPLETE ({pinned.label}: {INCOMPLETE_REASONS[resp.completion]}): "
-                    f"{len(resp.not_reached)} queries not reached: {', '.join(resp.not_reached)}"
-                )
-                for line in unresolved_lines(resp):
-                    click.echo(f"  {line}")
-            elif resp.passed_gate:
-                click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")
-            else:
-                click.echo(
-                    "\n✗ CI/CD QUALITY GATE FAILED (failed query, floor violation, or regression; "
-                    "thresholds are in the baseline file)"
-                )
+            _print_results(resp, pinned.label)
             return resp
         finally:
             await judge_client.aclose()
             await _close_harness(h)
 
-    click.echo(f"Eval Recording: {recording_path} ({len(eval_recording)} recorded calls)")
+    click.echo(f"Eval Recording: {eval_recording.path} ({len(eval_recording)} recorded calls)")
     if replay == "refresh":
-        click.echo(f"If this run stops early, resume it with --recording {recording_path}")
+        click.echo(f"If this run stops early, resume it with --recording {eval_recording.path}")
     click.echo("")
     try:
         with tempfile.TemporaryDirectory() as scratch:
             resp = asyncio.run(_run(scratch))
-    except (GoldSetError, FileNotFoundError) as e:
+    except (GoldSetError, RunRefusedError, FileNotFoundError) as e:
         if isinstance(e, FileNotFoundError) and Path(dataset).exists():
             raise
         raise click.UsageError(str(e)) from e
