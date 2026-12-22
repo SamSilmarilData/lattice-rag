@@ -18,6 +18,7 @@ cp .env.example .env            # TYPESAFE_API_KEY needed for CLI query/eval; se
 pytest tests/unit/                                   # hermetic suite — what CI runs
 pytest tests/unit/test_routing.py                    # single file
 pytest tests/unit/test_routing.py::test_name -v      # single test
+pytest tests/hermetic/                               # real local models, no keys: gate canary and reranker
 pytest tests/integration/                            # needs real GROQ/TYPESAFE keys + downloads ONNX models
 
 # Lint, types, dependency audit
@@ -42,13 +43,13 @@ cd frontend && npm ci && npm run dev                 # Vite on :5173, proxies /a
 cd frontend && npm run build                         # tsc -b && vite build -> frontend/dist
 ```
 
-`tests/conftest.py` sets mock API keys with `setdefault` and clears the `get_config()` lru_cache around every test. Unit tests must not depend on real keys, a pre-built `frontend/dist`, or a running Redis. A live key in `.env` is picked up by `load_dotenv()` and takes precedence over the mocks.
+`tests/conftest.py` sets mock API keys with `setdefault` and clears the `get_config()` lru_cache around every test. Unit tests must not depend on real keys, local models, a pre-built `frontend/dist`, or a running Redis; `tests/unit/conftest.py` fails any that tries to leave the machine. A live key in `.env` is picked up by `load_dotenv()` and takes precedence over the mocks.
 
 ## CI
 
 Evaluation is split into two tiers (ADR-0002). Actions are pinned to commit SHAs.
 
-- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (`scripts/check.sh`; accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`, and `audit.yml` runs the audit daily), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. A canary in `tests/hermetic/` proves a broken retriever fails it.
+- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (`scripts/check.sh`; accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`, and `audit.yml` runs the audit daily), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. The job also runs `tests/hermetic/`: a canary that proves a broken retriever fails the tier, and the real reranker test.
 - **Live Tier**, `.github/workflows/live-tier.yml`, runs on demand only (`workflow_dispatch`). It is advisory and never runs on PRs. It runs `lattice-rag eval` judged by Jev (faithfulness, context precision, answer relevance, answer correctness). A missing secret is a visible failure. Its gate rules (tolerance, Known-Good Queries, `provider_degraded`, Noul veto) are in `docs/production-readiness.md` §6, and their numbers in `eval_baseline.json`.
 
 The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/gold_set.py`) tags each query with a Slice, an `expected_route`, a `reference_answer` and verbatim Gold Passages. When metrics move on purpose, re-measure with three `lattice-rag eval --output` runs, each with its own new `--recording` file, and `lattice-rag measure-baseline` (see `docs/production-readiness.md` §6).

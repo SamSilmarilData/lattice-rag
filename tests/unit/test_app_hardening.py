@@ -10,6 +10,7 @@ from litestar.testing import AsyncTestClient
 from lattice_rag.app import create_app
 from lattice_rag.config import AppConfig
 from lattice_rag.security import SecretStr
+from tests.unit.pool_helpers import pool_of
 
 
 def _config(tmp_path: Path, **overrides: object) -> AppConfig:
@@ -137,6 +138,8 @@ async def test_mock_key_mode_makes_no_jev_calls_per_query(monkeypatch, tmp_path)
     monkeypatch.setattr(app_module, "LatticeStore", lambda *a, **k: store)
     monkeypatch.setattr(app_module, "EmbeddingService", lambda *a, **k: embedder)
     monkeypatch.setattr(app_module, "EntityExtractor", lambda *a, **k: MagicMock())
+    groq = MagicMock(synthesize=AsyncMock(return_value="It uses HNSW [Chunk 1]."))
+    monkeypatch.setattr(app_module, "build_model_pool", lambda config: pool_of(groq=groq))
 
     jev_calls = AsyncMock(side_effect=RuntimeError("network call in mock-key mode"))
     monkeypatch.setattr(AsyncTypeSafeClient, "system_one", jev_calls)
@@ -147,6 +150,7 @@ async def test_mock_key_mode_makes_no_jev_calls_per_query(monkeypatch, tmp_path)
 
     assert resp.status_code == 201
     assert resp.json()["unverified"] is True
+    assert resp.json()["degraded"] is False  # the pool answered, not the FAQ
     jev_calls.assert_not_awaited()
 
 
@@ -239,6 +243,8 @@ async def test_rerank_score_noul_skip_follows_the_setting(
     monkeypatch.setattr(app_module, "LatticeStore", lambda *a, **k: store)
     monkeypatch.setattr(app_module, "EmbeddingService", lambda *a, **k: embedder)
     monkeypatch.setattr(app_module, "EntityExtractor", lambda *a, **k: MagicMock())
+    groq = MagicMock(synthesize=AsyncMock(return_value="It uses HNSW [Chunk 1]."))
+    monkeypatch.setattr(app_module, "build_model_pool", lambda config: pool_of(groq=groq))
     # Every Jev call fails fast (no network): routing degrades to hybrid, Noul to unverified
     jev_calls = AsyncMock(side_effect=RuntimeError("no network in unit tests"))
     monkeypatch.setattr(AsyncTypeSafeClient, "system_one", jev_calls)

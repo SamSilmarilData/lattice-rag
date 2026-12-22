@@ -1,7 +1,10 @@
-"""The suite's own guards in tests/conftest.py: the unit-test time budget and log capture."""
+"""The suite's own guards: the unit-test time budget, log capture and the network refusal."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import socket
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +13,7 @@ import pytest
 import structlog
 
 from tests import conftest
+from tests.unit.conftest import outside_network_refused
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -77,3 +81,57 @@ def test_structlog_lines_sees_info_lines_even_after_loggers_are_cached(
     lines = structlog_lines()
     assert any("event='harness_probe'" in line and "answer=42" in line for line in lines)
     assert any("event='harness_probe_again'" in line for line in lines)
+
+
+def test_every_unit_test_runs_with_the_outside_network_refused(request: pytest.FixtureRequest):
+    assert "no_outside_network" in request.fixturenames
+
+
+def test_a_swallowed_outside_connection_still_fails_the_test_and_names_the_host():
+    """As the Model Pool does: it swallows a provider's error and falls through to the FAQ."""
+    with (
+        pytest.raises(pytest.fail.Exception, match=r"provider\.invalid"),
+        outside_network_refused(),
+        contextlib.suppress(OSError),
+    ):
+        socket.create_connection(("provider.invalid", 443), timeout=1)
+
+
+async def test_an_outside_lookup_through_asyncio_fails_the_test():
+    """asyncio resolves names in a worker thread."""
+    with (
+        pytest.raises(pytest.fail.Exception, match=r"provider\.invalid"),
+        outside_network_refused(),
+        contextlib.suppress(OSError),
+    ):
+        await asyncio.open_connection("provider.invalid", 443)
+
+
+@pytest.mark.parametrize("method", ["connect", "connect_ex"])
+def test_connecting_to_an_outside_address_without_a_lookup_fails_the_test(method: str):
+    with (
+        pytest.raises(pytest.fail.Exception, match=r"192\.0\.2\.1"),
+        outside_network_refused(),
+        contextlib.suppress(OSError),
+        socket.socket() as client,
+    ):
+        client.settimeout(1)
+        getattr(client, method)(("192.0.2.1", 443))  # TEST-NET-1: never a real host
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+def test_loopback_connections_are_allowed(host: str):
+    with outside_network_refused(), socket.create_server(("127.0.0.1", 0)) as server:
+        socket.create_connection((host, server.getsockname()[1]), timeout=1).close()
+
+
+def test_unix_socket_connections_are_allowed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.chdir(tmp_path)  # a relative path: macOS caps a socket's path at 104 bytes
+    with (
+        outside_network_refused(),
+        socket.socket(socket.AF_UNIX) as server,
+        socket.socket(socket.AF_UNIX) as client,
+    ):
+        server.bind("s")
+        server.listen()
+        client.connect("s")

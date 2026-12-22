@@ -312,6 +312,9 @@ Run the automated test suite:
 # Hermetic unit suite (what CI runs; mock keys, no network)
 pytest tests/unit/
 
+# Real local models, no keys (downloads the ONNX models on first run)
+pytest tests/hermetic/
+
 # Integration suite (needs real GROQ/TYPESAFE keys and downloads ONNX models)
 pytest tests/integration/
 ```
