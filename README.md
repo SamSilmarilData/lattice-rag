@@ -78,6 +78,8 @@ lattice-rag/
 │   ├── app.py                   # Litestar application factory & ApplicationCore
 │   ├── server.py                # Granian ASGI runner entrypoint
 │   ├── cli.py                   # Command-line interface (Click)
+│   ├── eval_command.py          # The `lattice-rag eval` command (Live Tier)
+│   ├── harness.py               # Service graph behind the query, benchmark and eval commands
 │   ├── benchmark.py             # Empirical benchmark engine & SLA verification
 │   ├── api/
 │   │   ├── dtos.py              # msgspec Structs (camelCase wire contracts)

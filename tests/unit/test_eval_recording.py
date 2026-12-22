@@ -476,7 +476,7 @@ async def test_only_allowlisted_fields_reach_the_file_and_no_key(tmp_path, files
 def test_the_working_recording_is_gitignored():
     import subprocess
 
-    from lattice_rag.cli import DEFAULT_EVAL_RECORDING
+    from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
 
     ignored = subprocess.run(
         ["git", "check-ignore", "-q", DEFAULT_EVAL_RECORDING], check=False
@@ -494,8 +494,8 @@ def test_only_the_eval_command_wires_a_recording():
             if module in p.read_text(encoding="utf-8")
         )
 
-    assert users("eval.recording") == ["cli.py", "eval/access.py"]
-    assert users("eval.access") == ["cli.py"]
+    assert users("eval.recording") == ["eval/access.py", "harness.py"]
+    assert users("eval.access") == ["eval_command.py"]
 
 
 QUESTION = {"relevant_0": Noul(instructions="Is chunk_0 relevant?")}

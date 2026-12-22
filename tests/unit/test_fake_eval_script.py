@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from lattice_rag.cli import DEFAULT_EVAL_RECORDING
 from lattice_rag.eval.gold_set import find_problems, load_gold_set
+from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "fake_eval.py"

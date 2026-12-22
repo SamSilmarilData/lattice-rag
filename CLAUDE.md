@@ -59,7 +59,7 @@ The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/g
 
 The object graph is wired manually in two places, and the two must stay in sync:
 - `app.py` `lifespan()` builds every service, stores it on `app.state`, and exposes it to controllers through Litestar DI providers (`provide_*`). `ApplicationCore` is an `InitPluginProtocol` that registers the controllers (the query controller inside a rate-limited `Router`), static SPA mounting, CORS, OpenAPI, the redacting log formatter, and the RFC 9457 exception handler.
-- `cli.py` `_build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, and `eval` CLI commands. `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
+- `harness.py` `build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, and `eval` CLI commands (`eval` lives in `eval_command.py`, the rest in `cli.py`). `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
 
 When you add a dependency to `RAGOrchestrator` or `RetrievalPipeline`, update both places.
 

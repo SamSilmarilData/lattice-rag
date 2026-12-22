@@ -13,7 +13,7 @@ import msgspec
 import pytest
 from click.testing import CliRunner
 
-from lattice_rag import cli
+from lattice_rag import cli, eval_command
 from lattice_rag.api.dtos import (
     EvalCompletion,
     EvalQueryError,
@@ -23,6 +23,7 @@ from lattice_rag.api.dtos import (
 )
 from lattice_rag.config import ModelSpec
 from lattice_rag.eval.recording import UnresolvedRequestError
+from lattice_rag.harness import build_harness, close_harness
 from lattice_rag.token_usage import TokenUsage
 from lattice_rag.vocabulary import GenerationProvider, RecordKind
 
@@ -62,8 +63,8 @@ def mocked_live_eval(monkeypatch, tmp_path: Path):
         "pinned": MagicMock(),
         "jev_client_for": lambda kind: AsyncMock(),
     }
-    monkeypatch.setattr(cli, "_build_harness", AsyncMock(return_value=harness))
-    monkeypatch.setattr(cli, "_close_harness", AsyncMock())
+    monkeypatch.setattr(eval_command, "build_harness", AsyncMock(return_value=harness))
+    monkeypatch.setattr(eval_command, "close_harness", AsyncMock())
     monkeypatch.setattr("lattice_rag.eval.JevEvaluator", lambda **_: AsyncMock())
     monkeypatch.setattr("lattice_rag.storage.extract.EntityExtractor", MagicMock())
     runner = MagicMock()
@@ -138,12 +139,12 @@ def test_eval_answers_with_the_model_the_baseline_pins_and_ignores_llm_pool(
     result = CliRunner().invoke(cli.main, ["eval", "--baseline", baseline])
 
     assert result.exit_code == 0, result.output
-    assert _pinned_spec(cli._build_harness) == ModelSpec(
+    assert _pinned_spec(eval_command.build_harness) == ModelSpec(
         GenerationProvider.GROQ, "qwen/qwen3.8-27b"
     )
     assert "Pinned Eval Model: groq:qwen/qwen3.8-27b" in result.output
     # The runner gets the harness's pinned model, so it can stop on the daily limit
-    harness = cli._build_harness.return_value
+    harness = eval_command.build_harness.return_value
     assert mocked_live_eval.made_with["pinned"] is harness["pinned"]
 
 
@@ -157,7 +158,7 @@ def test_a_baseline_that_pins_no_model_falls_back_to_the_production_default(
     result = CliRunner().invoke(cli.main, ["eval", "--baseline", _baseline_naming(tmp_path, None)])
 
     assert result.exit_code == 0, result.output
-    assert _pinned_spec(cli._build_harness) == ModelSpec(
+    assert _pinned_spec(eval_command.build_harness) == ModelSpec(
         GenerationProvider.GEMINI, "gemini-3.5-flash-lite"
     )
 
@@ -514,7 +515,7 @@ def test_eval_passes_configured_degraded_retry_delay(monkeypatch, mocked_live_ev
         return mocked_live_eval
 
     monkeypatch.setattr("lattice_rag.eval.EvalRunner", _runner)
-    cli._build_harness.return_value["config"].eval_degraded_retry_delay = 9.0
+    eval_command.build_harness.return_value["config"].eval_degraded_retry_delay = 9.0
 
     result = CliRunner().invoke(cli.main, ["eval"])
 
@@ -529,7 +530,7 @@ def test_eval_runs_the_configured_system_by_default(mocked_live_eval):
     result = CliRunner().invoke(cli.main, ["eval"])
 
     assert result.exit_code == 0, result.output
-    cli._build_harness.assert_awaited_once_with(
+    eval_command.build_harness.assert_awaited_once_with(
         force_hops=None,
         graph_context=None,
         pinned=_FIXTURE_PIN,
@@ -547,7 +548,7 @@ def test_eval_passes_the_experiment_arm_to_the_harness(mocked_live_eval):
     )
 
     assert result.exit_code == 0, result.output
-    cli._build_harness.assert_awaited_once_with(
+    eval_command.build_harness.assert_awaited_once_with(
         force_hops=2,
         graph_context=GraphContextMode.RELATIONAL,
         pinned=_FIXTURE_PIN,
@@ -563,9 +564,9 @@ def test_eval_replays_the_working_recording_by_default(mocked_live_eval, tmp_pat
     result = CliRunner().invoke(cli.main, ["eval"])
 
     assert result.exit_code == 0, result.output
-    recording = cli._build_harness.call_args.kwargs["recording"]
+    recording = eval_command.build_harness.call_args.kwargs["recording"]
     assert isinstance(recording, EvalRecording)
-    assert recording.path == Path(cli.DEFAULT_EVAL_RECORDING)
+    assert recording.path == Path(eval_command.DEFAULT_EVAL_RECORDING)
     assert "Eval Recording: eval_recording.jsonl (0 recorded calls)" in result.output
 
 
@@ -578,7 +579,7 @@ def test_eval_judges_through_the_recording_and_closes_the_judge(monkeypatch, moc
         judges.append((kind, AsyncMock()))
         return judges[-1][1]
 
-    cli._build_harness.return_value["jev_client_for"] = judge_client_for
+    eval_command.build_harness.return_value["jev_client_for"] = judge_client_for
     evaluators: list[dict] = []
     monkeypatch.setattr(
         "lattice_rag.eval.JevEvaluator", lambda **kw: evaluators.append(kw) or AsyncMock()
@@ -597,7 +598,7 @@ def test_eval_takes_another_recording(mocked_live_eval, tmp_path: Path):
     result = CliRunner().invoke(cli.main, ["eval", "--recording", "arm.jsonl"])
 
     assert result.exit_code == 0, result.output
-    assert cli._build_harness.call_args.kwargs["recording"].path == Path("arm.jsonl")
+    assert eval_command.build_harness.call_args.kwargs["recording"].path == Path("arm.jsonl")
 
 
 def test_eval_refuses_a_malformed_recording(mocked_live_eval, tmp_path: Path):
@@ -659,7 +660,7 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
         }  # fmt: skip
         return json.dumps(entry) + "\n"
 
-    (tmp_path / cli.DEFAULT_EVAL_RECORDING).write_text(
+    (tmp_path / eval_command.DEFAULT_EVAL_RECORDING).write_text(
         answer("mine", "groq", "some-model")
         + answer("other-model", "groq", "another")
         + answer("other-provider", "gemini", "some-model")
@@ -673,7 +674,7 @@ def test_eval_tells_the_runner_which_queries_the_pinned_model_has_answered(
 
 @pytest.fixture
 def offline_services(monkeypatch):
-    """Stub every service `_build_harness` constructs, so the real wiring runs offline."""
+    """Stub every service `build_harness` constructs, so the real wiring runs offline."""
     made_guardrails: list[float] = []
 
     def guardrail(threshold: float = 0.5, **_kw):
@@ -703,7 +704,7 @@ async def test_harness_applies_the_arm_and_the_phase5_config(offline_services, m
     monkeypatch.setenv("GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD", "0.35")
     monkeypatch.setenv("GUARDRAIL_SKIP_MASSIVE_CONTEXT", "false")
 
-    h = await cli._build_harness(force_hops=1, graph_context=GraphContextMode.OFF)
+    h = await build_harness(force_hops=1, graph_context=GraphContextMode.OFF)
 
     assert h["pipeline"].forced_hops == 1
     assert h["orchestrator"].graph_context_in_prompt is GraphContextMode.OFF
@@ -720,7 +721,7 @@ async def test_harness_builds_the_configured_pool_with_the_llm_timeout(
     monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "11")
     monkeypatch.setenv("LLM_POOL", "groq:a,gemini:g@low")
 
-    h = await cli._build_harness()
+    h = await build_harness()
 
     assert [m.label for m in h["orchestrator"].pool] == ["groq:a", "gemini:g"]
     groq_kwargs = groq_synthesizer.GroqSynthesizer.call_args.kwargs
@@ -736,7 +737,7 @@ async def test_harness_without_an_arm_follows_the_environment(offline_services, 
     monkeypatch.setenv("GRAPH_CONTEXT_IN_PROMPT", "relational")
     monkeypatch.setenv("GUARDRAIL_SKIP_MASSIVE_CONTEXT", "true")
 
-    h = await cli._build_harness()
+    h = await build_harness()
 
     assert h["pipeline"].forced_hops is None
     assert h["orchestrator"].graph_context_in_prompt is GraphContextMode.RELATIONAL
@@ -767,7 +768,7 @@ async def test_harness_for_a_pinned_run_has_one_member_built_as_production_build
     monkeypatch.setenv("LLM_MAX_TOKENS", "900")
     monkeypatch.setenv("LLM_POOL", "groq:a,gemini:g@low")
 
-    h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g", "low"))
+    h = await build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g", "low"))
 
     assert [m.label for m in h["orchestrator"].pool] == ["gemini:g"]
     pinned = h["pinned"]
@@ -786,7 +787,7 @@ async def test_harness_for_a_pinned_run_has_one_member_built_as_production_build
 
 
 async def test_harness_without_a_pinned_model_keeps_the_production_pool(offline_services):
-    h = await cli._build_harness()
+    h = await build_harness()
 
     assert h["pinned"] is None
 
@@ -799,7 +800,7 @@ def test_a_pinned_default_model_gets_the_thinking_production_sends_it(
     baseline = _baseline_naming(tmp_path, "gemini:gemini-3.8-flash")
 
     assert CliRunner().invoke(cli.main, ["eval", "--baseline", baseline]).exit_code == 0
-    assert _pinned_spec(cli._build_harness).thinking == "medium"
+    assert _pinned_spec(eval_command.build_harness).thinking == "medium"
 
 
 def test_a_pinned_models_own_thinking_setting_wins(mocked_live_eval, monkeypatch, tmp_path):
@@ -808,7 +809,7 @@ def test_a_pinned_models_own_thinking_setting_wins(mocked_live_eval, monkeypatch
     baseline = _baseline_naming(tmp_path, "gemini:gemini-3.8-flash@high")
 
     assert CliRunner().invoke(cli.main, ["eval", "--baseline", baseline]).exit_code == 0
-    assert _pinned_spec(cli._build_harness).thinking == "high"
+    assert _pinned_spec(eval_command.build_harness).thinking == "high"
 
 
 @pytest.mark.parametrize(
@@ -846,7 +847,7 @@ def _no_pinned_pace(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_harness_for_a_pinned_run_never_opens_the_breaker(offline_services, monkeypatch):
     """The stubbed adapter fails every call; production's breaker would open at three."""
     _no_pinned_pace(monkeypatch)
-    h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
+    h = await build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
     synthesizer = h["orchestrator"].synthesizer
 
     for _ in range(4):
@@ -861,7 +862,7 @@ async def test_harness_gives_the_pinned_run_productions_answer_budget(
     """massive_context gets max(1536, LLM_MAX_TOKENS), as in production."""
     _no_pinned_pace(monkeypatch)
     monkeypatch.setenv("LLM_MAX_TOKENS", "2000")
-    h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
+    h = await build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"))
     adapter = h["pinned"].client
     adapter.synthesize = AsyncMock(return_value="An answer.")
 
@@ -884,7 +885,7 @@ async def test_harness_routes_and_guards_through_the_recording(
     monkeypatch.setenv("TYPESAFE_DEFAULT_MODEL", "jev-pinned")
     recording = EvalRecording(tmp_path / "r.jsonl")
 
-    h = await cli._build_harness(recording=recording)
+    h = await build_harness(recording=recording)
 
     route_client = router_module.QueryRouter.call_args.kwargs["ts_client"]
     assert isinstance(route_client, RecordingTypeSafeClient)
@@ -907,9 +908,7 @@ async def test_harness_replays_the_pinned_models_answers_from_the_recording(
 
     _no_pinned_pace(monkeypatch)
     recording = EvalRecording(tmp_path / "r.jsonl")
-    h = await cli._build_harness(
-        pinned=ModelSpec(GenerationProvider.GEMINI, "g"), recording=recording
-    )
+    h = await build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"), recording=recording)
     adapter = h["pinned"].client
     adapter.generation_request = lambda query, *_, **__: {"model": "g", "contents": query}
     adapter.synthesize = AsyncMock(return_value="An answer.")
@@ -929,7 +928,7 @@ async def test_harness_gives_the_pinned_model_the_token_budget(offline_services,
     _no_pinned_pace(monkeypatch)
     budget = TokenBudget(5, TokenEstimator())
 
-    h = await cli._build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"), budget=budget)
+    h = await build_harness(pinned=ModelSpec(GenerationProvider.GEMINI, "g"), budget=budget)
 
     assert h["pinned"].budget is budget
 
@@ -954,7 +953,7 @@ def test_eval_prints_what_was_replayed_and_the_tokens_saved(mocked_live_eval):
 async def test_harness_without_a_recording_keeps_its_own_clients(offline_services):
     from lattice_rag.routing import router as router_module
 
-    h = await cli._build_harness()
+    h = await build_harness()
 
     router_module.QueryRouter.assert_called_once_with()
     assert h["jev_client_for"] is None
@@ -973,7 +972,7 @@ def recorded(mocked_live_eval, tmp_path: Path) -> Path:
         "response_model": None, "response": {}, "usage": {},
         "time": "2026-12-22T00:00:00+00:00", "latency_ms": 1.0,
     }  # fmt: skip
-    path = tmp_path / cli.DEFAULT_EVAL_RECORDING
+    path = tmp_path / eval_command.DEFAULT_EVAL_RECORDING
     path.write_text(json.dumps(entry) + "\n")
     return path
 
@@ -993,7 +992,7 @@ def _script_runs(runner: MagicMock, *reports: EvalRunResponse) -> list[frozenset
     left = list(reports)
 
     async def run_evaluation(**_: object) -> EvalRunResponse:
-        allowed.append(cli._build_harness.call_args.kwargs["recording"].may_call)
+        allowed.append(eval_command.build_harness.call_args.kwargs["recording"].may_call)
         return left.pop(0)
 
     runner.run_evaluation = run_evaluation
@@ -1044,7 +1043,7 @@ def test_only_mode_without_a_recording_is_a_usage_error(mocked_live_eval):
     result = CliRunner().invoke(cli.main, ["eval", "--replay", "only"])
 
     assert result.exit_code == 2
-    assert cli.DEFAULT_EVAL_RECORDING in result.output
+    assert eval_command.DEFAULT_EVAL_RECORDING in result.output
     mocked_live_eval.run_evaluation.assert_not_called()
 
 
@@ -1137,8 +1136,8 @@ def test_refresh_writes_a_new_recording_and_leaves_the_old_one(
 
     assert result.exit_code == 0, result.output
     assert recorded.read_text() == "not even\na recording"
-    fresh = cli._build_harness.call_args.kwargs["recording"].path
-    assert fresh != Path(cli.DEFAULT_EVAL_RECORDING)
+    fresh = eval_command.build_harness.call_args.kwargs["recording"].path
+    assert fresh != Path(eval_command.DEFAULT_EVAL_RECORDING)
     assert fresh.name.startswith("eval_recording-") and fresh.suffix == ".jsonl"  # gitignored
     assert f"--recording {fresh}" in result.output  # how to resume it
     assert f"Eval Recording: {fresh} (0 recorded calls)" in result.output
@@ -1151,7 +1150,7 @@ def test_refresh_uses_the_named_file_when_there_is_nothing_to_ignore(mocked_live
     )
 
     assert result.exit_code == 0, result.output
-    recording = cli._build_harness.call_args.kwargs["recording"]
+    recording = eval_command.build_harness.call_args.kwargs["recording"]
     assert recording.path == Path("eval_recording-r1.jsonl")
 
 
@@ -1248,7 +1247,7 @@ def test_another_missing_file_is_a_crash_and_not_a_refusal(mocked_live_eval, tmp
 
     result = CliRunner().invoke(cli.main, ["eval", "--dataset", "gold.json"])
 
-    assert result.exit_code == cli.EXIT_CRASHED
+    assert result.exit_code == eval_command.EXIT_CRASHED
     assert "Usage:" not in result.output
 
 
@@ -1256,7 +1255,7 @@ async def test_harness_without_a_recording_still_needs_the_jev_key(offline_servi
     _without_keys(monkeypatch, "TYPESAFE_API_KEY")
 
     with pytest.raises(SystemExit, match="TYPESAFE_API_KEY"):
-        await cli._build_harness()
+        await build_harness()
 
 
 def test_a_run_never_allows_a_kind_whose_key_is_missing(mocked_live_eval, recorded, monkeypatch):
@@ -1265,7 +1264,7 @@ def test_a_run_never_allows_a_kind_whose_key_is_missing(mocked_live_eval, record
     _script_runs(mocked_live_eval, _report())
 
     assert CliRunner().invoke(cli.main, ["eval"]).exit_code == 0
-    recording = cli._build_harness.call_args.kwargs["recording"]
+    recording = eval_command.build_harness.call_args.kwargs["recording"]
     assert recording.may_call == {RecordKind.GENERATION}
 
 
@@ -1280,7 +1279,7 @@ async def test_harness_replays_a_recording_without_any_key(monkeypatch, tmp_path
     monkeypatch.setattr("lattice_rag.storage.db.LatticeStore", MagicMock())
     monkeypatch.setenv("REDIS_URL", "embedded")
 
-    h = await cli._build_harness(
+    h = await build_harness(
         pinned=ModelSpec(GenerationProvider.GEMINI, "g"),
         recording=EvalRecording(tmp_path / "r.jsonl", may_call=frozenset()),
     )
@@ -1290,7 +1289,7 @@ async def test_harness_replays_a_recording_without_any_key(monkeypatch, tmp_path
         await judge.system_one({"query": "q"}, {})
     await judge.aclose()
     assert (await h["router"].route_query("What is LatticeDB?")).verified is False
-    await cli._close_harness(h)
+    await close_harness(h)
 
 
 def test_a_baseline_that_is_not_json_is_not_a_failed_gate(mocked_live_eval, tmp_path: Path):
@@ -1360,7 +1359,7 @@ async def test_harness_opens_the_store_it_is_given(offline_services, monkeypatch
 
     monkeypatch.setenv("LATTICEDB_PATH", str(tmp_path / "served.db"))
 
-    await cli._build_harness(db_path=tmp_path / "own.db")
+    await build_harness(db_path=tmp_path / "own.db")
 
     db.LatticeStore.assert_called_once_with(tmp_path / "own.db")
 
@@ -1371,7 +1370,7 @@ def test_eval_leaves_the_served_database_alone(mocked_live_eval, monkeypatch, tm
 
     assert CliRunner().invoke(cli.main, ["eval"]).exit_code == 0
 
-    db_path = cli._build_harness.call_args.kwargs["db_path"]
+    db_path = eval_command.build_harness.call_args.kwargs["db_path"]
     assert db_path != tmp_path / "served.db"
     assert not db_path.parent.exists()  # removed with the run
 
@@ -1418,7 +1417,7 @@ def test_an_unknown_query_id_is_a_usage_error(mocked_live_eval):
 def test_every_run_has_a_token_cap(mocked_live_eval, args, cap):
     CliRunner().invoke(cli.main, ["eval", *args])
 
-    assert cli._build_harness.call_args.kwargs["budget"].cap == cap
+    assert eval_command.build_harness.call_args.kwargs["budget"].cap == cap
 
 
 @pytest.mark.parametrize("cap", ["0", "-1"])
@@ -1438,7 +1437,7 @@ def test_a_capped_run_exits_incomplete_and_says_how_to_go_on(
     mocked_live_eval, refused_call, advice
 ):
     async def run_evaluation(**_: object) -> EvalRunResponse:
-        budget = cli._build_harness.call_args.kwargs["budget"]
+        budget = eval_command.build_harness.call_args.kwargs["budget"]
         budget.spent, budget.refused_call = 4500, refused_call
         return msgspec.structs.replace(
             _report(passed=False), completion=EvalCompletion.TOKEN_CAP, not_reached=["q2"]
@@ -1458,7 +1457,7 @@ def test_a_capped_refresh_is_not_continued_with_another_refresh(mocked_live_eval
     """Another refresh would open yet another empty recording and pay for everything again."""
 
     async def run_evaluation(**_: object) -> EvalRunResponse:
-        cli._build_harness.call_args.kwargs["budget"].refused_call = 900
+        eval_command.build_harness.call_args.kwargs["budget"].refused_call = 900
         return msgspec.structs.replace(
             _report(passed=False), completion=EvalCompletion.TOKEN_CAP, not_reached=["q2"]
         )
@@ -1488,7 +1487,7 @@ def planned(mocked_live_eval, tmp_path: Path) -> MagicMock:
     )
 
     async def run_evaluation(**_: object) -> EvalRunResponse:
-        recording = cli._build_harness.call_args.kwargs["recording"]
+        recording = eval_command.build_harness.call_args.kwargs["recording"]
         assert recording.may_call == frozenset()
         with working_on("hi"):
             recording.plan.decide(RecordKind.ROUTE, {})
@@ -1525,12 +1524,12 @@ def test_a_plan_of_a_refresh_estimates_from_the_recording_it_ignores(
         return real(self, *args)
 
     monkeypatch.setattr(access.EvalRecording, "token_estimator", token_estimator)
-    (tmp_path / cli.DEFAULT_EVAL_RECORDING).write_text("")
+    (tmp_path / eval_command.DEFAULT_EVAL_RECORDING).write_text("")
 
     result = CliRunner().invoke(cli.main, ["eval", "--plan", "--replay", "refresh"])
 
     assert result.exit_code == 0, result.output
-    assert fitted == [cli.DEFAULT_EVAL_RECORDING]
+    assert fitted == [eval_command.DEFAULT_EVAL_RECORDING]
 
 
 def test_a_plan_that_could_not_cover_a_query_exits_incomplete(planned):
@@ -1558,10 +1557,10 @@ def test_a_plan_reads_the_pinned_models_usage_and_remaining_requests(
         "rate_limit": {"remaining_requests": 0},
         "time": "2026-12-22T00:00:00+00:00", "latency_ms": 1.0,
     }  # fmt: skip
-    (tmp_path / cli.DEFAULT_EVAL_RECORDING).write_text(json.dumps(entry) + "\n")
+    (tmp_path / eval_command.DEFAULT_EVAL_RECORDING).write_text(json.dumps(entry) + "\n")
 
     async def run_evaluation(**_: object) -> EvalRunResponse:
-        made_with = cli._build_harness.call_args.kwargs
+        made_with = eval_command.build_harness.call_args.kwargs
         with working_on("hi"):
             made_with["recording"].plan.answer({"max_tokens": 50, "messages": "x" * 200})
         # The run's own cap is fitted to the same measurements: 200 for the prompt, 50 to answer
