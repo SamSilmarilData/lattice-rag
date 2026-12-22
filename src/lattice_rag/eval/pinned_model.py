@@ -79,6 +79,8 @@ class QueryWatch:
     no_answer_text: bool = False
     # Whether the answer came from an Eval Recording; None without an answer or a recording
     replayed: bool | None = None
+    # The key of the request that answer belongs to
+    generation_key: str | None = None
     # The tokens a replayed answer cost when it was recorded
     saved: TokenUsage | None = None
     # The first request this query needed that its Eval Recording lacks and may not make
@@ -186,10 +188,11 @@ class PinnedModel:
         finally:
             _watching.reset(token)
 
-    def answered(self, *, replayed: bool, saved: TokenUsage | None = None) -> None:
-        """Tell the running query's watch where its answer came from (an Eval Recording's
-        generation client calls this)."""
+    def answered(self, key: str, *, replayed: bool, saved: TokenUsage | None = None) -> None:
+        """Tell the running query's watch which request its answer belongs to and where it came
+        from (an Eval Recording's generation client calls this)."""
         if (watch := _watching.get()) is not None:
+            watch.generation_key = key
             watch.replayed = replayed
             watch.saved = saved
 

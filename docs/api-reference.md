@@ -178,6 +178,7 @@ interface EvalQueryResult {
   usageByModel: Record<string, TokenUsage>;  // Keyed "provider:model"; {} when no provider reported usage
   replayed: boolean | null;          // `lattice-rag eval` only: answer replayed from its Eval Recording (true) or generated (false)
   savedUsage: TokenUsage | null;     // What a replayed answer cost when recorded; not in usageByModel
+  generationKey: string | null;      // Eval Recording key of the generation request behind the answer; null whenever replayed is
 }
 
 // Generation tokens as the provider reported them; null where it gave no number, never 0.
@@ -227,6 +228,8 @@ interface EvalRunResponse {
   partial: boolean;                    // `lattice-rag eval --query/--slice`: no gate verdict; always false for Eval Jobs
   notReached: string[];                // Gold Set ids an incomplete run has no result for
   unresolved: { queryId: string; kind: "route" | "noul" | "generation" | "judgment" }[];  // `lattice-rag eval` only: requests neither recorded nor allowed
+  sample: number;                      // Which Sample the report is of (`lattice-rag eval --samples`); always 0 for Eval Jobs
+  kernelClass: string | null;          // Kernel Class the prompts were built on; null when unknown or for Eval Jobs
 }
 ```
 
@@ -253,8 +256,9 @@ The gate rules live in `eval_baseline.json` under `gate_thresholds`. All are req
 `min_query_floor`, or when a mean drops more than `max_regression_delta` below its value in
 `metrics`. A metric absent from `metrics` is reported but not regression-checked. `metrics`
 and `max_regression_delta` are measured, not chosen: `lattice-rag measure-baseline` derives
-them from three Live Tier runs (two standard deviations of the noisiest metric) and records
-the raw runs under `measurement`.
+them from two Samples (two standard errors of the noisiest metric) and records each query's
+scores under `sampled`. The committed baseline is still version 2, measured from three runs and
+kept under `measurement`, until #83.
 `pass_thresholds` sets the per-query, per-metric threshold behind `passed`.
 
 ### 3.7 `StageBenchmarkDTO` & `BenchmarkRunResponse`

@@ -207,6 +207,11 @@ class Run:
         return self.recording.typesafe_client(self.jev[kind], kind, model=JEV)
 
     async def evaluate(self, files: tuple[Path, Path], **options: Any) -> Any:
+        """The report of sample 0."""
+        [report] = await self.evaluate_samples(files, 1, **options)
+        return report
+
+    async def evaluate_samples(self, files: tuple[Path, Path], samples: int, **options: Any) -> Any:
         evaluator = JevEvaluator(client=self._recorded(RecordKind.JUDGMENT))
         judge = evaluator.evaluate_query
 
@@ -225,7 +230,7 @@ class Run:
             ),
         )
         try:
-            return await runner.run_evaluation(*files, **options)
+            return await runner.run_samples(*files, samples=samples, **options)
         finally:
             self.recording.close()
 

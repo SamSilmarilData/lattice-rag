@@ -1,0 +1,424 @@
+"""Measuring a version 3 baseline from two Samples (#79).
+
+The seams are the ``measure-baseline`` command with the baseline file it writes, and, for the
+whole path from a recorded run, the eval runner of test_answer_replay.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import msgspec
+import pytest
+from click.testing import CliRunner, Result
+
+from lattice_rag import cli
+from lattice_rag.api.dtos import (
+    EvalCompletion,
+    EvalQueryError,
+    EvalQueryResult,
+    EvalRunResponse,
+)
+from lattice_rag.eval import runner as runner_module
+from lattice_rag.eval.gate import BaselineError, load_baseline
+from lattice_rag.vocabulary import GenerationProvider
+from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, _calls, write_files
+
+MODEL = "groq:m"
+POLICY = {
+    "max_regression_delta": 0.03,
+    "min_query_floor": 0.5,
+    "route_accuracy_floor": 0.8,
+    "pass_thresholds": {
+        "faithfulness": 0.7,
+        "context_precision": 0.65,
+        "answer_relevance": 0.7,
+        "answer_correctness": 0.7,
+    },
+}
+
+
+def result(qid: str, sample: int, faithfulness: float | None, correctness: float) -> Any:
+    return EvalQueryResult(
+        query=qid,
+        query_id=qid,
+        passed=True,
+        faithfulness=faithfulness,
+        answer_correctness=correctness,
+        provider=GenerationProvider.GROQ,
+        model="m",
+        generation_key=f"{qid}/{sample}",
+    )
+
+
+def sample(number: int, *scores: tuple[float | None, float], **changes: Any) -> EvalRunResponse:
+    """The report of one Sample over queries ``a``, ``b``...: (faithfulness, correctness) each."""
+    fields: dict[str, Any] = {
+        "total_queries": len(scores),
+        "passed_gate": True,
+        "regression_delta": 0.0,
+        "results": [result(q, number, f, c) for q, (f, c) in zip("abcdefgh", scores, strict=False)],
+        "answers_by_model": {MODEL: len(scores)},
+        "pinned_model": MODEL,
+        "sample": number,
+        "kernel_class": "arm",
+        "route_accuracy": [0.9, 0.95, 0.9][number],
+    }
+    return EvalRunResponse(**{**fields, **changes})
+
+
+class Files:
+    """A version 2 baseline, a recording of every answer the reports name, and a run report."""
+
+    def __init__(self, folder: Path) -> None:
+        self.baseline = folder / "baseline.json"
+        self.recording = folder / "recording.jsonl"
+        self.report = folder / "run.json"
+        self.write_baseline(version="2.0.0", metrics={"faithfulness": 0.5}, pinned_model=MODEL)
+
+    def write_baseline(self, **fields: Any) -> None:
+        self.baseline.write_text(json.dumps({**fields, "gate_thresholds": POLICY}))
+
+    def record(self, reports: list[EvalRunResponse]) -> None:
+        entry = {
+            "kind": "generation", "requested_model": "m", "response_model": "m", "provider": "groq",
+            "response": {"answer": "A."}, "usage": {}, "time": "2026-12-23T00:00:00+00:00",
+            "latency_ms": 1.0,
+        }  # fmt: skip
+        keys = [r.generation_key for report in reports for r in report.results]
+        with self.recording.open("a") as f:
+            f.writelines(json.dumps({**entry, "key": key}) + "\n" for key in keys if key)
+
+    def measure(self, *reports: EvalRunResponse, record: bool = True, add: bool = False) -> Result:
+        self.recording.touch()
+        if record:
+            self.record(list(reports))
+        self.report.write_bytes(msgspec.json.encode(list(reports)))
+        args = [str(self.report), "--baseline", str(self.baseline)]
+        args += ["--recording", str(self.recording)]
+        args += ["--add-kernel-class"] if add else []
+        return CliRunner().invoke(cli.main, ["measure-baseline", *args])
+
+
+@pytest.fixture
+def files(tmp_path: Path) -> Files:
+    return Files(tmp_path)
+
+
+FIRST = [(0.9, 0.9), (0.8, 0.9), (0.7, 0.9), (0.6, 0.9)]
+SECOND = [(0.7, 0.9), (0.8, 0.9), (0.7, 0.9), (0.6, 0.9)]
+
+
+def test_a_baseline_says_what_it_measured(files):
+    """By hand: only query a moved, by 0.2, so its variance is 0.02 and the mean over four
+    queries 0.005: sd 0.0707. The standard error is 0.0707 x sqrt(1.5 / 4) = 0.0433, and two
+    of them, 0.0866, round up to 0.09."""
+    done = files.measure(sample(0, *FIRST), sample(1, *SECOND))
+
+    assert done.exit_code == 0, done.output
+    baseline = load_baseline(files.baseline)
+    assert (baseline.version, baseline.pinned_model) == ("3.0.0", MODEL)
+    assert baseline.metrics == {"faithfulness": 0.725, "answer_correctness": 0.9}
+    assert baseline.known_good == ["a", "b", "c", "d"]
+    assert baseline.gate_thresholds.max_regression_delta == 0.09
+    measured = baseline.sampled
+    assert measured is not None
+    assert measured.queries["a"] == {"faithfulness": [0.9, 0.7], "answer_correctness": [0.9, 0.9]}
+    assert measured.noise == {"faithfulness": 0.0707, "answer_correctness": 0.0}
+    assert measured.prompts == {"arm": {"a": "a/0", "b": "b/0", "c": "c/0", "d": "d/0"}}
+    assert measured.recording.file == "recording.jsonl"
+    assert measured.recording.sha256 == hashlib.sha256(files.recording.read_bytes()).hexdigest()
+    assert measured.route_accuracy_samples == [0.9, 0.95]
+    assert measured.route_accuracy == 0.925
+    # Floors and pass thresholds are policy: kept
+    written = json.loads(files.baseline.read_text())
+    assert written["gate_thresholds"] == {**POLICY, "max_regression_delta": 0.09}
+    assert written["total_queries"] == 4
+
+
+def test_samples_without_noise_get_the_least_tolerance(files):
+    assert files.measure(sample(0, *FIRST), sample(1, *FIRST)).exit_code == 0
+
+    assert load_baseline(files.baseline).gate_thresholds.max_regression_delta == 0.01
+
+
+def test_the_tolerance_covers_a_metric_judged_on_few_queries(files):
+    """By hand: faithfulness is judged on one query that moved 0.10 (sd 0.0707, standard error
+    0.0866, two are 0.1732), correctness on four that each moved 0.12 (sd 0.0849, but standard
+    error only 0.0520). The larger sd is not the larger uncertainty."""
+    first = [(0.9, 0.9), (None, 0.9), (None, 0.9), (None, 0.9)]
+    second = [(0.8, 0.78), (None, 0.78), (None, 0.78), (None, 0.78)]
+
+    assert files.measure(sample(0, *first), sample(1, *second)).exit_code == 0
+
+    assert load_baseline(files.baseline).gate_thresholds.max_regression_delta == 0.18
+
+
+def test_a_known_good_query_clears_the_floor_in_both_samples(files):
+    """a clears it exactly; b misses in Sample 0, c in Sample 1, d on another metric."""
+    done = files.measure(
+        sample(0, (0.5, 0.9), (0.49, 0.9), (0.9, 0.9), (0.9, 0.9)),
+        sample(1, (0.5, 0.9), (0.9, 0.9), (0.0, 0.9), (0.9, 0.4)),
+    )
+
+    assert load_baseline(files.baseline).known_good == ["a"]
+    assert "known_good -> 1 of 4" in done.output
+
+
+def test_a_query_no_model_answered_has_scores_but_no_prompt(files):
+    def with_chitchat(number: int) -> EvalRunResponse:
+        report = sample(number, *FIRST)
+        greeting = EvalQueryResult(query="hi", query_id="hi", passed=True, answer_correctness=1.0)
+        return msgspec.structs.replace(report, results=[*report.results, greeting])
+
+    assert files.measure(with_chitchat(0), with_chitchat(1)).exit_code == 0
+
+    measured = load_baseline(files.baseline).sampled
+    assert measured is not None
+    assert measured.queries["hi"] == {"answer_correctness": [1.0, 1.0]}
+    assert "hi" not in measured.prompts["arm"]
+
+
+def test_a_baseline_without_a_pinned_model_gets_the_one_that_answered(files):
+    files.write_baseline(version="2.0.0")
+
+    assert files.measure(sample(0, *FIRST), sample(1, *SECOND)).exit_code == 0
+
+    assert load_baseline(files.baseline).pinned_model == MODEL
+
+
+def test_the_pinned_models_thinking_setting_is_kept(files):
+    files.write_baseline(version="2.0.0", pinned_model="gemini:g@minimal")
+    label = {"pinned_model": "gemini:g", "answers_by_model": {"gemini:g": 4}}
+
+    done = files.measure(sample(0, *FIRST, **label), sample(1, *SECOND, **label))
+
+    assert done.exit_code == 0, done.output
+    assert load_baseline(files.baseline).pinned_model == "gemini:g@minimal"
+
+
+def _failed(report: EvalRunResponse) -> EvalRunResponse:
+    down = EvalQueryResult(
+        query="b", query_id="b", passed=False, error=EvalQueryError.PROVIDER_DEGRADED
+    )
+    return msgspec.structs.replace(report, results=[report.results[0], down, *report.results[2:]])
+
+
+def _without_keys(report: EvalRunResponse) -> EvalRunResponse:
+    bare = [msgspec.structs.replace(r, generation_key=None) for r in report.results]
+    return msgspec.structs.replace(report, results=bare)
+
+
+GOOD = sample(0, *FIRST), sample(1, *SECOND)
+OTHER = "groq:other"
+
+
+@pytest.mark.parametrize(
+    ("reports", "why"),
+    [
+        ([], "this report holds none"),
+        (GOOD[:1], "this report holds 0"),
+        ([GOOD[0], GOOD[0]], "this report holds 0, 0"),
+        ([*GOOD, sample(2, *FIRST)], "this report holds 0, 1, 2"),
+        ([GOOD[0], sample(1, *SECOND, partial=True)], "Sample 1 is partial"),
+        ([_failed(GOOD[0]), GOOD[1]], "Sample 0 is incomplete: no scores for b (provider_deg"),
+        ([sample(0), sample(1)], "no scores for any query"),
+        ([GOOD[0], sample(1, *SECOND[:3])], "different queries or metrics"),
+        ([GOOD[0], sample(1, *SECOND[:3], (None, 0.9))], "different queries or metrics"),
+        ([GOOD[0], sample(1, *SECOND, pinned_model=OTHER)], "one Pinned Eval Model"),
+        ([sample(k, *FIRST, pinned_model=None) for k in (0, 1)], "one Pinned Eval Model"),
+        (
+            [GOOD[0], sample(1, *SECOND, answers_by_model={MODEL: 3, OTHER: 1})],
+            f"these came from {MODEL}, {OTHER}",
+        ),
+        (
+            [sample(k, *FIRST, pinned_model=OTHER, answers_by_model={OTHER: 4}) for k in (0, 1)],
+            f"pins {MODEL}, but {OTHER} answered",
+        ),
+        ([sample(k, *FIRST, kernel_class=None) for k in (0, 1)], "an unknown one"),
+        ([GOOD[0], sample(1, *SECOND, kernel_class="avx2")], "names arm, avx2"),
+        ([GOOD[0], _without_keys(GOOD[1])], "Sample 1 names no recorded request for a, b"),
+    ],
+)
+def test_measuring_refuses_anything_but_two_whole_samples_of_one_model(files, reports, why):
+    before = files.baseline.read_text()
+
+    done = files.measure(*reports)
+
+    assert done.exit_code == 1
+    assert why in done.output
+    assert files.baseline.read_text() == before
+
+
+@pytest.mark.parametrize("completion", [c for c in EvalCompletion if c != EvalCompletion.COMPLETE])
+def test_measuring_refuses_an_incomplete_sample(files, completion):
+    stopped = sample(1, *SECOND, completion=completion, not_reached=["e"])
+
+    done = files.measure(GOOD[0], stopped)
+
+    assert done.exit_code == 1
+    assert f"Sample 1 is incomplete ({completion})" in done.output
+
+
+def test_measuring_refuses_a_recording_without_the_answers_of_both_samples(files):
+    files.record([GOOD[0]])
+
+    done = files.measure(*GOOD, record=False)
+
+    assert done.exit_code == 1
+    assert "lacks 4 of the 8 answers" in done.output
+
+
+@pytest.mark.parametrize("content", ["{oops", '{"a": 1}', "[1]"])
+def test_a_file_that_is_no_report_is_refused(files, content):
+    files.recording.touch()
+    files.report.write_text(content)
+    args = ["--baseline", str(files.baseline), "--recording", str(files.recording)]
+
+    done = CliRunner().invoke(cli.main, ["measure-baseline", str(files.report), *args])
+
+    assert done.exit_code == 1
+    assert "is not an `eval --output` report" in done.output
+
+
+# --- Kernel Classes ------------------------------------------------------------------------
+
+
+def _on_avx2(report: EvalRunResponse, *changed: str) -> EvalRunResponse:
+    """The run on another CPU, whose reranker changed the prompts of ``changed``."""
+    results = [
+        msgspec.structs.replace(r, generation_key=f"{r.query_id}/0/avx2", faithfulness=0.1)
+        if r.query_id in changed
+        else r
+        for r in report.results
+    ]
+    return msgspec.structs.replace(report, results=results, kernel_class="avx2")
+
+
+def test_a_kernel_class_is_added_without_measuring_again(files):
+    files.measure(*GOOD)
+    before = json.loads(files.baseline.read_text())
+
+    done = files.measure(_on_avx2(GOOD[0], "b"), add=True)
+
+    assert done.exit_code == 0, done.output
+    after = json.loads(files.baseline.read_text())
+    assert after["sampled"]["prompts"]["avx2"] == {
+        "a": "a/0", "b": "b/0/avx2", "c": "c/0", "d": "d/0",
+    }  # fmt: skip
+    assert "1 differ from arm: b" in done.output
+    digest = hashlib.sha256(files.recording.read_bytes()).hexdigest()
+    assert after["sampled"]["recording"]["sha256"] == digest
+    # Everything measured stays
+    del after["sampled"]["prompts"]["avx2"]
+    after["sampled"]["recording"] = before["sampled"]["recording"]
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("report", "why"),
+    [
+        (GOOD[0], "already covers Kernel Class arm"),
+        (_on_avx2(GOOD[1]), "added from Sample 0"),
+        (_on_avx2(sample(0, *FIRST[:3])), "different queries than the baseline"),
+        (_on_avx2(sample(0, *FIRST, partial=True)), "Sample 0 is partial"),
+        (_on_avx2(sample(0, *FIRST, pinned_model=OTHER, answers_by_model={})), f"but {OTHER}"),
+    ],
+)
+def test_a_kernel_class_that_cannot_be_added_changes_nothing(files, report, why):
+    files.measure(*GOOD)
+    before = files.baseline.read_text()
+
+    done = files.measure(report, add=True)
+
+    assert done.exit_code == 1
+    assert why in done.output
+    assert files.baseline.read_text() == before
+
+
+def test_an_added_class_needs_a_recording_that_still_holds_the_other_classes(files):
+    files.measure(*GOOD)
+    files.recording.unlink()
+
+    done = files.measure(_on_avx2(GOOD[0], "a", "b", "c", "d"), add=True)
+
+    assert done.exit_code == 1
+    assert "lacks 4 of the 8 answers" in done.output
+
+
+def test_a_class_is_added_only_to_a_version_3_baseline(files):
+    done = files.measure(GOOD[0], add=True)
+
+    assert done.exit_code == 1
+    assert "no version 3 baseline" in done.output
+
+
+# --- From a recorded run to a gate ----------------------------------------------------------
+
+
+@pytest.mark.usefixtures("small_gold_sets")
+async def test_kernel_classes_share_the_answers_to_identical_requests(tmp_path, monkeypatch):
+    """The second class pays only for the one prompt its CPU changes."""
+    path = tmp_path / "recording.jsonl"
+    dataset, baseline = write_files(tmp_path, greeting=True)
+    report = tmp_path / "run.json"
+    monkeypatch.setattr(runner_module, "detect_kernel_class", lambda: "avx512_vnni")
+    drawn = await Run(path, "first").evaluate_samples((dataset, baseline), 2)
+    report.write_bytes(msgspec.json.encode(drawn))
+    args = [str(report), "--baseline", str(baseline), "--recording", str(path)]
+    done = CliRunner().invoke(cli.main, ["measure-baseline", *args])
+    assert done.exit_code == 0, done.output
+
+    monkeypatch.setattr(runner_module, "detect_kernel_class", lambda: "avx2")
+    same = Run(path, "second")
+    await same.evaluate((dataset, baseline))
+    assert _calls(same) == 0
+    other = Run(path, "third", chunks={**CHUNKS, "q2": "Fact 2, reworded."})
+    report.write_bytes(msgspec.json.encode(await other.evaluate((dataset, baseline))))
+    assert other.groq.questions == ["q2"]
+    done = CliRunner().invoke(cli.main, ["measure-baseline", *args, "--add-kernel-class"])
+    assert done.exit_code == 0, done.output
+
+    measured = load_baseline(baseline)
+    assert measured.pinned_model == LABEL
+    assert measured.sampled is not None
+    prompts = measured.sampled.prompts
+    assert {q for q in prompts["avx2"] if prompts["avx2"][q] != prompts["avx512_vnni"][q]} == {"q2"}
+    # A version 3 baseline gates a run: replaying its own Sample passes
+    monkeypatch.setattr(runner_module, "detect_kernel_class", lambda: "avx512_vnni")
+    replayed = await Run(path, "fourth", may_call=frozenset()).evaluate((dataset, baseline))
+    assert replayed.passed_gate is True
+    assert replayed.floor_rule == "known_good"
+
+
+# --- Versions -------------------------------------------------------------------------------
+
+
+def test_the_committed_version_2_baseline_still_loads():
+    committed = load_baseline(Path(__file__).resolve().parents[2] / "eval_baseline.json")
+
+    assert committed.version == "2.0.0"
+    assert committed.measurement is not None
+    assert committed.gate_thresholds.max_regression_delta == committed.measurement.tolerance
+
+
+@pytest.mark.parametrize("field", ["sampled", "known_good", "pinned_model"])
+def test_a_version_3_baseline_without_its_evidence_is_refused(files, field):
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    del data[field]
+    files.baseline.write_text(json.dumps(data))
+
+    with pytest.raises(BaselineError, match=f"version 3 needs {field}"):
+        load_baseline(files.baseline)
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "4.0.0", "30.0.0"])
+def test_an_unknown_baseline_version_is_refused(files, version):
+    files.write_baseline(version=version)
+
+    with pytest.raises(BaselineError, match="unsupported version"):
+        load_baseline(files.baseline)

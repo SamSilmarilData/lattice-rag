@@ -40,7 +40,7 @@ def _write_files(tmp_path: Path, queries: list[dict[str, Any]]) -> tuple[Path, P
         "queries": queries,
     }
     baseline = {
-        "version": "3.0.0",
+        "version": "2.0.0",
         "metrics": {"faithfulness": 0.85},
         "gate_thresholds": {
             "max_regression_delta": 0.03,

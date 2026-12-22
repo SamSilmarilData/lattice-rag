@@ -36,6 +36,7 @@ from lattice_rag.eval.gold_set import (
     load_gold_set,
     select_queries,
 )
+from lattice_rag.eval.hermetic import detect_kernel_class
 from lattice_rag.eval.pinned_model import PinnedModel, QueryWatch
 from lattice_rag.eval.triage_gate import JevEvaluator
 from lattice_rag.orchestration.graph import RAGOrchestrator
@@ -77,14 +78,14 @@ class EvalRunner:
         degraded_retry_delay: float = 5.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         pinned: PinnedModel | None = None,
-        recorded_answers: Collection[str] = (),
+        recorded_answers: Collection[tuple[int, str]] = (),
     ) -> None:
         """Initialize EvalRunner with orchestrator, Jev evaluator, and optional support services.
 
         ``pinned`` is the Pinned Eval Model the orchestrator's one-member pool wraps
         (``lattice-rag eval``); ``None`` keeps the production pool (Eval Jobs).
-        ``recorded_answers`` are the Gold Set ids an Eval Recording holds an answer for: they
-        may need no request, so they never stop a pinned run as short of requests.
+        ``recorded_answers`` are the Samples and Gold Set ids an Eval Recording holds an answer
+        for: they may need no request, so they never stop a pinned run as short of requests.
         """
         self.orchestrator = orchestrator
         self.evaluator = evaluator
@@ -105,10 +106,30 @@ class EvalRunner:
         query_ids: Collection[str] = (),
         slices: Collection[str] = (),
     ) -> EvalRunResponse:
-        """Execute full evaluation run against golden benchmark dataset and compare with baseline.
+        """The report of one Sample; see :meth:`run_samples`."""
+        [report] = await self.run_samples(
+            dataset_path, baseline_path, use_temp_db, max_concurrency, limit, query_ids, slices
+        )
+        return report
 
-        ``query_ids`` and ``slices`` limit the run to the queries either names; its report is
-        ``partial`` and has no gate verdict.
+    async def run_samples(
+        self,
+        dataset_path: str | Path = "eval_dataset.json",
+        baseline_path: str | Path = "eval_baseline.json",
+        use_temp_db: bool = False,
+        max_concurrency: int = 2,
+        limit: int | None = None,
+        query_ids: Collection[str] = (),
+        slices: Collection[str] = (),
+        *,
+        samples: int = 1,
+    ) -> list[EvalRunResponse]:
+        """Run the golden benchmark dataset ``samples`` times and compare each Sample with the
+        baseline on its own; one report per Sample, in order.
+
+        The corpus is seeded once. A pinned run that stops reaches no query of the later
+        Samples, and their reports say so. ``query_ids`` and ``slices`` limit the run to the
+        queries either names; its reports are ``partial`` and have no gate verdict.
 
         Raises:
             GoldSetError: The Gold Set is invalid or has no such query or Slice.
@@ -119,7 +140,6 @@ class EvalRunner:
 
         gold_set = load_gold_set(ds_file)
         baseline = load_baseline(baseline_path)
-        pass_thresholds = baseline.gate_thresholds.pass_thresholds
 
         queries_data = select_queries(gold_set, query_ids, slices)
         corpus_data = gold_set.corpus
@@ -130,7 +150,6 @@ class EvalRunner:
         if limit is not None and limit > 0:
             queries_data = queries_data[:limit]
 
-        pinned = self.pinned
         active_orchestrator = self.orchestrator
         temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
         temp_store: LatticeStore | None = None
@@ -163,176 +182,13 @@ class EvalRunner:
                     self.orchestrator.retrieval.with_store(temp_store)
                 )
 
-            # For suites with >5 queries, enforce concurrency 1 and inter-query pacing
-            # to avoid Groq 1000 OTPM rate limits
-            # A pinned run goes one query at a time, so its pacing sees every call in order
-            sequential = pinned is not None or len(queries_data) > 5
-            effective_concurrency = 1 if sequential else max_concurrency
-            semaphore = asyncio.Semaphore(effective_concurrency)
-
-            # Generation calls the queries from each index on need at least: none for chitchat
-            # or a recorded answer
-            needed_from_end = accumulate(
-                q.slice != "chitchat" and q.id not in self.recorded_answers
-                for q in reversed(queries_data)
-            )
-            calls_left = list(needed_from_end)[::-1]
-            degraded_in_a_row = 0
-            unresolved: list[UnresolvedRequest] = []
-
-            async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
-                """The query's result; ``None`` when the pinned run stopped before this query
-                was answered."""
-                nonlocal degraded_in_a_row
-                async with semaphore:
-                    if pinned is None:
-                        if idx > 0 and len(queries_data) > 5:
-                            await asyncio.sleep(1.8)
-                        return await _evaluate(item, None)
-                    # The pinned model paces its own calls
-                    if pinned.stopped_for is not None or pinned.short_of_requests(calls_left[idx]):
-                        return None
-                    with pinned.watch() as watch:
-                        result = await _evaluate(item, watch)
-                    if watch.unresolved is not None:
-                        unresolved.append(UnresolvedRequest(item.id, watch.unresolved))
-                        return None
-                    if watch.stopped or result is None:
-                        return None
-                    degraded = result.error == EvalQueryError.PROVIDER_DEGRADED
-                    # A replayed answer says nothing about the provider, so it leaves the count
-                    if not watch.replayed:
-                        degraded_in_a_row = degraded_in_a_row + 1 if degraded else 0
-                    if degraded_in_a_row >= PROVIDER_DOWN_AFTER:
-                        pinned.stop(EvalCompletion.PROVIDER_DOWN)
-                    return msgspec.structs.replace(
-                        result, replayed=watch.replayed, saved_usage=watch.saved
-                    )
-
-            async def _evaluate(
-                item: GoldQuery, watch: QueryWatch | None
-            ) -> EvalQueryResult | None:
-                """The query's result; ``None`` when it needs a request that may not be made."""
-                query = item.query
-                usage: UsageByModel = {}
-
-                try:
-                    # Bypass Tier 1 so every query is freshly evaluated and eval
-                    # answers (possibly from the ephemeral corpus) never reach users
-                    pipeline_state = await active_orchestrator.run(query, use_cache=False)
-                    usage = pipeline_state.usage_by_model
-                    if pipeline_state.degraded and (watch is None or watch.retryable):
-                        # No pool member answered: one retry after a pause; a still
-                        # degraded answer fails the query.
-                        # The pause keeps the semaphore slot on purpose: releasing it would
-                        # let the next query call Groq inside the same rate-limit window
-                        # the pause is waiting out.
-                        await self._sleep(self.degraded_retry_delay)
-                        pipeline_state = await active_orchestrator.run(query, use_cache=False)
-                        usage = merge_usage([usage, pipeline_state.usage_by_model])
-                except Exception as e:
-                    # A pipeline error fails the query; it is never judged as an answer
-                    logger.error(
-                        "eval_query_execution_failed",
-                        **query_fingerprint(query),
-                        error=sanitize_error_detail(str(e)),
-                    )
-                    return EvalQueryResult(
-                        query=query,
-                        passed=False,
-                        error=PIPELINE_ERROR,
-                        usage_by_model=usage,
-                    )
-
-                if watch is not None and watch.unresolved is not None:
-                    return None
-                chosen_route = cast("Route", pipeline_state.route)
-                route_verified = pipeline_state.route_verified
-                provider = pipeline_state.provider
-                model = pipeline_state.model
-                graph_recall = graph_recall_of(item.expected_entities, pipeline_state.graph_context)
-
-                def failed(
-                    error: EvalQueryError,
-                    *,
-                    by_provider: GenerationProvider | None = provider,
-                    by_model: str | None = model,
-                ) -> EvalQueryResult:
-                    """A failed, unjudged result for a query whose pipeline ran, attributed to
-                    the pipeline's provider and model unless ``by_provider``/``by_model`` say."""
-                    return EvalQueryResult(
-                        query=query,
-                        passed=False,
-                        error=error,
-                        chosen_route=chosen_route,
-                        route_verified=route_verified,
-                        provider=by_provider,
-                        model=by_model,
-                        graph_recall=graph_recall,
-                        usage_by_model=usage,
-                    )
-
-                if pipeline_state.degraded and watch is not None and watch.no_answer_text:
-                    # The pinned model answered, without text: not the provider being down
-                    logger.error(
-                        "eval_query_no_answer_text", **query_fingerprint(query), model=watch.model
-                    )
-                    return failed(
-                        EvalQueryError.NO_ANSWER_TEXT,
-                        by_provider=watch.provider,
-                        by_model=watch.model,
-                    )
-                if pipeline_state.degraded:
-                    logger.error(
-                        "eval_query_provider_degraded",
-                        **query_fingerprint(query),
-                        provider=provider,
-                        model=model,
-                    )
-                    return failed(EvalQueryError.PROVIDER_DEGRADED)
-
-                try:
-                    judged = await self.evaluator.evaluate_query(
-                        query=query,
-                        retrieved_chunks=pipeline_state.filtered_chunks,
-                        generated_answer=pipeline_state.answer,
-                        ground_truth=item.reference_answer,
-                        metrics=metrics_for_slice(item.slice),
-                        thresholds=pass_thresholds,
-                        # Judge the graph the generator received, not the whole traversal
-                        graph_context=pipeline_state.prompt_graph_context,
-                    )
-                    return msgspec.structs.replace(
-                        judged,
-                        chosen_route=chosen_route,
-                        route_verified=route_verified,
-                        provider=provider,
-                        model=model,
-                        graph_recall=graph_recall,
-                        usage_by_model=usage,
-                    )
-                except Exception as e:
-                    if watch is not None and watch.unresolved is not None:
-                        return None
-                    # Fail the query rather than aborting the run
-                    logger.error(
-                        "eval_query_scoring_failed",
-                        **query_fingerprint(query),
-                        error=sanitize_error_detail(str(e)),
-                    )
-                    return failed(JUDGE_ERROR)
-
-            async def _eval_labelled(item: GoldQuery, idx: int) -> EvalQueryResult | None:
-                # Each query's calls carry its id, for an Eval Recording to label its entries
-                with working_on(item.id):
-                    return await _eval_single(item, idx)
-
-            logger.info("running_eval_suite", total_queries=len(queries_data))
-            eval_tasks = [_eval_labelled(q, idx) for idx, q in enumerate(queries_data)]
-            outcomes = list(zip(queries_data, await asyncio.gather(*eval_tasks), strict=True))
-            reached = [(item, r) for item, r in outcomes if r is not None]
-            not_reached = [item.id for item, r in outcomes if r is None]
-            results = [msgspec.structs.replace(r, query_id=item.id) for item, r in reached]
+            partial = bool(query_ids or slices)
+            return [
+                await self._draw(
+                    sample, queries_data, active_orchestrator, baseline, max_concurrency, partial
+                )
+                for sample in range(samples)
+            ]
         finally:
             # Clean up ephemeral resources
             if temp_store is not None:
@@ -343,7 +199,190 @@ class EvalRunner:
                 with contextlib.suppress(Exception):
                     temp_dir_obj.cleanup()
 
-        partial = bool(query_ids or slices)
+    async def _draw(
+        self,
+        sample: int,
+        queries_data: list[GoldQuery],
+        orchestrator: RAGOrchestrator,
+        baseline: Baseline,
+        max_concurrency: int,
+        partial: bool,
+    ) -> EvalRunResponse:
+        """Run the queries as Sample ``sample`` and gate the results."""
+        pinned = self.pinned
+        pass_thresholds = baseline.gate_thresholds.pass_thresholds
+        # For suites with >5 queries, enforce concurrency 1 and inter-query pacing
+        # to avoid Groq 1000 OTPM rate limits
+        # A pinned run goes one query at a time, so its pacing sees every call in order
+        sequential = pinned is not None or len(queries_data) > 5
+        effective_concurrency = 1 if sequential else max_concurrency
+        semaphore = asyncio.Semaphore(effective_concurrency)
+
+        # Generation calls the queries from each index on need at least: none for chitchat
+        # or a recorded answer
+        needed_from_end = accumulate(
+            q.slice != "chitchat" and (sample, q.id) not in self.recorded_answers
+            for q in reversed(queries_data)
+        )
+        calls_left = list(needed_from_end)[::-1]
+        degraded_in_a_row = 0
+        unresolved: list[UnresolvedRequest] = []
+
+        async def _eval_single(item: GoldQuery, idx: int) -> EvalQueryResult | None:
+            """The query's result; ``None`` when the pinned run stopped before this query
+            was answered."""
+            nonlocal degraded_in_a_row
+            async with semaphore:
+                if pinned is None:
+                    if idx > 0 and len(queries_data) > 5:
+                        await asyncio.sleep(1.8)
+                    return await _evaluate(item, None)
+                # The pinned model paces its own calls
+                if pinned.stopped_for is not None or pinned.short_of_requests(calls_left[idx]):
+                    return None
+                with pinned.watch() as watch:
+                    result = await _evaluate(item, watch)
+                if watch.unresolved is not None:
+                    unresolved.append(UnresolvedRequest(item.id, watch.unresolved))
+                    return None
+                if watch.stopped or result is None:
+                    return None
+                degraded = result.error == EvalQueryError.PROVIDER_DEGRADED
+                # A replayed answer says nothing about the provider, so it leaves the count
+                if not watch.replayed:
+                    degraded_in_a_row = degraded_in_a_row + 1 if degraded else 0
+                if degraded_in_a_row >= PROVIDER_DOWN_AFTER:
+                    pinned.stop(EvalCompletion.PROVIDER_DOWN)
+                return msgspec.structs.replace(
+                    result,
+                    replayed=watch.replayed,
+                    saved_usage=watch.saved,
+                    generation_key=watch.generation_key,
+                )
+
+        async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult | None:
+            """The query's result; ``None`` when it needs a request that may not be made."""
+            query = item.query
+            usage: UsageByModel = {}
+
+            try:
+                # Bypass Tier 1 so every query is freshly evaluated and eval
+                # answers (possibly from the ephemeral corpus) never reach users
+                pipeline_state = await orchestrator.run(query, use_cache=False)
+                usage = pipeline_state.usage_by_model
+                if pipeline_state.degraded and (watch is None or watch.retryable):
+                    # No pool member answered: one retry after a pause; a still
+                    # degraded answer fails the query.
+                    # The pause keeps the semaphore slot on purpose: releasing it would
+                    # let the next query call Groq inside the same rate-limit window
+                    # the pause is waiting out.
+                    await self._sleep(self.degraded_retry_delay)
+                    pipeline_state = await orchestrator.run(query, use_cache=False)
+                    usage = merge_usage([usage, pipeline_state.usage_by_model])
+            except Exception as e:
+                # A pipeline error fails the query; it is never judged as an answer
+                logger.error(
+                    "eval_query_execution_failed",
+                    **query_fingerprint(query),
+                    error=sanitize_error_detail(str(e)),
+                )
+                return EvalQueryResult(
+                    query=query,
+                    passed=False,
+                    error=PIPELINE_ERROR,
+                    usage_by_model=usage,
+                )
+
+            if watch is not None and watch.unresolved is not None:
+                return None
+            chosen_route = cast("Route", pipeline_state.route)
+            route_verified = pipeline_state.route_verified
+            provider = pipeline_state.provider
+            model = pipeline_state.model
+            graph_recall = graph_recall_of(item.expected_entities, pipeline_state.graph_context)
+
+            def failed(
+                error: EvalQueryError,
+                *,
+                by_provider: GenerationProvider | None = provider,
+                by_model: str | None = model,
+            ) -> EvalQueryResult:
+                """A failed, unjudged result for a query whose pipeline ran, attributed to
+                the pipeline's provider and model unless ``by_provider``/``by_model`` say."""
+                return EvalQueryResult(
+                    query=query,
+                    passed=False,
+                    error=error,
+                    chosen_route=chosen_route,
+                    route_verified=route_verified,
+                    provider=by_provider,
+                    model=by_model,
+                    graph_recall=graph_recall,
+                    usage_by_model=usage,
+                )
+
+            if pipeline_state.degraded and watch is not None and watch.no_answer_text:
+                # The pinned model answered, without text: not the provider being down
+                logger.error(
+                    "eval_query_no_answer_text", **query_fingerprint(query), model=watch.model
+                )
+                return failed(
+                    EvalQueryError.NO_ANSWER_TEXT,
+                    by_provider=watch.provider,
+                    by_model=watch.model,
+                )
+            if pipeline_state.degraded:
+                logger.error(
+                    "eval_query_provider_degraded",
+                    **query_fingerprint(query),
+                    provider=provider,
+                    model=model,
+                )
+                return failed(EvalQueryError.PROVIDER_DEGRADED)
+
+            try:
+                judged = await self.evaluator.evaluate_query(
+                    query=query,
+                    retrieved_chunks=pipeline_state.filtered_chunks,
+                    generated_answer=pipeline_state.answer,
+                    ground_truth=item.reference_answer,
+                    metrics=metrics_for_slice(item.slice),
+                    thresholds=pass_thresholds,
+                    # Judge the graph the generator received, not the whole traversal
+                    graph_context=pipeline_state.prompt_graph_context,
+                )
+                return msgspec.structs.replace(
+                    judged,
+                    chosen_route=chosen_route,
+                    route_verified=route_verified,
+                    provider=provider,
+                    model=model,
+                    graph_recall=graph_recall,
+                    usage_by_model=usage,
+                )
+            except Exception as e:
+                if watch is not None and watch.unresolved is not None:
+                    return None
+                # Fail the query rather than aborting the run
+                logger.error(
+                    "eval_query_scoring_failed",
+                    **query_fingerprint(query),
+                    error=sanitize_error_detail(str(e)),
+                )
+                return failed(JUDGE_ERROR)
+
+        async def _eval_labelled(item: GoldQuery, idx: int) -> EvalQueryResult | None:
+            # Each query's calls carry its id and Sample, for an Eval Recording to label its entries
+            with working_on(item.id, sample):
+                return await _eval_single(item, idx)
+
+        logger.info("running_eval_suite", total_queries=len(queries_data))
+        eval_tasks = [_eval_labelled(q, idx) for idx, q in enumerate(queries_data)]
+        outcomes = list(zip(queries_data, await asyncio.gather(*eval_tasks), strict=True))
+        reached = [(item, r) for item, r in outcomes if r is not None]
+        not_reached = [item.id for item, r in outcomes if r is None]
+        results = [msgspec.structs.replace(r, query_id=item.id) for item, r in reached]
+
         report = _apply_gate([item for item, _ in reached], results, baseline, partial=partial)
         if pinned is None:
             return report
@@ -360,6 +399,8 @@ class EvalRunner:
             completion=completion,
             not_reached=not_reached,
             unresolved=unresolved,
+            sample=sample,
+            kernel_class=detect_kernel_class(),
             # Stays None for a partial run
             passed_gate=report.passed_gate and completion is EvalCompletion.COMPLETE,
         )

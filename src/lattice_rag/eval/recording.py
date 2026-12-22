@@ -31,7 +31,7 @@ from pydantic import BaseModel
 from typesafe_sdk import ChoiceAnswer, SystemOneResponse
 
 from lattice_rag.eval.cost import TokenEstimator
-from lattice_rag.eval.current_query import current_query_id
+from lattice_rag.eval.current_query import current_query_id, current_sample
 from lattice_rag.eval.pinned_model import PinnedModel, current_watch
 from lattice_rag.eval.plan import RunPlan
 from lattice_rag.generation.provider_call import RateLimit
@@ -43,9 +43,6 @@ logger = structlog.get_logger(__name__)
 
 # Bump when what a key covers changes; every older entry then misses
 KEY_FORMAT = "1"
-# Route, Noul and generation entries are sample 0 until samples are drawn (#79)
-SAMPLE = 0
-
 
 # Jev decisions redrawn per sample, as every generated answer is; judge noise is too small to sample
 _SAMPLED = frozenset({RecordKind.ROUTE, RecordKind.NOUL})
@@ -296,13 +293,17 @@ class EvalRecording:
         """``pinned`` as the one Model Pool member, replaying this recording before asking it."""
         return PoolMember(pinned.provider, pinned.model, RecordingGenerationClient(self, pinned))
 
-    def answered_queries(self, provider: GenerationProvider, model: str) -> frozenset[str]:
-        """The Gold Set ids with a recorded answer from this model.
+    def answered_queries(
+        self, provider: GenerationProvider, model: str
+    ) -> frozenset[tuple[int, str]]:
+        """The Samples and Gold Set ids with a recorded answer from this model.
 
         Their prompts may have changed since, so they may, but need not, be asked again.
         """
         return frozenset(
-            e.query_id for e in self._answers_of(provider, model) if e.query_id is not None
+            (e.sample or 0, e.query_id)
+            for e in self._answers_of(provider, model)
+            if e.query_id is not None
         )
 
     def _answers_of(self, provider: GenerationProvider, model: str) -> Iterator[Entry]:
@@ -355,13 +356,13 @@ class RecordingTypeSafeClient:
         self._client = client
         self.kind = kind
         self.model = model
-        self.sample = SAMPLE if kind in _SAMPLED else None
 
     async def system_one(
         self, state: Any, questions: Mapping[str, Any], *, model: str | None = None
     ) -> SystemOneResponse:
         requested = model or self.model
-        key = request_key(self.kind, requested, state, questions, self.sample)
+        sample = current_sample() if self.kind in _SAMPLED else None
+        key = request_key(self.kind, requested, state, questions, sample)
         plan = self._recording.plan
         if plan is not None and self._recording.lookup(key) is None:
             assumed = plan.decide(self.kind, questions)
@@ -383,7 +384,7 @@ class RecordingTypeSafeClient:
             Entry(
                 key=key,
                 kind=self.kind,
-                sample=self.sample,
+                sample=sample,
                 query_id=current_query_id(),
                 requested_model=requested,
                 response_model=response.model,
@@ -434,7 +435,8 @@ class RecordingGenerationClient:
         request = pinned.client.generation_request(
             query, context_chunks, graph_context, max_tokens=max_tokens
         )
-        key = generation_key(pinned.provider, request, SAMPLE)
+        sample = current_sample()
+        key = generation_key(pinned.provider, request, sample)
         plan = self._recording.plan
         if plan is not None and self._recording.lookup(key) is None:
             return plan.answer(request)
@@ -442,7 +444,7 @@ class RecordingGenerationClient:
         if recorded is not None:
             outcome.truncated = recorded.truncated
             saved = msgspec.convert(recorded.usage, TokenUsage) if recorded.usage else None
-            pinned.answered(replayed=True, saved=saved)
+            pinned.answered(key, replayed=True, saved=saved)
             return str(recorded.response["answer"])
 
         answer = await pinned.synthesize(
@@ -450,12 +452,12 @@ class RecordingGenerationClient:
         )
         if not answer.strip():
             return answer
-        pinned.answered(replayed=False)
+        pinned.answered(key, replayed=False)
         self._recording.record(
             Entry(
                 key=key,
                 kind=RecordKind.GENERATION,
-                sample=SAMPLE,
+                sample=sample,
                 query_id=current_query_id(),
                 provider=pinned.provider,
                 requested_model=pinned.model,
