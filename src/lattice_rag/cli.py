@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import functools
 import sys
+import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,8 +20,28 @@ if TYPE_CHECKING:
 # `lattice-rag eval` exit code for a run that did not reach every query. 1 is a failed gate,
 # and Click's 2 any refusal to start
 EXIT_INCOMPLETE = 3
+# Its exit code for an unexpected exception, which Python would report as 1: a failed gate
+EXIT_CRASHED = 4
 # The working Eval Recording of `lattice-rag eval`; gitignored
 DEFAULT_EVAL_RECORDING = "eval_recording.jsonl"
+
+
+def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, None]:
+    """Exit with ``EXIT_CRASHED`` and a redacted traceback when ``command`` raises."""
+
+    @functools.wraps(command)
+    def run(*args: P.args, **kwargs: P.kwargs) -> None:
+        try:
+            command(*args, **kwargs)
+        except click.ClickException:
+            raise
+        except Exception:
+            from lattice_rag.security import sanitize_error_detail
+
+            click.echo(sanitize_error_detail(traceback.format_exc()), err=True)
+            sys.exit(EXIT_CRASHED)
+
+    return run
 
 
 @click.group()
@@ -67,6 +89,7 @@ async def _build_harness(
     graph_context: GraphContextMode | None = None,
     pinned: ModelSpec | None = None,
     recording: EvalRecording | None = None,
+    db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build unified CLI service harness with all dependencies wired.
 
@@ -77,7 +100,7 @@ async def _build_harness(
     wrapped in a :class:`PinnedModel` (``harness["pinned"]``), and LLM_POOL is ignored.
     ``recording`` replays Route and Noul decisions, and the pinned model's answers, from an
     Eval Recording (eval only); its TypeSafe client factory is ``harness["jev_client_for"]``,
-    for the judge.
+    for the judge. ``db_path`` opens another database than ``LATTICEDB_PATH``.
     """
     import dataclasses
 
@@ -99,7 +122,7 @@ async def _build_harness(
     config = get_config() if recording is None else load_config(require_typesafe=False)
     if graph_context is not None:
         config = dataclasses.replace(config, graph_context_in_prompt=graph_context)
-    store = LatticeStore(config.latticedb_path)
+    store = LatticeStore(db_path or config.latticedb_path)
     embed_svc = EmbeddingService(
         config.embed_model,
         config.reranker_model,
@@ -605,6 +628,7 @@ def benchmark(
     "only: make no calls, so no keys or network; what is missing is listed as unresolved. "
     "refresh: ignore the recording, leave it as it is and write a new one beside it.",
 )
+@_crash_is_no_gate_result
 def run_eval(
     dataset: str,
     baseline: str,
@@ -622,9 +646,11 @@ def run_eval(
                 1 the gate failed
                 2 the run was refused: a bad option, file or missing key
                 3 the run is incomplete, so the gate was not decided
+                4 the run crashed
     """
     import asyncio
     import os
+    import tempfile
     from datetime import UTC, datetime
 
     from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
@@ -723,9 +749,15 @@ def run_eval(
             raise refuse(needed, "; ".join(["not recorded", *unresolved_lines(replayed)]))
         return await evaluate()
 
-    async def _run() -> EvalRunResponse:
+    async def _run(scratch: str) -> EvalRunResponse:
+        # The run seeds its own database, so the harness gets an empty one: the served one
+        # may be locked by a server or another eval
         h = await _build_harness(
-            force_hops=force_hops, graph_context=graph_mode, pinned=pinned, recording=eval_recording
+            force_hops=force_hops,
+            graph_context=graph_mode,
+            pinned=pinned,
+            recording=eval_recording,
+            db_path=Path(scratch) / "unused.db",
         )
         judge_client = h["jev_client_for"](RecordKind.JUDGMENT)
         evaluator = JevEvaluator(client=judge_client)
@@ -802,7 +834,8 @@ def run_eval(
         click.echo(f"If this run stops early, resume it with --recording {recording_path}")
     click.echo("")
     try:
-        resp = asyncio.run(_run())
+        with tempfile.TemporaryDirectory() as scratch:
+            resp = asyncio.run(_run(scratch))
     except (GoldSetError, FileNotFoundError) as e:
         if isinstance(e, FileNotFoundError) and Path(dataset).exists():
             raise

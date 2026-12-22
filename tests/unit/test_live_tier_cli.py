@@ -529,7 +529,7 @@ def test_eval_runs_the_configured_system_by_default(mocked_live_eval):
 
     assert result.exit_code == 0, result.output
     cli._build_harness.assert_awaited_once_with(
-        force_hops=None, graph_context=None, pinned=_FIXTURE_PIN, recording=ANY
+        force_hops=None, graph_context=None, pinned=_FIXTURE_PIN, recording=ANY, db_path=ANY
     )
 
 
@@ -546,6 +546,7 @@ def test_eval_passes_the_experiment_arm_to_the_harness(mocked_live_eval):
         graph_context=GraphContextMode.RELATIONAL,
         pinned=_FIXTURE_PIN,
         recording=ANY,
+        db_path=ANY,
     )
 
 
@@ -1221,7 +1222,8 @@ def test_another_missing_file_is_a_crash_and_not_a_refusal(mocked_live_eval, tmp
 
     result = CliRunner().invoke(cli.main, ["eval", "--dataset", "gold.json"])
 
-    assert isinstance(result.exception, FileNotFoundError)
+    assert result.exit_code == cli.EXIT_CRASHED
+    assert "Usage:" not in result.output
 
 
 async def test_harness_without_a_recording_still_needs_the_jev_key(offline_services, monkeypatch):
@@ -1312,3 +1314,37 @@ def test_measure_baseline_refuses_an_incomplete_report(tmp_path: Path, completio
     assert result.exit_code == 1
     assert "Report 2 is incomplete" in result.output
     assert json.loads(baseline.read_text()) == _BASELINE
+
+
+@pytest.mark.parametrize("args", [[], ["--no-fail-on-regression"]])
+def test_a_crash_is_never_reported_as_a_failed_gate(mocked_live_eval, args):
+    """Whatever breaks, exit 1 stays the gate's; the traceback is printed without secrets."""
+    key = "gsk_dummyKey0123456789abcdefghijklmnop"
+    mocked_live_eval.run_evaluation.side_effect = RuntimeError(f"boom with {key}")
+
+    result = CliRunner().invoke(cli.main, ["eval", *args])
+
+    assert result.exit_code == 4
+    assert "Traceback" in result.output and "RuntimeError: boom" in result.output
+    assert key not in result.output
+
+
+async def test_harness_opens_the_store_it_is_given(offline_services, monkeypatch, tmp_path: Path):
+    from lattice_rag.storage import db
+
+    monkeypatch.setenv("LATTICEDB_PATH", str(tmp_path / "served.db"))
+
+    await cli._build_harness(db_path=tmp_path / "own.db")
+
+    db.LatticeStore.assert_called_once_with(tmp_path / "own.db")
+
+
+def test_eval_leaves_the_served_database_alone(mocked_live_eval, monkeypatch, tmp_path: Path):
+    """It evaluates on an ephemeral one, and the served one may be locked by a server."""
+    monkeypatch.setenv("LATTICEDB_PATH", str(tmp_path / "served.db"))
+
+    assert CliRunner().invoke(cli.main, ["eval"]).exit_code == 0
+
+    db_path = cli._build_harness.call_args.kwargs["db_path"]
+    assert db_path != tmp_path / "served.db"
+    assert not db_path.parent.exists()  # removed with the run
