@@ -167,7 +167,8 @@ def test_entity_extractor_triples_deduplication():
 
 
 def test_lattice_store_atomic_document_bundle(tmp_path):
-    """Verify LatticeStore.ingest_document_bundle commits document, chunks, and entities in 1 transaction."""
+    """Verify LatticeStore.ingest_document_bundle commits document, chunks, and entities in
+    1 transaction."""
     db_file = tmp_path / "test_bundle.db"
     store = LatticeStore(db_file)
 

@@ -20,10 +20,9 @@ pytest tests/unit/test_routing.py                    # single file
 pytest tests/unit/test_routing.py::test_name -v      # single test
 pytest tests/integration/                            # needs real GROQ/TYPESAFE keys + downloads ONNX models
 
-# Lint / type-check (all three are CI gates, as is `pip-audit`; ruff is pinned in pyproject)
-ruff check src tests scripts
-ruff format src tests scripts                        # CI runs `ruff format --check`
-mypy src scripts                                     # strict mode
+# Lint, types, dependency audit
+scripts/check.sh                                     # the CI lint job; run it bare, a pipe hides its exit code
+ruff format src tests scripts                        # fixes what the format check reports
 
 # Run
 lattice-rag serve --port 8000                        # Granian ASGI server; Scalar docs at /schema/scalar
@@ -32,7 +31,7 @@ lattice-rag query "..." [--stream]
 lattice-rag ingest path/to/doc.txt [--replace]      # --replace swaps an existing doc_id atomically
 lattice-rag benchmark --iterations 5 --warmup 2 --sla-check   # retrieval only; --live for full pipeline
 lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure, lists what moved since the last measurement
-lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json [--output run.json] [--recording eval_recording.jsonl]   # Live Tier on the baseline's Pinned Eval Model; needs TYPESAFE + that model's key for whatever is not recorded; replays answers and Route/Noul/judge calls already in the Eval Recording, so rerun it to resume a stopped run; --replay only makes no calls and needs no keys, --replay refresh takes a fresh sample in a new file; --plan lists the missing calls and estimated tokens without calls or keys; --token-cap (default 100k) stops a run before it spends more; --query ID / --slice NAME give a partial report with no gate verdict; exits 1 on a failed gate, 2 when refused, 3 when incomplete (daily limit, too few requests left, provider down, token cap, unresolved requests), 4 on a crash
+lattice-rag eval [--output run.json]                 # Live Tier; spends quota and needs keys for whatever the Eval Recording lacks, so preview with --plan; rerun to resume a stopped run; options and exit codes in --help
 lattice-rag measure-baseline r1.json r2.json r3.json # re-derive baseline means + max_regression_delta from 3 Live Tier reports, each run with its own --recording
 python scripts/sample_provider_usage.py gemini:gemini-3.5-flash-lite --queries 4   # spends quota: checks the report's tokens against one provider's raw responses
 python scripts/fake_eval.py --recording <scratch>/r.jsonl [eval options]   # the real eval command with fake providers, offline, in seconds: use it to check a change to eval, its runner or the recording
@@ -49,7 +48,7 @@ cd frontend && npm run build                         # tsc -b && vite build -> f
 
 Evaluation is split into two tiers (ADR-0002). Actions are pinned to commit SHAs.
 
-- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. A canary in `tests/hermetic/` proves a broken retriever fails it.
+- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (`scripts/check.sh`; accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`, and `audit.yml` runs the audit daily), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. A canary in `tests/hermetic/` proves a broken retriever fails it.
 - **Live Tier**, `.github/workflows/live-tier.yml`, runs on demand only (`workflow_dispatch`). It is advisory and never runs on PRs. It runs `lattice-rag eval` judged by Jev (faithfulness, context precision, answer relevance, answer correctness). A missing secret is a visible failure. Its gate rules (tolerance, Known-Good Queries, `provider_degraded`, Noul veto) are in `docs/production-readiness.md` §6, and their numbers in `eval_baseline.json`.
 
 The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/gold_set.py`) tags each query with a Slice, an `expected_route`, a `reference_answer` and verbatim Gold Passages. When metrics move on purpose, re-measure with three `lattice-rag eval --output` runs, each with its own new `--recording` file, and `lattice-rag measure-baseline` (see `docs/production-readiness.md` §6).

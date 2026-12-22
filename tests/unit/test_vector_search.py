@@ -28,7 +28,7 @@ async def test_hybrid_search_empty_query():
 
 @pytest.mark.asyncio
 async def test_hybrid_search_fused_scoring_and_deduplication():
-    """Verify Reciprocal Rank Fusion merges overlapping hits and ranks dual-matched nodes highest."""
+    """Verify Reciprocal Rank Fusion merges overlapping hits and ranks dual-matched nodes first."""
     mock_store = MagicMock()
     mock_embed = MagicMock(spec=EmbeddingService)
     mock_embed.embed_query.return_value = np.zeros(384, dtype=np.float32)

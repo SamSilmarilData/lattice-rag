@@ -405,7 +405,7 @@ class LatticeStore:
         tags: list[str] | None = None,
         replace: bool = False,
     ) -> IngestStats:
-        """Atomically ingest document, chunks, entities, and relations in a single write transaction.
+        """Atomically ingest document, chunks, entities, and relations in one write transaction.
 
         Each ``chunk_entities_relations`` entry names its chunk by index into ``chunks``.
         The whole payload is validated before anything is written.
@@ -590,9 +590,10 @@ class LatticeStore:
     def _fts_or_empty(self, event: str, query: str, limit: int, *, all_terms: bool) -> list[Any]:
         """Run one Chunk full-text query; on failure log ``event`` and return no hits.
 
-        ``all_terms=True`` is the native conjunctive query (every term required). ``all_terms=False``
-        matches any term: LatticeDB's fuzzy search is disjunctive, and a minimum term length no
-        term reaches turns its typo tolerance off, so only exact terms match.
+        ``all_terms=True`` is the native conjunctive query (every term required).
+        ``all_terms=False`` matches any term: LatticeDB's fuzzy search is disjunctive, and a
+        minimum term length no term reaches turns its typo tolerance off, so only exact terms
+        match.
         """
         try:
             if all_terms:
@@ -699,7 +700,8 @@ class LatticeStore:
         return entity_ids
 
     def get_entities_for_chunks(self, chunk_ids: list[int], budget: int = 25) -> list[int]:
-        """Retrieve all entity IDs linked to a batch of Chunk IDs via CONTAINS edge in a single read transaction."""
+        """Retrieve all entity IDs linked to a batch of Chunk IDs via CONTAINS edge in a single
+        read transaction."""
         if not chunk_ids:
             return []
         entity_ids: list[int] = []

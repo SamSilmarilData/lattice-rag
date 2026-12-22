@@ -80,7 +80,7 @@ async def test_live_phase4_end_to_end_flow(live_app):
         )
         assert len(query_data["answer"]) > 10
         assert query_data["cached"] is False
-        # Degraded is False when live Groq succeeds, True when firewall/sandbox trips circuit breaker
+        # Degraded is False when live Groq succeeds, True when a firewall trips the circuit breaker
         assert query_data["degraded"] in (False, True)
         assert len(query_data["sources"]) >= 1
 

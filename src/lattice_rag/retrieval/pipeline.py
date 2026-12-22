@@ -68,7 +68,8 @@ class RetrievalPipeline:
         self.reranker = PrecisionReranker(self.embedding_service)
 
     def with_store(self, store: Any) -> RetrievalPipeline:
-        """The same pipeline (per-Route guardrails, forced hops) over another store, e.g. an eval temp DB."""
+        """The same pipeline (per-Route guardrails, forced hops) over another store, e.g. an
+        eval temp DB."""
         return RetrievalPipeline(
             store,
             self.embedding_service,

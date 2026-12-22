@@ -68,7 +68,8 @@ def test_sanitize_error_detail():
 
 
 def test_migrate_apikeys_to_dotenv(tmp_path: Path):
-    """Verify migration extracts keys, writes .env with 0600 permissions, and deletes plaintext apikeys.md."""
+    """Verify migration extracts keys, writes .env with 0600 permissions, and deletes
+    plaintext apikeys.md."""
     apikeys_file = tmp_path / "apikeys.md"
     dotenv_file = tmp_path / ".env"
 

@@ -163,7 +163,8 @@ class EvalRunner:
                     self.orchestrator.retrieval.with_store(temp_store)
                 )
 
-            # For suites with >5 queries, enforce concurrency 1 and inter-query pacing to avoid Groq 1000 OTPM rate limits
+            # For suites with >5 queries, enforce concurrency 1 and inter-query pacing
+            # to avoid Groq 1000 OTPM rate limits
             # A pinned run goes one query at a time, so its pacing sees every call in order
             sequential = pinned is not None or len(queries_data) > 5
             effective_concurrency = 1 if sequential else max_concurrency

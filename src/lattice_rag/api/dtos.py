@@ -164,7 +164,8 @@ class QueryResponse(msgspec.Struct, rename="camel"):
 
 
 class StreamStage(msgspec.Struct, rename="camel", omit_defaults=True):
-    """`stage` event: a pipeline stage started (triage, cache_hit, chitchat, retrieval, generation)."""
+    """`stage` event: a pipeline stage started (triage, cache_hit, chitchat, retrieval,
+    generation)."""
 
     stage: str
     status: str | None = None

@@ -105,7 +105,8 @@ async def _build_harness(
     wrapped in a :class:`PinnedModel` (``harness["pinned"]``), and LLM_POOL is ignored.
     ``recording`` replays Route and Noul decisions, and the pinned model's answers, from an
     Eval Recording (eval only); its TypeSafe client factory is ``harness["jev_client_for"]``,
-    for the judge. ``budget`` caps what the pinned model may spend. ``db_path`` opens another database than ``LATTICEDB_PATH``.
+    for the judge. ``budget`` caps what the pinned model may spend. ``db_path`` opens
+    another database than ``LATTICEDB_PATH``.
     """
     import dataclasses
 

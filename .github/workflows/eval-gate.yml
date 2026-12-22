@@ -33,19 +33,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Ruff Lint
-        run: ruff check src tests scripts
-
-      - name: Ruff Format
-        run: ruff format --check src tests scripts
-
-      - name: Mypy (strict)
-        run: mypy src scripts
-
-      - name: Audit Dependencies
+      - name: Ruff, Mypy and Dependency Audit
         # Accepted advisories, each with its reason, live in .github/pip-audit-ignore.txt
-        run: |
-          pip-audit --skip-editable $(awk '{sub(/#.*/, "")} NF {print "--ignore-vuln", $1}' .github/pip-audit-ignore.txt)
+        run: scripts/check.sh
 
   unit-tests:
     name: Hermetic Unit Tests
