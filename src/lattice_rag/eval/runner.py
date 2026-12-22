@@ -33,6 +33,7 @@ from lattice_rag.eval.gate import format_metric as _fmt
 from lattice_rag.eval.gold_set import (
     GoldQuery,
     GoldSetError,
+    gold_set_sha256,
     load_gold_set,
     select_queries,
 )
@@ -108,7 +109,13 @@ class EvalRunner:
     ) -> EvalRunResponse:
         """The report of one Sample; see :meth:`run_samples`."""
         [report] = await self.run_samples(
-            dataset_path, baseline_path, use_temp_db, max_concurrency, limit, query_ids, slices
+            dataset_path=dataset_path,
+            baseline_path=baseline_path,
+            use_temp_db=use_temp_db,
+            max_concurrency=max_concurrency,
+            limit=limit,
+            query_ids=query_ids,
+            slices=slices,
         )
         return report
 
@@ -183,12 +190,16 @@ class EvalRunner:
                 )
 
             partial = bool(query_ids or slices)
-            return [
+            reports = [
                 await self._draw(
                     sample, queries_data, active_orchestrator, baseline, max_concurrency, partial
                 )
                 for sample in range(samples)
             ]
+            if self.pinned is None:
+                return reports
+            used = gold_set_sha256(gold_set)
+            return [msgspec.structs.replace(r, gold_set_sha256=used) for r in reports]
         finally:
             # Clean up ephemeral resources
             if temp_store is not None:
@@ -258,6 +269,7 @@ class EvalRunner:
                     replayed=watch.replayed,
                     saved_usage=watch.saved,
                     generation_key=watch.generation_key,
+                    judgment_key=watch.judgment_key,
                 )
 
         async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult | None:

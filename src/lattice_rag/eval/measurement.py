@@ -11,7 +11,8 @@ import hashlib
 import json
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -28,7 +29,7 @@ from lattice_rag.eval.gate import (
     judged_scores,
     load_baseline,
 )
-from lattice_rag.eval.gold_set import GoldSet
+from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
 from lattice_rag.eval.recording import EvalRecording
 
 BASELINE_VERSION: Final = "3.0.0"
@@ -85,31 +86,28 @@ def measure_baseline(
     first, second = judged
     if {q: set(s) for q, s in first.items()} != {q: set(s) for q, s in second.items()}:
         raise BaselineError("The two Samples cover different queries or metrics.")
-    if set(first) != {q.id for q in gold_set.queries}:
+    used = gold_set_sha256(gold_set)
+    if any(r.gold_set_sha256 != used for r in reports):
         raise BaselineError(
-            f"The Samples cover {len(first)} queries, which are not the {len(gold_set.queries)} of "
-            "the Gold Set. If the run used another --dataset, name it here too."
+            "This run used another Gold Set than the one given here: a different --dataset, or "
+            "the file was edited since."
         )
-    prompts = [_prompts(report) for report in reports]
-    recording = _recording_holding(recording_path, [k for p in prompts for k in p.values()])
+    prompts = _prompts(reports[0])
+    recording = _recording_behind(recording_path, reports)
 
     queries = {
         q: {m: [scores[q][m] for scores in judged] for m in first[q]}
         for q in first  # in Gold Set order
     }
-    by_metric = {m: draws for m in METRICS if (draws := [s[m] for s in queries.values() if m in s])}
-    # The mean of the variances, not of the deviations: it is what the standard error adds up
-    noise = {
-        m: math.sqrt(statistics.fmean(statistics.variance(d) for d in draws))
-        for m, draws in by_metric.items()
-    }
+    summary = _summarize(queries)
     accuracies = [r.route_accuracy for r in reports if r.route_accuracy is not None]
     sampled = SampledMeasurement(
         recording=recording,
         gold_set_version=gold_set.version,
+        gold_set_sha256=used,
         queries=queries,
-        prompts={kernel: prompts[0]},
-        noise={m: round(sd, 4) for m, sd in noise.items()},
+        prompts={kernel: prompts},
+        noise=summary.noise,
         tolerance_rule=TOLERANCE_RULE,
         route_accuracy_samples=accuracies,
         route_accuracy=round(statistics.fmean(accuracies), 4) if accuracies else None,
@@ -122,10 +120,7 @@ def measure_baseline(
         "updated_at": measured_at,
         "total_queries": len(queries),
         "pinned_model": baseline.pinned_model or model,
-        "metrics": {
-            m: round(statistics.fmean(s for d in draws for s in d), 4)
-            for m, draws in by_metric.items()
-        },
+        "metrics": summary.means,
         "known_good": [
             q
             for q, scores in queries.items()
@@ -133,9 +128,7 @@ def measure_baseline(
         ],
         "sampled": msgspec.to_builtins(sampled),
     }
-    data["gate_thresholds"]["max_regression_delta"] = _tolerance(
-        [(sd, len(by_metric[m])) for m, sd in noise.items()]
-    )
+    data["gate_thresholds"]["max_regression_delta"] = summary.tolerance
     return _write(path, data)
 
 
@@ -166,10 +159,10 @@ def add_kernel_class(
     kernel = _kernel_class([report])
     if kernel in sampled.prompts:
         raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
-    if {r.query_id for r in report.results} != set(sampled.queries):
-        raise BaselineError("This run covers different queries than the baseline.")
+    if report.gold_set_sha256 != sampled.gold_set_sha256:
+        raise BaselineError("This run used another Gold Set than the baseline.")
     prompts = _prompts(report)
-    recording = _recording_holding(recording_path, list(prompts.values()))
+    recording = _recording_behind(recording_path, [report])
     if not _continues(recording_path, sampled.recording.sha256):
         raise BaselineError(
             f"The Eval Recording {recording_path} does not start with the one the baseline was "
@@ -186,11 +179,33 @@ def _write(path: Path, data: dict[str, object]) -> Baseline:
     return load_baseline(path)
 
 
-def _tolerance(noise: Sequence[tuple[float, int]]) -> float:
-    """Two standard errors of the noisiest metric; ``noise`` holds each one's sd and queries."""
+@dataclass(frozen=True)
+class _Summary:
+    """The statistics of a baseline: mean and noise per metric, and the tolerance."""
+
+    means: dict[str, float]
+    noise: dict[str, float]
+    tolerance: float
+
+
+def _summarize(queries: Mapping[str, Mapping[str, Sequence[float]]]) -> _Summary:
+    """Derive the statistics from each query's scores per metric and Sample (``TOLERANCE_RULE``)."""
     per_query = 1 / BASELINE_SAMPLES + 1  # one candidate Sample
-    widest = max((2 * sd * math.sqrt(per_query / n) for sd, n in noise), default=0.0)
-    return max(MIN_TOLERANCE, math.ceil(round(widest * 100, 6)) / 100)
+    means: dict[str, float] = {}
+    noise: dict[str, float] = {}
+    widest = 0.0
+    for metric in METRICS:
+        draws = [scores[metric] for scores in queries.values() if metric in scores]
+        if not draws:
+            continue
+        # The mean of the variances, not of the deviations: it is what the standard error adds up
+        sd = math.sqrt(statistics.fmean(statistics.variance(d) for d in draws))
+        means[metric] = round(statistics.fmean(s for d in draws for s in d), 4)
+        noise[metric] = round(sd, 4)
+        widest = max(widest, 2 * sd * math.sqrt(per_query / len(draws)))
+    # The inner round drops floating-point dust that would push a whole hundredth up by one
+    tolerance = max(MIN_TOLERANCE, math.ceil(round(widest * 100, 6)) / 100)
+    return _Summary(means, noise, tolerance)
 
 
 def _refuse_unless_whole(report: EvalRunResponse) -> None:
@@ -253,14 +268,7 @@ def _kernel_class(reports: Sequence[EvalRunResponse]) -> str:
 
 def _prompts(report: EvalRunResponse) -> dict[str, str]:
     """Each generated query's request key; a query no model answered (chitchat) has none."""
-    prompts = {r.query_id or "": r.generation_key for r in report.results if r.model is not None}
-    missing = [q for q, key in prompts.items() if key is None]
-    if missing:
-        raise BaselineError(
-            f"Sample {report.sample} names no recorded request for {', '.join(missing)}: it was "
-            "made without an Eval Recording, or before reports named them."
-        )
-    return {q: key for q, key in prompts.items() if key is not None}
+    return {r.query_id or "": r.generation_key for r in report.results if r.generation_key}
 
 
 def _continues(path: Path, sha256: str) -> bool:
@@ -274,8 +282,25 @@ def _continues(path: Path, sha256: str) -> bool:
     return False
 
 
-def _recording_holding(path: Path, keys: Sequence[str]) -> RecordingRef:
-    """A reference to the recording at ``path``, once it is known to hold every key."""
+def _recording_behind(path: Path, reports: Sequence[EvalRunResponse]) -> RecordingRef:
+    """A reference to the recording at ``path``, once it is known to hold what ``reports`` scored.
+
+    A generation key says only what was asked, and another recording can hold another answer to
+    it. The judge's request holds the answer itself, so its key ties the scores to this file.
+    """
+    keys: list[str] = []
+    for report in reports:
+        unnamed = [
+            r.query_id or ""
+            for r in report.results
+            if r.judgment_key is None or (r.model is not None and r.generation_key is None)
+        ]
+        if unnamed:
+            raise BaselineError(
+                f"Sample {report.sample} names no recorded request for {', '.join(unnamed)}: it "
+                "was made without an Eval Recording, or before reports named them."
+            )
+        keys += [k for r in report.results for k in (r.generation_key, r.judgment_key) if k]
     try:
         recording = EvalRecording(path, may_call=frozenset())
     except ValueError as e:
@@ -283,7 +308,7 @@ def _recording_holding(path: Path, keys: Sequence[str]) -> RecordingRef:
     missing = sum(recording.lookup(key) is None for key in keys)
     if missing:
         raise BaselineError(
-            f"The Eval Recording {path} lacks {missing} of the {len(keys)} answers this baseline "
-            "needs: name the run's own file with --recording."
+            f"The Eval Recording {path} lacks {missing} of the {len(keys)} answers and "
+            "judgments this baseline needs: name the run's own file with --recording."
         )
     return RecordingRef(file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())

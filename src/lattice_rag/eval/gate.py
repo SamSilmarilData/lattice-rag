@@ -20,7 +20,7 @@ every threshold the gate applies, so the gate's rules are visible in one place:
                                                      # both Samples
   "sampled": {                                       # see SampledMeasurement
      "recording": {"file": str, "sha256": str},
-     "gold_set_version": str,
+     "gold_set_version": str, "gold_set_sha256": str,
      "queries": {id: {metric: [float, float]}},      # one score per Sample
      "prompts": {kernel_class: {id: str}},           # Sample 0's generation request keys
      "noise": {metric: float}, "tolerance_rule": str,
@@ -114,6 +114,7 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
 
     recording: RecordingRef
     gold_set_version: str
+    gold_set_sha256: str
     # Gold Set id -> metric -> its score in each Sample, in order: as many scores as Samples
     queries: dict[str, dict[str, list[float]]]
     # Kernel Class -> Gold Set id -> Sample 0's generation request, by its Eval Recording key.

@@ -151,6 +151,9 @@ export interface EvalQueryResult {
   savedUsage?: TokenUsage | null;
   // Eval Recording key of the generation request behind the answer; null whenever replayed is
   generationKey?: string | null;
+  // Eval Recording key of the judge's request (context, answer and reference answer); null when
+  // the query was not judged or the run had no recording
+  judgmentKey?: string | null;
   // Unverified Answer: Jev could not route the query or check its Chunks
   unverified?: boolean;
 }
@@ -223,6 +226,8 @@ export interface EvalRunResponse {
   sample: number;
   // The Kernel Class the prompts were built on; null when unknown or for Eval Jobs
   kernelClass: string | null;
+  // Hash of the Gold Set's content; null for Eval Jobs
+  goldSetSha256: string | null;
 }
 
 export type EvalCompletion =

@@ -369,6 +369,9 @@ class RecordingTypeSafeClient:
             if assumed is not None:
                 return assumed
         recorded = self._recording.replay(key, self.kind)
+        watch = current_watch()
+        if watch is not None and self.kind is RecordKind.JUDGMENT:
+            watch.judgment_key = key
         if recorded is not None:
             return _response_of(recorded)
 

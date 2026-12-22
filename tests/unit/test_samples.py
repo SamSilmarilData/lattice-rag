@@ -145,3 +145,18 @@ def test_the_sample_is_the_first_again_after_a_query():
     with working_on("q1", 1):
         assert current_sample() == 1
     assert current_sample() == 0
+
+
+async def test_a_result_names_the_judgment_behind_its_scores(path, tmp_path):
+    """Chitchat is judged too. Another answer to the same request is another judgment."""
+    files = write_files(tmp_path, 1, greeting=True)
+    [fresh] = await Run(path, "first").evaluate_samples(files, 1)
+    [replayed] = await Run(path, "second").evaluate_samples(files, 1)
+    [other] = await Run(tmp_path / "other.jsonl", "other").evaluate_samples(files, 1)
+
+    recorded = [e["key"] for e in _entries(path) if e["kind"] == "judgment"]
+    assert [r.judgment_key for r in fresh.results] == recorded
+    assert [r.judgment_key for r in replayed.results] == recorded
+    assert other.results[0].generation_key == fresh.results[0].generation_key
+    assert other.results[0].judgment_key != fresh.results[0].judgment_key
+    assert fresh.gold_set_sha256 == other.gold_set_sha256 is not None

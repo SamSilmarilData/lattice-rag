@@ -81,6 +81,8 @@ class QueryWatch:
     replayed: bool | None = None
     # The key of the request that answer belongs to
     generation_key: str | None = None
+    # The key of the request that judged it
+    judgment_key: str | None = None
     # The tokens a replayed answer cost when it was recorded
     saved: TokenUsage | None = None
     # The first request this query needed that its Eval Recording lacks and may not make

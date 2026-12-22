@@ -25,6 +25,7 @@ from lattice_rag.api.dtos import (
 )
 from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.gate import BaselineError, load_baseline
+from lattice_rag.eval.gold_set import gold_set_sha256, load_gold_set
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
 from lattice_rag.vocabulary import GenerationProvider
 from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, _calls, write_files
@@ -53,6 +54,7 @@ def result(qid: str, sample: int, faithfulness: float | None, correctness: float
         provider=GenerationProvider.GROQ,
         model="m",
         generation_key=f"{qid}/{sample}",
+        judgment_key=f"judged {qid}/{sample}",
     )
 
 
@@ -91,15 +93,19 @@ class Files:
             "response": {"answer": "A."}, "usage": {}, "time": "2026-12-23T00:00:00+00:00",
             "latency_ms": 1.0,
         }  # fmt: skip
-        keys = [r.generation_key for report in reports for r in report.results]
+        results = [r for report in reports for r in report.results]
+        keys = [key for r in results for key in (r.generation_key, r.judgment_key)]
         with self.recording.open("a") as f:
             f.writelines(json.dumps({**entry, "key": key}) + "\n" for key in keys if key)
 
-    def write_gold_set(self, ids: list[str | None]) -> None:
+    def gold_set_hash(self) -> str:
+        return gold_set_sha256(load_gold_set(self.dataset))
+
+    def write_gold_set(self, ids: list[str | None], reference: str = "A.") -> None:
         passage = {"document_id": "d", "text": "Embedded."}
         query = {
             "slice": "factoid", "case": "direct", "expected_route": "hybrid",
-            "reference_answer": "A.", "gold_passages": [passage],
+            "reference_answer": reference, "gold_passages": [passage],
         }  # fmt: skip
         gold = {
             "version": "3.0.0",
@@ -115,11 +121,19 @@ class Files:
         record: bool = True,
         add: bool = False,
         gold: list[str | None] | None = None,
+        reference: str = "A.",
     ) -> Result:
-        """Measure ``reports``; the Gold Set holds the first one's queries unless ``gold`` says."""
+        """Measure ``reports``. The Gold Set holds the first one's queries unless ``gold`` says,
+        and the reports used it unless they name another."""
         self.recording.touch()
         ids = [r.query_id for r in reports[0].results] if reports else []
-        self.write_gold_set(gold or ids or ["a"])
+        self.write_gold_set(gold or ids or ["a"], reference)
+        reports = tuple(
+            r
+            if r.gold_set_sha256
+            else msgspec.structs.replace(r, gold_set_sha256=self.gold_set_hash())
+            for r in reports
+        )
         if record:
             self.record(list(reports))
         self.report.write_bytes(msgspec.json.encode(list(reports)))
@@ -159,6 +173,7 @@ def test_a_baseline_says_what_it_measured(files):
     assert measured.noise == {"faithfulness": 0.0707, "answer_correctness": 0.0}
     assert measured.prompts == {"arm": {"a": "a/0", "b": "b/0", "c": "c/0", "d": "d/0"}}
     assert measured.gold_set_version == "3.0.0"
+    assert measured.gold_set_sha256 == files.gold_set_hash()
     assert measured.recording.file == "recording.jsonl"
     assert measured.recording.sha256 == hashlib.sha256(files.recording.read_bytes()).hexdigest()
     assert measured.route_accuracy_samples == [0.9, 0.95]
@@ -247,7 +262,9 @@ def test_a_known_good_query_clears_the_floor_in_both_samples(files):
 def test_a_query_no_model_answered_has_scores_but_no_prompt(files):
     def with_chitchat(number: int) -> EvalRunResponse:
         report = sample(number, *FIRST)
-        greeting = EvalQueryResult(query="hi", query_id="hi", passed=True, answer_correctness=1.0)
+        greeting = EvalQueryResult(
+            query="hi", query_id="hi", passed=True, answer_correctness=1.0, judgment_key="judged hi"
+        )
         return msgspec.structs.replace(report, results=[*report.results, greeting])
 
     assert files.measure(with_chitchat(0), with_chitchat(1)).exit_code == 0
@@ -283,8 +300,8 @@ def _failed(report: EvalRunResponse) -> EvalRunResponse:
     return msgspec.structs.replace(report, results=[report.results[0], down, *report.results[2:]])
 
 
-def _without_keys(report: EvalRunResponse) -> EvalRunResponse:
-    bare = [msgspec.structs.replace(r, generation_key=None) for r in report.results]
+def _without_keys(report: EvalRunResponse, *names: str) -> EvalRunResponse:
+    bare = [msgspec.structs.replace(r, **dict.fromkeys(names)) for r in report.results]
     return msgspec.structs.replace(report, results=bare)
 
 
@@ -324,7 +341,14 @@ OTHER = "groq:other"
         ),
         ([sample(k, *FIRST, kernel_class=None) for k in (0, 1)], "an unknown one"),
         ([GOOD[0], sample(1, *SECOND, kernel_class="avx2")], "names arm, avx2"),
-        ([GOOD[0], _without_keys(GOOD[1])], "Sample 1 names no recorded request for a, b"),
+        (
+            [GOOD[0], _without_keys(GOOD[1], "generation_key")],
+            "Sample 1 names no recorded request for a, b",
+        ),
+        (
+            [GOOD[0], _without_keys(GOOD[1], "judgment_key")],
+            "Sample 1 names no recorded request for a, b",
+        ),
     ],
 )
 def test_measuring_refuses_anything_but_two_whole_samples_of_one_model(files, reports, why):
@@ -353,7 +377,7 @@ def test_measuring_refuses_a_recording_without_the_answers_of_both_samples(files
     done = files.measure(*GOOD, record=False)
 
     assert done.exit_code == 1
-    assert "lacks 4 of the 8 answers" in done.output
+    assert "lacks 8 of the 16 answers and judgments" in done.output
 
 
 @pytest.mark.parametrize("content", ["{oops", '{"a": 1}', "[1]"])
@@ -473,7 +497,7 @@ def test_a_kernel_class_is_added_without_measuring_again(files):
     [
         (GOOD[0], "already covers Kernel Class arm"),
         (_on_avx2(GOOD[1]), "added from Sample 0"),
-        (_on_avx2(sample(0, *FIRST[:3])), "different queries than the baseline"),
+        (_on_avx2(sample(0, *FIRST[:3])), "another Gold Set than the baseline"),
         (_on_avx2(sample(0, *FIRST, partial=True)), "Sample 0 is partial"),
         (_on_avx2(sample(0, *FIRST, pinned_model=OTHER, answers_by_model={})), f"but {OTHER}"),
     ],
@@ -508,7 +532,7 @@ def test_an_added_class_needs_its_own_answers_recorded(files):
     done = files.measure(_on_avx2(GOOD[0], "b"), add=True, record=False)
 
     assert done.exit_code == 1
-    assert "lacks 1 of the 4 answers" in done.output
+    assert "lacks 1 of the 8 answers and judgments" in done.output
 
 
 def test_a_third_class_continues_the_second_ones_recording(files):
@@ -523,14 +547,18 @@ def test_a_third_class_continues_the_second_ones_recording(files):
     assert list(measured.prompts) == ["arm", "avx2", "avx512_vnni"]
 
 
-@pytest.mark.parametrize("gold", [["a", "b", "c", "d", "e"], ["a", "b", "c"]])
+@pytest.mark.parametrize("gold", [["a", "b", "c", "d", "e"], ["a", "b", "c"], None])
 def test_measuring_refuses_samples_of_another_gold_set(files, gold):
+    """Another file, or (None) a reference answer edited since the run."""
+    files.write_gold_set(["a", "b", "c", "d"])
+    used = files.gold_set_hash()
     before = files.baseline.read_text()
+    reports = [msgspec.structs.replace(r, gold_set_sha256=used) for r in GOOD]
 
-    done = files.measure(*GOOD, gold=gold)
+    done = files.measure(*reports, gold=gold, reference="A." if gold else "Edited.")
 
     assert done.exit_code == 1
-    assert "cover 4 queries, which are not the" in done.output
+    assert "used another Gold Set than" in done.output
     assert files.baseline.read_text() == before
 
 
@@ -586,6 +614,26 @@ async def test_kernel_classes_share_the_answers_to_identical_requests(tmp_path, 
     replayed = await Run(path, "fourth", may_call=frozenset()).evaluate((dataset, baseline))
     assert replayed.passed_gate is True
     assert replayed.floor_rule == "known_good"
+
+
+async def test_a_recording_with_other_answers_to_the_same_requests_is_refused(tmp_path):
+    """As after `--replay refresh`, when --recording still names the file that run ignored."""
+    old, fresh = tmp_path / "recording.jsonl", tmp_path / "refreshed.jsonl"
+    dataset, baseline = write_files(tmp_path)
+    before = baseline.read_text()
+    await Run(old, "old").evaluate_samples((dataset, baseline), 2)
+    drawn = await Run(fresh, "fresh").evaluate_samples((dataset, baseline), 2)
+    report = tmp_path / "run.json"
+    report.write_bytes(msgspec.json.encode(drawn))
+    args = ["measure-baseline", str(report), "--baseline", str(baseline)]
+    args += ["--dataset", str(dataset), "--recording"]
+
+    wrong = CliRunner().invoke(cli.main, [*args, str(old)])
+
+    assert wrong.exit_code == 1
+    assert "lacks 6 of the 12 answers and judgments" in wrong.output
+    assert baseline.read_text() == before
+    assert CliRunner().invoke(cli.main, [*args, str(fresh)]).exit_code == 0
 
 
 # --- Versions -------------------------------------------------------------------------------

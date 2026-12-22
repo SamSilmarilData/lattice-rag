@@ -295,6 +295,9 @@ class EvalQueryResult(msgspec.Struct, rename="camel"):
     # The Eval Recording key of the generation request behind the answer: a hash of everything
     # sent and the Sample. None whenever ``replayed`` is
     generation_key: str | None = None
+    # The key of the judge's request, which holds the context, the answer and the reference
+    # answer. None when the query was not judged or the run had no recording
+    judgment_key: str | None = None
     # An Unverified Answer: Jev could not route the query or check its Chunks
     unverified: bool = False
 
@@ -411,6 +414,8 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     sample: int = 0
     # The Kernel Class the prompts were built on; None when unknown or for Eval Jobs
     kernel_class: str | None = None
+    # Which Gold Set the run used, by a hash of its content; None for Eval Jobs
+    gold_set_sha256: str | None = None
 
 
 class EvalJobStatus(StrEnum):

@@ -179,6 +179,7 @@ interface EvalQueryResult {
   replayed: boolean | null;          // `lattice-rag eval` only: answer replayed from its Eval Recording (true) or generated (false)
   savedUsage: TokenUsage | null;     // What a replayed answer cost when recorded; not in usageByModel
   generationKey: string | null;      // Eval Recording key of the generation request behind the answer; null whenever replayed is
+  judgmentKey: string | null;        // Eval Recording key of the judge's request (context, answer, reference answer); null when not judged or without a recording
   unverified: boolean;               // Unverified Answer: Jev could not route the query or check its Chunks
 }
 
@@ -231,6 +232,7 @@ interface EvalRunResponse {
   unresolved: { queryId: string; kind: "route" | "noul" | "generation" | "judgment" }[];  // `lattice-rag eval` only: requests neither recorded nor allowed
   sample: number;                      // Which Sample the report is of (`lattice-rag eval --samples`); always 0 for Eval Jobs
   kernelClass: string | null;          // Kernel Class the prompts were built on; null when unknown or for Eval Jobs
+  goldSetSha256: string | null;        // Hash of the Gold Set's content; null for Eval Jobs
 }
 ```
 

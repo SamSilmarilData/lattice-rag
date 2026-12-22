@@ -28,6 +28,7 @@ non-chitchat Slice with fewer than ``MIN_SLICE_QUERIES`` queries.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from collections.abc import Collection
@@ -167,6 +168,11 @@ def find_problems(gold_set: GoldSet) -> list[str]:
         if not meets_slice_minimum(count)
     )
     return problems
+
+
+def gold_set_sha256(gold_set: GoldSet) -> str:
+    """A hash of the Gold Set's content, whatever its file's formatting."""
+    return hashlib.sha256(msgspec.json.encode(gold_set)).hexdigest()
 
 
 def select_queries(
