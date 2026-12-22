@@ -118,6 +118,7 @@ lattice-rag/
 │       └── runner.py            # Ephemeral isolated database evaluation runner & regression gate
 └── tests/
     ├── unit/                    # Hermetic unit tests (eval, storage, security, config, routing, generation, caching, ingestion, retrieval)
+    ├── hermetic/                # Real local models, no keys (Hermetic Tier canary, reranker)
     └── integration/             # Live E2E tests (LatticeDB + FastEmbed + Groq + TypeSafe + Phase 7 Benchmarks)
 ```
 

@@ -4,6 +4,7 @@ import ipaddress
 import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,8 @@ def outside_network_refused() -> Iterator[None]:
     """Refuse name lookups and connections that leave the machine, then fail if any was tried.
 
     Refusing alone is not enough: the code under test may swallow the error, as the Model Pool
-    does when it falls through to the FAQ. Subprocesses are not covered.
+    does when it falls through to the FAQ. Not covered: subprocesses, native code that opens
+    its own sockets, and datagrams sent without connecting.
     """
     refused: list[str] = []
 
@@ -35,6 +37,7 @@ def outside_network_refused() -> Iterator[None]:
             raise ConnectionRefusedError(f"unit tests make no network connections: {host!r}")
 
     def guard_lookup(lookup: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(lookup)
         def guarded(host: str | bytes | None, *args: Any, **kwargs: Any) -> Any:
             refuse_outside(lookup, host)
             return lookup(host, *args, **kwargs)
@@ -42,6 +45,7 @@ def outside_network_refused() -> Iterator[None]:
         return guarded
 
     def guard_connect(connect: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(connect)
         def guarded(self: socket.socket, address: Any) -> Any:
             if self.family in (socket.AF_INET, socket.AF_INET6):
                 refuse_outside(connect, address[0])
@@ -50,9 +54,10 @@ def outside_network_refused() -> Iterator[None]:
         return guarded
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(socket, "getaddrinfo", guard_lookup(socket.getaddrinfo))
-        patch.setattr(socket.socket, "connect", guard_connect(socket.socket.connect))
-        patch.setattr(socket.socket, "connect_ex", guard_connect(socket.socket.connect_ex))
+        for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
+            patch.setattr(socket, name, guard_lookup(getattr(socket, name)))
+        for name in ("connect", "connect_ex"):
+            patch.setattr(socket.socket, name, guard_connect(getattr(socket.socket, name)))
         yield
     if refused:
         pytest.fail(

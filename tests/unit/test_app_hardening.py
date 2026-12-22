@@ -109,21 +109,16 @@ async def test_mock_key_mode_is_reported_and_not_written_to_env(monkeypatch, tmp
         assert os.environ.get("TYPESAFE_API_KEY") == ""
 
 
-@pytest.mark.asyncio
-async def test_mock_key_mode_makes_no_jev_calls_per_query(monkeypatch, tmp_path):
-    """Degraded mode skips routing and the guardrail instead of paying for failing Jev calls,
-    and the answer it produces is flagged unverified."""
+@pytest.fixture
+def fake_app_services(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Boot the app on fakes: one Chunk that reranks at 5.0, and a Model Pool that answers."""
     from unittest.mock import AsyncMock, MagicMock
 
     import numpy as np
-    from typesafe_sdk import AsyncTypeSafeClient
 
     import lattice_rag.app as app_module
     from lattice_rag.retrieval.embeddings import RerankResult
     from lattice_rag.storage.db import SearchResult, SubgraphResult
-
-    monkeypatch.setenv("TYPESAFE_API_KEY", "")
-    monkeypatch.setenv("LATTICEDB_PATH", str(tmp_path / "mock.db"))
 
     store = MagicMock()
     store.vector_search.return_value = [
@@ -140,6 +135,18 @@ async def test_mock_key_mode_makes_no_jev_calls_per_query(monkeypatch, tmp_path)
     monkeypatch.setattr(app_module, "EntityExtractor", lambda *a, **k: MagicMock())
     groq = MagicMock(synthesize=AsyncMock(return_value="It uses HNSW [Chunk 1]."))
     monkeypatch.setattr(app_module, "build_model_pool", lambda config: pool_of(groq=groq))
+
+
+@pytest.mark.asyncio
+async def test_mock_key_mode_makes_no_jev_calls_per_query(monkeypatch, tmp_path, fake_app_services):
+    """Degraded mode skips routing and the guardrail instead of paying for failing Jev calls,
+    and the answer it produces is flagged unverified."""
+    from unittest.mock import AsyncMock
+
+    from typesafe_sdk import AsyncTypeSafeClient
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "")
+    monkeypatch.setenv("LATTICEDB_PATH", str(tmp_path / "mock.db"))
 
     jev_calls = AsyncMock(side_effect=RuntimeError("network call in mock-key mode"))
     monkeypatch.setattr(AsyncTypeSafeClient, "system_one", jev_calls)
@@ -218,33 +225,13 @@ def test_negative_trusted_proxy_hops_rejected(tmp_path):
     [(None, 2), (4.0, 1)],  # off: route + Noul guardrail; on: the 5.0-scored chunk skips Noul
 )
 async def test_rerank_score_noul_skip_follows_the_setting(
-    monkeypatch, tmp_path, skip_score, expected_jev_calls
+    monkeypatch, tmp_path, fake_app_services, skip_score, expected_jev_calls
 ):
     """GUARDRAIL_SKIP_RERANK_SCORE reaches the served pipeline; unset, every chunk goes to Noul."""
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
-    import numpy as np
     from typesafe_sdk import AsyncTypeSafeClient
 
-    import lattice_rag.app as app_module
-    from lattice_rag.retrieval.embeddings import RerankResult
-    from lattice_rag.storage.db import SearchResult, SubgraphResult
-
-    store = MagicMock()
-    store.vector_search.return_value = [
-        SearchResult(node_id=1, score=0.9, text="LatticeDB uses HNSW.", metadata={})
-    ]
-    store.bm25_search.return_value = []
-    store.get_entities_for_chunks.return_value = []
-    store.traverse_from_entities.return_value = SubgraphResult(nodes=[], edges=[])
-    embedder = MagicMock()
-    embedder.embed_query.return_value = np.ones(384, dtype=np.float32)
-    embedder.rerank.return_value = [RerankResult(index=0, score=5.0, text="LatticeDB uses HNSW.")]
-    monkeypatch.setattr(app_module, "LatticeStore", lambda *a, **k: store)
-    monkeypatch.setattr(app_module, "EmbeddingService", lambda *a, **k: embedder)
-    monkeypatch.setattr(app_module, "EntityExtractor", lambda *a, **k: MagicMock())
-    groq = MagicMock(synthesize=AsyncMock(return_value="It uses HNSW [Chunk 1]."))
-    monkeypatch.setattr(app_module, "build_model_pool", lambda config: pool_of(groq=groq))
     # Every Jev call fails fast (no network): routing degrades to hybrid, Noul to unverified
     jev_calls = AsyncMock(side_effect=RuntimeError("no network in unit tests"))
     monkeypatch.setattr(AsyncTypeSafeClient, "system_one", jev_calls)
@@ -254,6 +241,7 @@ async def test_rerank_score_noul_skip_follows_the_setting(
         resp = await client.post("/api/v1/query", json={"query": "How does vector search work?"})
 
     assert resp.status_code == 201
+    assert resp.json()["degraded"] is False  # the pool answered, not the FAQ
     assert jev_calls.await_count == expected_jev_calls
 
 
