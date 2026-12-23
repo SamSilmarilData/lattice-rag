@@ -115,7 +115,8 @@ lattice-rag/
 │   │   └── graph.py             # RAGOrchestrator: one core for run() and stream_query()
 │   └── eval/
 │       ├── triage_gate.py       # TypeSafe AI Jev Score & Noul continuous evaluation engine
-│       └── runner.py            # Ephemeral isolated database evaluation runner & regression gate
+│       ├── gate.py              # Baseline file and regression gate rules
+│       └── runner.py            # Ephemeral isolated database evaluation runner
 └── tests/
     ├── unit/                    # Hermetic unit tests (eval, storage, security, config, routing, generation, caching, ingestion, retrieval)
     ├── hermetic/                # Real local models, no keys (Hermetic Tier canary, reranker)
