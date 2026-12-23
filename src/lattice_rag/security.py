@@ -42,8 +42,9 @@ SECRET_SHAPES = {
     # Any prefix (GROQ_API_KEY, x-api-key), then a long value with a digit or of letters alone:
     # code such as ``api_key=config.typesafe_api_key`` is neither
     "a value named as a secret": re.compile(
-        r"(?i)(?:api[_-]?key|token|secret|password|account[_-]?id)[\"']?\s*[:=]\s*[\"']?"
-        r"(?=[A-Za-z0-9_.~+/-]*\d|[A-Za-z]{20,}(?![\w.(]))[A-Za-z0-9_.~+/-]{16,}"
+        r"(?i)(?:api[_-]?key|token|secret|password|account[_-]?id)[\"'`*]*\s*[:=]\s*[\"'`*]*"
+        r"(?=[A-Za-z0-9_.~+/-]*\d|[A-Za-z]{20,}(?![\w(]|\.\w))"
+        r"(?P<value>[A-Za-z0-9_.~+/-]{15,}[A-Za-z0-9_~+/-])"
     ),
 }
 
@@ -54,11 +55,12 @@ def secrets_in(text: str, *, known: Iterable[str], public: str = "") -> list[str
     Args:
         known: Secret values, found wherever they appear.
         public: Text that is already public: something shaped like a secret that it also
-            holds is an example, not a leak.
+            holds is an example, not a leak, whatever name it is given.
     """
     found = ["one of this machine's own credentials"] if any(k in text for k in known) else []
     for kind, shape in SECRET_SHAPES.items():
-        if any(m.group() not in public for m in shape.finditer(text)):
+        part = "value" if "value" in shape.groupindex else 0
+        if any(m[part] not in public for m in shape.finditer(text)):
             found.append(kind)
     return found
 

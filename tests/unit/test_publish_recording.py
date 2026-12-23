@@ -246,6 +246,8 @@ SECRETS = [
     ("x-api-key: " + RANDOM, NAMED),
     ('{\\"api_key\\": \\"' + RANDOM + '\\"}', NAMED),
     ("?token=" + RANDOM, NAMED),
+    ("**api_key**: `" + RANDOM + "`", NAMED),
+    ("The secret = " + "abcDEF" * 6 + ".", NAMED),
     ("CLOUDFLARE_ACCOUNT_ID=" + "0a1b2c3d" * 4, NAMED),
 ]
 
@@ -378,6 +380,17 @@ def test_the_gold_set_itself_passes_the_scan_only_as_public_text():
 
     assert secrets_in(text, known=[]) != []
     assert secrets_in(text, known=[], public=text) == []
+
+
+@pytest.mark.parametrize("written", ["api_key='{}'", "token: {}.", "api_key: `{}`"])
+def test_a_public_example_may_get_another_name(written):
+    """An answer can call the corpus's example something else; another value is still a secret."""
+    public = (ROOT / "eval_dataset.json").read_text()
+    example = "sk-live_9876543210abcdef"
+    assert example in public
+
+    assert secrets_in(written.format(example), known=[], public=public) == []
+    assert secrets_in(written.format(RANDOM), known=[], public=public) == [NAMED]
 
 
 # --- One release per baseline ---------------------------------------------------------------
