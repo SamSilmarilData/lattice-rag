@@ -198,6 +198,9 @@ class EvalRecording:
         self.may_call = may_call
         self.plan: RunPlan | None = None
         self._entries: dict[str, Entry] = {}
+        # Keys the file holds two different responses to. :meth:`record` never writes a key
+        # twice, so the file was put together from two, or two runs wrote to it at once
+        self.contradicted: set[str] = set()
         self._file: IO[bytes] | None = None
         self._load()
 
@@ -232,7 +235,9 @@ class EvalRecording:
                         f.truncate(offset)
                     return
                 # The first value recorded for a key wins
-                self._entries.setdefault(entry.key, entry)
+                first = self._entries.setdefault(entry.key, entry)
+                if first.response != entry.response:
+                    self.contradicted.add(entry.key)
             offset += len(line)
         if data and not data.endswith(b"\n") and self.may_call:
             # A whole last entry without its newline: end the line before appending

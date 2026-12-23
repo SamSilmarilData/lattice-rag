@@ -670,4 +670,10 @@ def _recording_behind(path: Path, reports: Sequence[EvalRunResponse]) -> Recordi
             f"The Eval Recording {path} lacks {missing} of the {len(keys)} answers, "
             "decisions and judgments this baseline needs: name the run's own file with --recording."
         )
+    if twice := recording.contradicted.intersection(keys):
+        raise BaselineError(
+            f"The Eval Recording {path} answers the same request twice, differently, for "
+            f"{len(twice)} of the requests of this run, and only the first answer is ever "
+            "replayed. Do not join recordings: make the run on a copy of one."
+        )
     return RecordingRef(file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())

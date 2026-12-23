@@ -425,17 +425,15 @@ async def test_a_run_on_a_fresh_recording_is_refused(work, chunks):
     assert "does not start with the baseline's (recording.jsonl)" in work.refused(reports)
 
 
-async def test_a_run_on_another_file_is_saved_by_appending_it_to_a_copy(work):
-    """Its answers for the affected query are used; the others' come from the baseline's."""
+@pytest.mark.parametrize("chunks", [CHUNKS, REWORDED])
+async def test_a_fresh_recording_appended_to_the_baselines_is_refused(work, chunks):
+    """The report scored the second answers to the same requests, and a replay gives the first."""
     known = work.path.read_bytes()
     work.path = work.folder / "fresh.jsonl"
-    await work.gate_samples(2, "elsewhere", LUCKY, chunks=REWORDED)
+    reports = await work.gate_samples(2, "luck", LUCKY, chunks=chunks)
     work.path.write_bytes(known + work.path.read_bytes())
 
-    reports = await work.gate_samples(2, "again", chunks=REWORDED, may_call=frozenset())
-
-    assert "Accepted 1 of 5 queries: q2" in work.accept(reports).output
-    assert work.data()["sampled"]["queries"]["q2"] == dict.fromkeys(METRICS, [1.0, 1.0])
+    assert "answers the same request twice, differently" in work.refused(reports)
 
 
 async def test_a_recording_with_other_decisions_for_a_kept_query_is_refused(work):
