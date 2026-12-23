@@ -137,6 +137,7 @@ def test_importing_the_cli_loads_no_heavy_module():
         "lattice_rag.drift_command",
         "lattice_rag.eval_command",
         "lattice_rag.harness",
+        "lattice_rag.recording_command",
     }
     packages = {m.split(".")[0] for m in loaded} - sys.stdlib_module_names
     assert packages == {"click", "lattice_rag"}

@@ -18,7 +18,7 @@ Only ``lattice-rag eval`` wires a recording in; the server never does.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -245,6 +245,10 @@ class EvalRecording:
     def lookup(self, key: str) -> Entry | None:
         """The recorded entry for ``key``, if any."""
         return self._entries.get(key)
+
+    def entries(self, keys: Collection[str]) -> list[Entry]:
+        """The recorded entries for ``keys``, in the order they were made."""
+        return [entry for key, entry in self._entries.items() if key in keys]
 
     @contextmanager
     def replay_only(self) -> Iterator[None]:

@@ -10,6 +10,7 @@ from lattice_rag.compare_command import compare_arms_command
 from lattice_rag.drift_command import run_drift
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, run_eval
 from lattice_rag.harness import build_harness, close_harness
+from lattice_rag.recording_command import fetch_recording, publish_recording
 
 
 @click.group()
@@ -413,6 +414,8 @@ def benchmark(
 
 main.add_command(run_eval)
 main.add_command(run_drift)
+main.add_command(publish_recording)
+main.add_command(fetch_recording)
 main.add_command(compare_arms_command)
 
 

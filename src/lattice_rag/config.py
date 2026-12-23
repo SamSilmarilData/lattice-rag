@@ -5,6 +5,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from dotenv import load_dotenv
 from typesafe_sdk.constants import DEFAULT_MODEL as TYPESAFE_DEFAULT_MODEL
@@ -234,6 +235,25 @@ class AppConfig:
     jev_model: str = TYPESAFE_DEFAULT_MODEL
     # True when the app booted without TYPESAFE_API_KEY and runs in degraded hermetic mode
     using_mock_keys: bool = False
+
+    def credentials(self) -> list[str]:
+        """The secret values that are set, to check that none of them is about to be published."""
+        keys = (
+            self.typesafe_api_key,
+            self.groq_api_key,
+            self.gemini_api_key,
+            self.cloudflare_api_token,
+            self.admin_api_key,
+        )
+        redis_password = urlsplit(self.redis_url).password or ""
+        values = [
+            *(k.get_secret_value() for k in keys),
+            # No key, but it identifies the account
+            self.cloudflare_account_id,
+            redis_password,
+            unquote(redis_password),
+        ]
+        return [v for v in values if v]
 
     def missing_credentials(self, provider: GenerationProvider) -> list[str]:
         """The unset environment variables a Model Pool provider needs to answer."""
