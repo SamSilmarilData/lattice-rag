@@ -24,6 +24,7 @@ from typing import Final, get_args
 import msgspec
 
 from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
+from lattice_rag.eval.arms import setting_differences, shipped_arm
 from lattice_rag.eval.gate import (
     METRICS,
     Baseline,
@@ -149,6 +150,7 @@ def add_kernel_class(
     _refuse_another_basis(baseline, sampled, [report], report.gold_set_sha256)
     _refuse_unless_whole(report)
     _pinned_label(baseline, [report])
+    _refuse_other_settings(baseline, [report])
     kernel = _kernel_class([report])
     if kernel in sampled.requests:
         raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
@@ -490,6 +492,7 @@ def _whole_samples(
     for report in reports:
         _refuse_unless_whole(report)
     model = _pinned_label(baseline, reports)
+    _refuse_other_settings(baseline, reports)
     kernel = _kernel_class(reports)
     judged = [{r.query_id or "": judged_scores(r) for r in report.results} for report in reports]
     first, second = judged
@@ -563,6 +566,25 @@ def _pinned_label(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> str
     if expected is not None and expected != model:
         raise BaselineError(f"The baseline pins {expected}, but {model} answered.")
     return model
+
+
+def _refuse_other_settings(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> None:
+    """Refuse an Experiment Arm: a baseline describes what the code does by default. The default is
+    the code's, as the environment can hold the very override the run was made with."""
+    for report in reports:
+        if report.arm is None:
+            raise BaselineError(
+                f"Sample {report.sample} does not say which settings it ran with. Make it again "
+                "with `lattice-rag eval --output`; recorded calls replay."
+            )
+        shipped = shipped_arm(report.arm.model, baseline.pinned_model)
+        if changed := setting_differences(report.arm, shipped):
+            raise BaselineError(
+                f"Sample {report.sample} was made with settings other than the shipped defaults, "
+                f"which a baseline describes: {', '.join(changed)}, each as (this run, default). "
+                "Run it again without those options and environment variables. To adopt one, "
+                "change its default in the code first."
+            )
 
 
 def _kernel_class(reports: Sequence[EvalRunResponse]) -> str:

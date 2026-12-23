@@ -21,6 +21,7 @@ from lattice_rag.eval.current_query import current_query_id, current_sample
 from lattice_rag.eval.gate import load_baseline
 from lattice_rag.eval.runner import EvalRunner
 from lattice_rag.vocabulary import RecordKind
+from tests.unit.arm_helpers import as_shipped
 from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, write_files
 
 pytestmark = pytest.mark.usefixtures("small_gold_sets")
@@ -77,7 +78,8 @@ class Measured:
 
     def _write(self, report: Any, *options: str) -> None:
         run = self.folder / "run.json"
-        run.write_bytes(msgspec.json.encode(report))
+        reports = report if isinstance(report, list) else [report]
+        run.write_bytes(msgspec.json.encode(as_shipped(reports, self.files[1])))
         args = ["--baseline", str(self.files[1]), "--dataset", str(self.files[0])]
         args += ["--recording", str(self.path), *options]
         done = CliRunner().invoke(cli.main, ["measure-baseline", str(run), *args])

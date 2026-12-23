@@ -24,10 +24,12 @@ from lattice_rag.api.dtos import (
     EvalRunResponse,
 )
 from lattice_rag.eval import runner as runner_module
+from lattice_rag.eval.arms import shipped_arm
 from lattice_rag.eval.gate import BaselineError, QueryRequests, load_baseline
 from lattice_rag.eval.gold_set import gold_set_sha256, load_gold_set
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
 from lattice_rag.vocabulary import GenerationProvider
+from tests.unit.arm_helpers import as_shipped
 from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, _calls, write_files
 
 MODEL = "groq:m"
@@ -147,7 +149,7 @@ class Files:
         )
         if record:
             self.record(list(reports))
-        self.report.write_bytes(msgspec.json.encode(list(reports)))
+        self.report.write_bytes(msgspec.json.encode(as_shipped(reports, self.baseline)))
         args = [str(self.report), "--baseline", str(self.baseline)]
         args += ["--recording", str(self.recording), "--dataset", str(self.dataset)]
         args += ["--add-kernel-class"] if add else []
@@ -314,6 +316,31 @@ def test_the_pinned_models_thinking_setting_is_kept(files):
     assert load_baseline(files.baseline).pinned_model == "gemini:g@minimal"
 
 
+@pytest.mark.parametrize("pin", ["gemini:gemini-3-flash", "gemini:gemini-3-flash@minimal"])
+def test_an_overridden_thinking_setting_is_no_baseline(files, monkeypatch, pin):
+    """GEMINI_THINKING, which only a baseline that states no setting of its own leaves room for."""
+    monkeypatch.setenv("GEMINI_THINKING", "high")
+    files.write_baseline(version="2.0.0", pinned_model=pin)
+    shipped = shipped_arm("gemini:gemini-3-flash", pin)
+    assert shipped.thinking == ("minimal" if "@" in pin else "low")
+    label = {"pinned_model": shipped.model, "answers_by_model": {shipped.model: 4}}
+    label["arm"] = msgspec.structs.replace(shipped, thinking="high")
+
+    done = files.measure(sample(0, *FIRST, **label), sample(1, *SECOND, **label))
+
+    assert done.exit_code == 1
+    assert f"thinking (high, {shipped.thinking})" in done.output
+
+
+def test_a_report_that_does_not_say_its_settings_is_no_baseline(files, monkeypatch):
+    monkeypatch.setattr("tests.unit.test_measure_baseline.as_shipped", lambda reports, _: reports)
+
+    done = files.measure(*GOOD)
+
+    assert done.exit_code == 1
+    assert "does not say which settings it ran with" in done.output
+
+
 def _failed(report: EvalRunResponse) -> EvalRunResponse:
     down = EvalQueryResult(
         query="b", query_id="b", passed=False, error=EvalQueryError.PROVIDER_DEGRADED
@@ -426,7 +453,7 @@ def test_a_file_that_is_no_report_is_refused(files, content):
 def test_measuring_refuses_a_baseline_with_a_malformed_pinned_model(files):
     files.write_baseline(version="2.0.0", pinned_model="nonsense")
 
-    done = files.measure(*GOOD)
+    done = files.measure(*as_shipped(GOOD, Path("no baseline")))
 
     assert done.exit_code == 1
     assert "Invalid pinned_model in the baseline" in done.output
@@ -652,7 +679,7 @@ async def test_kernel_classes_share_the_answers_to_identical_requests(tmp_path, 
     report = tmp_path / "run.json"
     monkeypatch.setattr(runner_module, "detect_kernel_class", lambda: "avx512_vnni")
     drawn = await Run(path, "first").evaluate_samples((dataset, baseline), 2)
-    report.write_bytes(msgspec.json.encode(drawn))
+    report.write_bytes(msgspec.json.encode(as_shipped(drawn, baseline)))
     args = [str(report), "--baseline", str(baseline), "--recording", str(path)]
     args += ["--dataset", str(dataset)]
     done = CliRunner().invoke(cli.main, ["measure-baseline", *args])
@@ -663,7 +690,8 @@ async def test_kernel_classes_share_the_answers_to_identical_requests(tmp_path, 
     await same.evaluate((dataset, baseline))
     assert _calls(same) == 0
     other = Run(path, "third", chunks={**CHUNKS, "q2": "Fact 2, reworded."})
-    report.write_bytes(msgspec.json.encode(await other.evaluate((dataset, baseline))))
+    added = await other.evaluate((dataset, baseline))
+    report.write_bytes(msgspec.json.encode(as_shipped([added], baseline)))
     assert other.groq.questions == ["q2"]
     done = CliRunner().invoke(cli.main, ["measure-baseline", *args, "--add-kernel-class"])
     assert done.exit_code == 0, done.output
@@ -688,7 +716,7 @@ async def test_a_recording_with_other_answers_to_the_same_requests_is_refused(tm
     await Run(old, "old").evaluate_samples((dataset, baseline), 2)
     drawn = await Run(fresh, "fresh").evaluate_samples((dataset, baseline), 2)
     report = tmp_path / "run.json"
-    report.write_bytes(msgspec.json.encode(drawn))
+    report.write_bytes(msgspec.json.encode(as_shipped(drawn, baseline)))
     args = ["measure-baseline", str(report), "--baseline", str(baseline)]
     args += ["--dataset", str(dataset), "--recording"]
 

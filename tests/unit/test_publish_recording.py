@@ -26,6 +26,7 @@ from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.gate import load_baseline
 from lattice_rag.eval.gold_set import gold_set_sha256, load_gold_set
 from lattice_rag.security import SECRET_SHAPES, secrets_in
+from tests.unit.arm_helpers import as_shipped
 from tests.unit.github_fake import TOKEN, FakeGitHub
 from tests.unit.test_answer_replay import CHUNKS, Run, _calls, _outcome, write_files
 
@@ -60,7 +61,7 @@ class Workspace:
         return CliRunner().invoke(cli.main, options)
 
     def measure(self, reports: list[Any], recording: Path, *more: str) -> Result:
-        self.report.write_bytes(msgspec.json.encode(reports))
+        self.report.write_bytes(msgspec.json.encode(as_shipped(reports, self.baseline)))
         data = ["--recording", recording, "--dataset", self.dataset]
         return self.invoke("measure-baseline", self.report, *data, *more)
 

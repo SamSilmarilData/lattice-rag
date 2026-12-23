@@ -23,6 +23,7 @@ from lattice_rag.eval.gate import load_baseline
 from lattice_rag.eval.gold_set import load_gold_set
 from lattice_rag.eval.publishing import prepare_recording
 from lattice_rag.vocabulary import RecordKind
+from tests.unit.arm_helpers import as_shipped
 from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, write_files
 from tests.unit.test_per_query_gate import METRICS, REWORDED, Measured, _cpu
 
@@ -58,7 +59,7 @@ class Accepting(Measured):
 
     def accept(self, reports: Any, *options: str) -> Result:
         run = self.folder / "accept.json"
-        run.write_bytes(msgspec.json.encode(reports))
+        run.write_bytes(msgspec.json.encode(as_shipped(reports, self.baseline)))
         args = ["--baseline", str(self.baseline), "--dataset", str(self.files[0])]
         args += ["--recording", str(self.path), *options]
         return CliRunner().invoke(cli.main, ["accept-baseline", str(run), *args])

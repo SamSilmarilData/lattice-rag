@@ -18,6 +18,7 @@ from click.testing import CliRunner
 from lattice_rag import cli
 from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.ledger import DecisionLedger, LedgerError, ledger_beside
+from tests.unit.arm_helpers import as_shipped
 from tests.unit.test_answer_replay import CHUNKS, Run, write_files
 from tests.unit.test_measure_baseline import GOOD, Files, _on_avx2
 
@@ -64,7 +65,7 @@ async def test_measuring_a_baseline_writes_its_first_samples_decisions(tmp_path,
     await Run(recording, "older", chunks=older).evaluate((dataset, baseline))
     drawn = await Run(recording, "first").evaluate_samples((dataset, baseline), 2)
     report = tmp_path / "run.json"
-    report.write_bytes(msgspec.json.encode(drawn))
+    report.write_bytes(msgspec.json.encode(as_shipped(drawn, baseline)))
     args = [str(report), "--baseline", str(baseline), "--recording", str(recording)]
 
     done = CliRunner().invoke(cli.main, ["measure-baseline", *args, "--dataset", str(dataset)])

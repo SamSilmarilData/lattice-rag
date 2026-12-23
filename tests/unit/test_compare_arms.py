@@ -38,6 +38,7 @@ from lattice_rag.eval.arms import (
     comparison_lines,
     differing_queries,
     experiment_arm,
+    shipped_arm,
     verdict_of,
 )
 from lattice_rag.eval.gate import Baseline, load_baseline
@@ -692,7 +693,8 @@ async def test_an_arm_that_names_its_model_never_becomes_the_baseline(tmp_path):
     with pytest.raises(BaselineError, match="--model"):
         measure_baseline(files[1], named, path, gold, "now")
     assert files[1].read_bytes() == before
-    assert measure_baseline(files[1], reports, path, gold, "now").pinned_model == LABEL
+    own = [msgspec.structs.replace(r, arm=shipped_arm(LABEL, None)) for r in reports]
+    assert measure_baseline(files[1], own, path, gold, "now").pinned_model == LABEL
 
 
 # --- The command line ----------------------------------------------------------------------
@@ -755,7 +757,85 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, small_gold_sets: No
     monkeypatch.setattr("lattice_rag.eval.hermetic.detect_kernel_class", lambda: "arm")
     for key in ("TYPESAFE_API_KEY", "GROQ_API_KEY"):
         monkeypatch.setenv(key, "mock")
+    for name in SETTINGS.values():  # a developer's .env may set one
+        monkeypatch.delenv(name, raising=False)
     return made
+
+
+SHIPPED = "made with settings other than the shipped defaults"
+
+
+@pytest.mark.parametrize(
+    ("options", "env", "why"),
+    [
+        (["--graph-context", "on"], {}, "GRAPH_CONTEXT_IN_PROMPT (on, off)"),
+        (["--force-hops", "2"], {}, "--force-hops (2, per Route)"),
+        ([], {"GRAPH_CONTEXT_IN_PROMPT": "relational"}, "GRAPH_CONTEXT_IN_PROMPT (relational"),
+        ([], {"GUARDRAIL_SKIP_RERANK_SCORE": "1.5"}, "GUARDRAIL_SKIP_RERANK_SCORE (1.5, None)"),
+        (
+            [],
+            {"GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD": "0.5"},
+            "GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD (0.5, 0.35)",
+        ),
+        (
+            [],
+            {"GUARDRAIL_SKIP_MASSIVE_CONTEXT": "true"},
+            "GUARDRAIL_SKIP_MASSIVE_CONTEXT (True, False)",
+        ),
+        ([], {"LLM_MAX_TOKENS": "600"}, "LLM_MAX_TOKENS (600, 768)"),
+        ([], {"EMBED_MODEL": "x/y"}, "EMBED_MODEL (x/y,"),
+        ([], {"RERANKER_MODEL": "x/y"}, "RERANKER_MODEL (x/y,"),
+        ([], {"RERANKER_ONNX_REPO": "x/y"}, "RERANKER_ONNX_REPO (x/y,"),
+        ([], {"RERANKER_ONNX_REVISION": "abc"}, "RERANKER_ONNX_REVISION (abc,"),
+        ([], {"TYPESAFE_DEFAULT_MODEL": "jev-x"}, "TYPESAFE_DEFAULT_MODEL (jev-x,"),
+    ],
+)
+def test_a_run_with_other_settings_is_no_baseline(offline, monkeypatch, options, env, why):
+    """The baseline describes the shipped defaults: anything else is an Experiment Arm. The
+    commands still run in the overriding environment, which must not count as the default."""
+    offline.eval("--samples", "2", "--output", "shipped.json")
+    offline("measure-baseline", "shipped.json")
+    before = offline.baseline.read_bytes()
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    offline.eval(*options, "--samples", "2", "--output", "arm.json")
+
+    for command, more in (
+        ("measure-baseline", []),
+        ("accept-baseline", ["--reason", "any"]),
+        ("measure-baseline", ["--add-kernel-class"]),
+    ):
+        # The class is covered already, which is not what must refuse it
+        if more == ["--add-kernel-class"]:
+            requests = {"avx2": json.loads(before)["sampled"]["requests"]["arm"]}
+            data = json.loads(before)
+            data["sampled"]["requests"] = requests
+            offline.baseline.write_text(json.dumps(data))
+        text = offline(command, "arm.json", *more, code=1)
+        assert SHIPPED in text
+        assert why in text
+        offline.baseline.write_bytes(before)
+
+
+def test_a_run_with_the_shipped_defaults_can_become_a_baseline(offline):
+    """Also when an option names the default itself."""
+    offline.eval(
+        "--graph-context", "off", "--samples", "2", "--output", "samples.json",
+    )  # fmt: skip
+
+    offline("measure-baseline", "samples.json")
+
+
+def test_the_environment_free_configuration_is_the_shipped_one(monkeypatch):
+    """`AppConfig`'s own defaults and those `load_config` falls back to are written twice."""
+    for name in SETTINGS.values():
+        monkeypatch.delenv(name, raising=False)
+    model = ModelSpec(GenerationProvider.GEMINI, "gemini-3-flash", "low")
+
+    arm = experiment_arm(load_config(), model, model_named=False, force_hops=None)
+
+    assert arm == shipped_arm("gemini:gemini-3-flash", None)
 
 
 def test_two_arms_from_recording_to_verdict(offline, monkeypatch):
