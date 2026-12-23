@@ -256,6 +256,11 @@ def _refuse_unless_whole(report: EvalRunResponse) -> None:
 
 def _pinned_label(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> str:
     """The one model every answer came from, which is the one the baseline pins if it pins any."""
+    if any(r.arm is not None and r.arm.model_named for r in reports):
+        raise BaselineError(
+            "This run is an Experiment Arm that named its model with --model, which never becomes "
+            "the baseline's. Run it again without --model."
+        )
     pinned = {r.pinned_model for r in reports}
     model = next(iter(pinned))
     if model is None or len(pinned) > 1 or any(set(r.answers_by_model) - {model} for r in reports):

@@ -36,6 +36,7 @@ lattice-rag eval [--output run.json]                 # Live Tier; spends quota a
 lattice-rag measure-baseline samples.json --recording r.jsonl   # write a version 3 baseline from `eval --samples 2 --recording r.jsonl --output samples.json`; --add-kernel-class adds another CPU's prompt hashes
 lattice-rag publish-recording --recording r.jsonl   # deliberate and public: attach the baseline's recording to a GitHub pre-release and name it in the baseline; needs GH_TOKEN or `gh auth login`
 lattice-rag fetch-recording                          # download and verify the committed baseline's published recording, no credentials
+lattice-rag compare-arms a.json b.json [--exclude-vetoed]   # is arm b better than arm a, per Slice and metric? Two `eval --output` reports; no calls or keys, needs a version 3 baseline
 python scripts/sample_provider_usage.py gemini:gemini-3.5-flash-lite --queries 4   # spends quota: checks the report's tokens against one provider's raw responses
 python scripts/fake_eval.py --recording <scratch>/r.jsonl [eval options]   # the real eval command with fake providers, offline, in seconds: use it to check a change to eval, its runner or the recording
 scripts/check_image.sh                               # build and boot the production image with Apple's `container`; there is no Docker on the dev Mac
@@ -62,7 +63,7 @@ The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/g
 
 The object graph is wired manually in two places, and the two must stay in sync:
 - `app.py` `lifespan()` builds every service, stores it on `app.state`, and exposes it to controllers through Litestar DI providers (`provide_*`). `ApplicationCore` is an `InitPluginProtocol` that registers the controllers (the query controller inside a rate-limited `Router`), static SPA mounting, CORS, OpenAPI, the redacting log formatter, and the RFC 9457 exception handler.
-- `harness.py` `build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, and `eval` CLI commands (`eval` lives in `eval_command.py`, the rest in `cli.py`). `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
+- `harness.py` `build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, and `eval` CLI commands (`eval` lives in `eval_command.py`, the rest in `cli.py`; `compare-arms`, which needs no graph, in `compare_command.py`). `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
 
 When you add a dependency to `RAGOrchestrator` or `RetrievalPipeline`, update both places.
 

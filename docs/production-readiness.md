@@ -300,9 +300,23 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
 
 ### Experiment Arms (spec #22)
 
-Three switches let the phase 5 experiments run as Experiment Arms of the Live Tier without code edits. Each default is the configuration the experiment kept (results below), so the baseline describes the unconfigured system once it is re-measured on these defaults. Each arm is one `lattice-rag eval` run with its own `--output`. The shell environment takes precedence over `.env`, so an arm set inline does not need `.env` edited. The decision rules are in the tickets and in ADR-0003. #46's outcome is recorded in ADR-0003; #47 and #48 are summarised below. An arm that adds graph triples to every prompt can need more than the default token cap: on 2026-12-22 `--plan` estimated 119,000 tokens for `--graph-context on --force-hops 2`, against 87,000 for the shipped defaults. Check an arm with `--plan` first and raise `--token-cap`, or run it again after it stops (exit 3) to finish it. Results are compared per Slice against `max_regression_delta` in `eval_baseline.json`. Each result's `queryId` is its Gold Set id, which gives its Slice.
+Three switches let the phase 5 experiments run as Experiment Arms of the Live Tier without code edits. Each default is the configuration the experiment kept (results below), so the baseline describes the unconfigured system once it is re-measured on these defaults. Each arm is one `lattice-rag eval` run with its own `--output`. The shell environment takes precedence over `.env`, so an arm set inline does not need `.env` edited. The decision rules are in the tickets and in ADR-0003. #46's outcome is recorded in ADR-0003; #47 and #48 are summarised below. An arm that adds graph triples to every prompt can need more than the default token cap: on 2026-12-22 `--plan` estimated 119,000 tokens for `--graph-context on --force-hops 2`, against 87,000 for the shipped defaults. Check an arm with `--plan` first and raise `--token-cap`, or run it again after it stops (exit 3) to finish it. Each result's `queryId` is its Gold Set id, which gives its Slice.
 
 Common arguments: `ARGS="--dataset eval_dataset.json --baseline eval_baseline.json --no-fail-on-regression"`.
+
+**Comparing two arms** (#86). `lattice-rag compare-arms FIRST SECOND` takes two `--output` reports and says, per Slice and metric, whether the second arm is better than the first. It makes no calls and needs no keys. It takes the noise and the tolerance (`max_regression_delta`) from a **version 3** baseline, so it refuses the committed version 2 file until #83 replaces it.
+
+| Verdict | When (*d* is the mean difference, SE its standard error) |
+| :--- | :--- |
+| better, worse | *d* is larger than both the tolerance and 2 x SE |
+| no meaningful difference | the whole range *d* ± 2 x SE lies inside the tolerance |
+| inconclusive | anything else |
+
+- Each row shows *d*, SE, the judged queries and how many of them changed. The formula is the gate's (Per-query comparison, above), over one Slice: a query that sent the same in both arms counts as exactly 0. The gate's redraws are left out, because only low scores are redrawn.
+- **Adding a Sample.** Run each arm's command again with `--samples 2` (then 3, ...) and `--differs-from <the other arm's report>`. Recorded Samples replay, and the new one is drawn only for the queries whose requests differ between the arms in Sample 0. Its report is `partial`. ADR-0005's rule of three Live Tier runs per arm means three Samples.
+- **`--exclude-vetoed`** leaves out each faithfulness score that a Noul contradiction veto zeroed, as ADR-0003's amendment and ADR-0005 require. The report always names the vetoed queries and says whether they are included.
+- **Refused** (exit 2): an unfinished arm, and arms with different Gold Sets, Kernel Classes or queries. Arms scored by different judge questions or another veto threshold are refused too. Failed queries are not compared: they are named, and each verdict says how many of the Slice's queries are not in it, so read a verdict that rests on few of them with care. Reports made before #86 do not hold their settings; make them again from the recording.
+- **Another model** (ADR-0004). `eval --model provider:model` answers every query with that model. The baseline keeps its pinned model, and `measure-baseline` refuses such a run. Against a version 3 baseline a finished run exits 3, because the gate does not cover another model. Against a version 2 baseline the old rules still give a verdict, which says nothing about the arm. Two models are compared only if every other setting is the same (the message names one that is not) and every query got the same Route and prompt. So give both arms the same `--recording`: the second then replays the first's Route and Noul decisions. The noise was measured on the pinned model, so the other model's uncertainty is an estimate, and the report says so.
 
 **#46 Route ablation (ADR-0003): forced hop count.** `--force-hops 1|2` makes every query the router sends to the retrieval Route (`hybrid`) walk that many graph hops instead of the default 1. The ablation itself ran before the collapse, when the flag covered `vector_exact`, `hybrid` and `graph_relational` alike. `massive_context` keeps its own hop count (1) in both arms, and `chitchat` never retrieves. It is an eval-only CLI option: the app, the API and `.env` have no equivalent. The router still runs, so Route Accuracy reports the router's real pick. There are two arms (before the collapse `vector_exact` and `hybrid` already ran identically):
 
@@ -319,11 +333,25 @@ lattice-rag eval $ARGS --force-hops 2 --output ablation-2hop.json
 Traversal runs in every mode, so Graph Recall and the UI's graph path do not change. The Live Tier judge receives exactly the triples the generator received, so `off` is never judged against evidence the answer lacked. `eval --graph-context` overrides the variable for a single run:
 
 ```bash
-lattice-rag eval $ARGS --graph-context on  --output graph-on.json
-lattice-rag eval $ARGS --graph-context off --output graph-off.json
+# A copy of the baseline's recording, because the baseline stores that file's hash
+cp eval_recording-baseline.jsonl eval_recording-graph.jsonl
+ARM="$ARGS --recording eval_recording-graph.jsonl"
+
+lattice-rag eval $ARM --graph-context on --plan        # what the new arm would cost
+lattice-rag eval $ARM --graph-context off --output graph-off.json
+lattice-rag eval $ARM --graph-context on  --output graph-on.json
+lattice-rag compare-arms graph-off.json graph-on.json  # better: `on` beats `off`
+
+# only if a row that matters is inconclusive: one more Sample of the queries that differ
+lattice-rag eval $ARM --graph-context off --samples 2 --differs-from graph-on.json  --output graph-off.json
+lattice-rag eval $ARM --graph-context on  --samples 2 --differs-from graph-off.json --output graph-on.json
+lattice-rag compare-arms graph-off.json graph-on.json
+
 # only if the outcome rule calls for the restricted configuration:
-lattice-rag eval $ARGS --graph-context relational --output graph-relational.json
+lattice-rag eval $ARM --graph-context relational --output graph-relational.json
 ```
+
+`off` is the default, so while the code and Gold Set are the baseline's, its first two Samples replay from the baseline's recording and only `on` is paid for. Without a recorded baseline both arms are paid for: #86 puts that at about 150k tokens. The arms have not been repeated this way yet; the result below is from before Eval Recordings.
 
 Result (2026-10-27, Model Pool led by `openai/gpt-oss-120b`, 83 queries, 0 errors; faithfulness / context precision / answer relevance / answer correctness):
 

@@ -79,6 +79,7 @@ lattice-rag/
 │   ├── server.py                # Granian ASGI runner entrypoint
 │   ├── cli.py                   # Command-line interface (Click)
 │   ├── eval_command.py          # The `lattice-rag eval` command (Live Tier)
+│   ├── compare_command.py       # The `lattice-rag compare-arms` command
 │   ├── harness.py               # Service graph behind the query, benchmark and eval commands
 │   ├── benchmark.py             # Empirical benchmark engine & SLA verification
 │   ├── api/
@@ -232,6 +233,9 @@ lattice-rag measure-baseline samples.json --recording eval_recording-baseline.js
 # Publish the recording behind that baseline as a GitHub release asset, or fetch and verify it without credentials
 lattice-rag publish-recording --recording eval_recording-baseline.jsonl
 lattice-rag fetch-recording
+
+# Compare two Experiment Arms (two `eval --output` reports) per Slice: no keys, no calls; needs a version 3 baseline
+lattice-rag compare-arms graph-off.json graph-on.json
 ```
 
 ---
