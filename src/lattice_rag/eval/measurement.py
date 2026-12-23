@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import statistics
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +32,7 @@ from lattice_rag.eval.gate import (
     load_baseline,
 )
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
+from lattice_rag.eval.ledger import DecisionLedger, ledger_beside
 from lattice_rag.eval.recording import EvalRecording
 
 BASELINE_VERSION: Final = "3.0.0"
@@ -61,7 +64,8 @@ def measure_baseline(
     gold_set: GoldSet,
     measured_at: str,
 ) -> Baseline:
-    """Rewrite the baseline file at ``path`` as a version 3 one measured from ``reports``.
+    """Rewrite the baseline file at ``path`` as a version 3 one measured from ``reports``, and
+    the Decision Ledger beside it with the decisions of Sample 0.
 
     The floor and the per-query pass thresholds are policy and stay as they are.
 
@@ -129,7 +133,7 @@ def measure_baseline(
         "sampled": msgspec.to_builtins(sampled),
     }
     data["gate_thresholds"]["max_regression_delta"] = summary.tolerance
-    return _write(path, data)
+    return write_baseline(path, data, _decisions(requests, recording_path))
 
 
 def add_kernel_class(
@@ -140,14 +144,16 @@ def add_kernel_class(
     The measured scores, noise and tolerance stay. A query for which this class sent something
     else than the measured class keeps its own Sample 0 scores beside its requests, so later runs
     on this class are never compared with another class's result. The recording reference moves to
-    ``recording_path``, which must be the measured recording with only new entries added.
+    ``recording_path``, which must be the measured recording with only new entries added. The
+    Decision Ledger gets the decisions only this class needed.
 
     Returns:
         The new baseline and the class added.
 
     Raises:
-        BaselineError: The baseline is not version 3 or already covers the class, or the run is
-            not a complete Sample 0 of its queries from its model. The file is left as it was.
+        BaselineError: The baseline is not version 3 or already covers the class, its Decision
+            Ledger is missing or malformed, or the run is not a complete Sample 0 of its queries
+            from its model. The files are left as they were.
     """
     baseline = load_baseline(path)
     sampled = baseline.sampled
@@ -171,11 +177,17 @@ def add_kernel_class(
             f"The Eval Recording {recording_path} does not start with the baseline's "
             f"({sampled.recording.file}). Make the run on a copy of that file{how}."
         )
+    ledger = DecisionLedger.load(ledger_beside(path)) | _decisions(requests, recording_path)
     data = json.loads(path.read_text(encoding="utf-8"))
     data["version"] = next_version(baseline)
     data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
     data["sampled"]["recording"] = msgspec.to_builtins(recording)
-    return _write(path, data), kernel
+    return write_baseline(path, data, ledger), kernel
+
+
+def _decisions(requests: Mapping[str, QueryRequests], recording_path: Path) -> DecisionLedger:
+    recording = EvalRecording(recording_path, may_call=frozenset())
+    return DecisionLedger.of_sample_0(requests, recording)
 
 
 def next_version(baseline: Baseline) -> str:
@@ -193,8 +205,48 @@ def next_version(baseline: Baseline) -> str:
     return f"{major}.{int(minor) + 1}.0"
 
 
-def _write(path: Path, data: dict[str, object]) -> Baseline:
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+def write_baseline(path: Path, data: dict[str, object], ledger: DecisionLedger) -> Baseline:
+    """Write the baseline file at ``path`` and the Decision Ledger beside it: both or neither.
+
+    They belong together, and a mismatch cannot always be seen: another recording can hold
+    other answers to the same requests.
+
+    Raises:
+        BaselineError: One of them cannot be written. Both are as they were.
+    """
+    target, ledger_file = path.resolve(), ledger_beside(path).resolve()
+    unchanged = "nothing was changed"
+    for file in (target, ledger_file):
+        if file.exists() and not os.access(file, os.W_OK):
+            raise BaselineError(f"{file} cannot be written; {unchanged}.")
+    staged: list[Path] = []
+
+    def stage(content: bytes, beside: Path) -> Path:
+        with tempfile.NamedTemporaryFile(dir=beside.parent, delete=False) as part:
+            staged.append(Path(part.name))
+            part.write(content)
+        # A temporary file is private to its owner; keep the mode of the file it replaces
+        staged[-1].chmod(beside.stat().st_mode if beside.exists() else 0o644)
+        return staged[-1]
+
+    try:
+        new_baseline = stage((json.dumps(data, indent=2) + "\n").encode(), target)
+        new_ledger = stage(ledger.encoded(), ledger_file)
+        old_ledger = stage(ledger_file.read_bytes(), ledger_file) if ledger_file.exists() else None
+        os.replace(new_ledger, ledger_file)
+        try:
+            os.replace(new_baseline, target)
+        except OSError:
+            if old_ledger is None:
+                ledger_file.unlink()
+            else:
+                os.replace(old_ledger, ledger_file)
+            raise
+    except OSError as e:
+        raise BaselineError(f"Cannot write {target} and its ledger ({e}); {unchanged}.") from e
+    finally:
+        for file in staged:
+            file.unlink(missing_ok=True)
     return load_baseline(path)
 
 

@@ -7,6 +7,7 @@ from typing import Any
 import click
 
 from lattice_rag.compare_command import compare_arms_command
+from lattice_rag.drift_command import run_drift
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, run_eval
 from lattice_rag.harness import build_harness, close_harness
 from lattice_rag.recording_command import fetch_recording, publish_recording
@@ -412,6 +413,7 @@ def benchmark(
 
 
 main.add_command(run_eval)
+main.add_command(run_drift)
 main.add_command(publish_recording)
 main.add_command(fetch_recording)
 main.add_command(compare_arms_command)
@@ -451,13 +453,15 @@ def measure_baseline(
     """Set the baseline from two Samples: `eval --samples 2 --output REPORT`.
 
     Writes a version 3 baseline: per-query scores, each metric's noise between the Samples, the
-    means and tolerance derived from them, Known-Good Queries and prompt hashes. Refuses partial,
+    means and tolerance derived from them, Known-Good Queries and prompt hashes. Beside it goes
+    the Decision Ledger, which `lattice-rag drift` needs: commit both. Refuses partial,
     incomplete or mixed-model input. The floors and pass thresholds are kept.
     """
     from datetime import UTC, datetime
 
     from lattice_rag.eval.gate import BaselineError, format_metric
     from lattice_rag.eval.gold_set import GoldSetError, load_gold_set
+    from lattice_rag.eval.ledger import DecisionLedger, ledger_beside
     from lattice_rag.eval.measurement import add_kernel_class, read_reports
     from lattice_rag.eval.measurement import measure_baseline as measure
 
@@ -473,6 +477,8 @@ def measure_baseline(
 
     sampled = measured.sampled
     assert sampled is not None, "both write a version 3 baseline"
+    ledger = ledger_beside(baseline)
+    click.echo(f"{len(DecisionLedger.load(ledger))} decisions -> {ledger}")
     if add_class:
         added = sampled.prompts(kernel)
         click.echo(f"Kernel Class {kernel} added to {baseline}: {len(added)} prompts")

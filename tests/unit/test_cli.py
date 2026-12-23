@@ -134,6 +134,7 @@ def test_importing_the_cli_loads_no_heavy_module():
     assert ours == {
         "lattice_rag.cli",
         "lattice_rag.compare_command",
+        "lattice_rag.drift_command",
         "lattice_rag.eval_command",
         "lattice_rag.harness",
         "lattice_rag.recording_command",

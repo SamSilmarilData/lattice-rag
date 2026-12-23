@@ -18,7 +18,7 @@ cp .env.example .env            # TYPESAFE_API_KEY needed for CLI query/eval; se
 pytest tests/unit/                                   # hermetic suite — what CI runs
 pytest tests/unit/test_routing.py                    # single file
 pytest tests/unit/test_routing.py::test_name -v      # single test
-pytest tests/hermetic/                               # real local models, no keys: gate canary and reranker
+pytest tests/hermetic/                               # real local models, no keys: gate and Prompt Drift canaries, reranker
 pytest tests/integration/                            # needs real GROQ/TYPESAFE keys + downloads ONNX models
 
 # Lint, types, dependency audit
@@ -33,10 +33,11 @@ lattice-rag ingest path/to/doc.txt [--replace]      # --replace swaps an existin
 lattice-rag benchmark --iterations 5 --warmup 2 --sla-check   # retrieval only; --live for full pipeline
 lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure, lists what moved since the last measurement
 lattice-rag eval [--output run.json]                 # Live Tier; spends quota and needs keys for whatever the Eval Recording lacks, so preview with --plan; rerun to resume a stopped run; options and exit codes in --help
-lattice-rag measure-baseline samples.json --recording r.jsonl   # write a version 3 baseline from `eval --samples 2 --recording r.jsonl --output samples.json`; --add-kernel-class adds another CPU's prompt hashes
+lattice-rag measure-baseline samples.json --recording r.jsonl   # write a version 3 baseline and its Decision Ledger from `eval --samples 2 --recording r.jsonl --output samples.json`; --add-kernel-class adds another CPU's prompt hashes
 lattice-rag publish-recording --recording r.jsonl   # deliberate and public: attach the baseline's recording to a GitHub pre-release and name it in the baseline; needs GH_TOKEN or `gh auth login`
 lattice-rag fetch-recording                          # download and verify the committed baseline's published recording, no credentials
 lattice-rag compare-arms a.json b.json [--exclude-vetoed]   # is arm b better than arm a, per Slice and metric? Two `eval --output` reports; no calls or keys, needs a version 3 baseline
+lattice-rag drift                                    # Prompt Drift: which Gold Set queries this checkout affects, key-free; "unknown" until #83 commits a version 3 baseline
 python scripts/sample_provider_usage.py gemini:gemini-3.5-flash-lite --queries 4   # spends quota: checks the report's tokens against one provider's raw responses
 python scripts/fake_eval.py --recording <scratch>/r.jsonl [eval options]   # the real eval command with fake providers, offline, in seconds: use it to check a change to eval, its runner or the recording
 scripts/check_image.sh                               # build and boot the production image with Apple's `container`; there is no Docker on the dev Mac
