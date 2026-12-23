@@ -558,9 +558,12 @@ def test_an_added_class_keeps_its_own_decisions_behind_the_same_prompt(files):
     [
         (GOOD[0], "already covers Kernel Class arm"),
         (_on_avx2(GOOD[1]), "added from Sample 0"),
-        (_on_avx2(sample(0, *FIRST[:3])), "another Gold Set than the baseline"),
+        (_on_avx2(sample(0, *FIRST[:3])), "the Gold Set is not the one it was measured on"),
         (_on_avx2(sample(0, *FIRST, partial=True)), "Sample 0 is partial"),
-        (_on_avx2(sample(0, *FIRST, pinned_model=OTHER, answers_by_model={})), f"but {OTHER}"),
+        (
+            _on_avx2(sample(0, *FIRST, pinned_model=OTHER, answers_by_model={})),
+            f"and {OTHER} answered",
+        ),
     ],
 )
 def test_a_kernel_class_that_cannot_be_added_changes_nothing(files, report, why):

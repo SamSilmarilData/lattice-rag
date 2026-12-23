@@ -144,19 +144,31 @@ def test_an_incomplete_sample_outweighs_a_failed_gate(mocked_live_eval):
     assert CliRunner().invoke(cli.main, ["eval", "--samples", "2"]).exit_code == 3
 
 
+@pytest.mark.parametrize(
+    ("comparison", "why"),
+    [
+        (
+            BaselineComparison.UNKNOWN_KERNEL_CLASS,
+            "the baseline does not cover this CPU's Kernel Class",
+        ),
+        (BaselineComparison.OTHER_MODEL, "the baseline was measured with another model"),
+    ],
+)
 @pytest.mark.parametrize("options", [[], ["--no-fail-on-regression"]])
-def test_a_run_that_is_not_comparable_neither_passes_nor_fails(mocked_live_eval, options):
+def test_a_run_that_is_not_comparable_neither_passes_nor_fails(
+    mocked_live_eval, options, comparison, why
+):
     mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
         _report(),
         passed_gate=None,
         regression_delta=None,
-        comparison=BaselineComparison.UNKNOWN_KERNEL_CLASS,
+        comparison=comparison,
     )
 
     result = CliRunner().invoke(cli.main, ["eval", *options])
 
     assert result.exit_code == 3, result.output
-    assert "the baseline does not cover this CPU's Kernel Class" in result.output
+    assert why in result.output
     assert "GATE NOT DECIDED" in result.output
     assert "PASSED" not in result.output
     assert "GATE FAILED" not in result.output

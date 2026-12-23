@@ -181,6 +181,14 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     route_accuracy_samples: list[float] = []  # advisory: never part of the tolerance
     route_accuracy: float | None = None
 
+    def measured_label(self) -> str:
+        """The model it was measured with, as reports name it (``provider:model``).
+
+        Raises:
+            BaselineError: ``pinned_model`` is malformed.
+        """
+        return _model_label(self.pinned_model)
+
     def prompts(self, kernel_class: str) -> dict[str, str]:
         """The generation request key of each query a model answered in Sample 0 on
         ``kernel_class``."""
@@ -191,6 +199,13 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
         """Each query's scores per metric and Sample, as they are on ``kernel_class``."""
         sent = self.requests[kernel_class]
         return {q: sent[q].scores or measured for q, measured in self.queries.items() if q in sent}
+
+
+def _model_label(spec: str) -> str:
+    try:
+        return parse_model_spec(spec).label
+    except ValueError as e:
+        raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
 
 
 class Baseline(msgspec.Struct, frozen=True):
@@ -218,12 +233,7 @@ class Baseline(msgspec.Struct, frozen=True):
         Raises:
             BaselineError: ``pinned_model`` is malformed.
         """
-        if self.pinned_model is None:
-            return None
-        try:
-            return parse_model_spec(self.pinned_model).label
-        except ValueError as e:
-            raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
+        return None if self.pinned_model is None else _model_label(self.pinned_model)
 
 
 def load_baseline(path: str | Path) -> Baseline:
@@ -297,13 +307,17 @@ def comparability(
     """Whether the baseline's scores say anything about ``results``.
 
     ``gold_set`` is the content hash of the Gold Set the run used. A version 2 baseline records
-    neither that nor a Kernel Class, so only its model is checked.
+    neither that nor a Kernel Class, so only its model is checked. A version 3 baseline whose
+    ``pinned_model`` was edited since it was measured covers no run: its scores are still the old
+    model's.
     """
+    sampled = baseline.sampled
+    if sampled is not None and baseline.pinned_model != sampled.pinned_model:
+        return BaselineComparison.OTHER_MODEL
     pinned = baseline.pinned_label()
     answered = {answered_by(r.provider, r.model) for r in results if r.error not in NOT_ANSWERS}
     if pinned is not None and answered - {pinned, None}:
         return BaselineComparison.OTHER_MODEL
-    sampled = baseline.sampled
     if sampled is not None and gold_set != sampled.gold_set_sha256:
         return BaselineComparison.OTHER_GOLD_SET
     if sampled is not None and kernel_class not in sampled.requests:

@@ -256,7 +256,7 @@ const INITIAL_EVAL_DATA: EvalQueryResult[] = [
 ];
 
 const NOT_COMPARABLE: Record<Exclude<BaselineComparison, 'valid'>, string> = {
-  other_model: "answers came from another model than the baseline's",
+  other_model: 'the baseline was measured with another model (or thinking setting)',
   unknown_kernel_class: "the baseline does not cover the server CPU's Kernel Class",
   other_gold_set: 'the baseline was measured on another Gold Set',
 };

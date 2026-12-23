@@ -8,6 +8,7 @@ test_per_query_gate.py.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -177,6 +178,21 @@ async def test_a_change_that_reached_the_model_alike_replaces_only_the_decisions
         assert (sent["decisions"] == was["decisions"]) is (q == "hi")
 
 
+async def test_the_date_and_route_accuracy_are_those_of_the_accepted_run(work):
+    work.edit(lambda d: d.update(updated_at="2026-12-01T00:00:00Z"))
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    for report, accuracy in zip(reports, (0.5, 0.75), strict=True):
+        report.route_accuracy = accuracy
+    start = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    assert work.accept(reports).exit_code == 0
+
+    after = work.data()
+    assert after["updated_at"] >= start
+    assert after["sampled"]["route_accuracy_samples"] == [0.5, 0.75]
+    assert after["sampled"]["route_accuracy"] == 0.625
+
+
 async def test_the_updated_baseline_is_ready_to_publish(work):
     """Its recording holds the kept entries and the new ones."""
     work.edit(lambda d: d["sampled"]["recording"].update(published=PUBLISHED))
@@ -334,6 +350,21 @@ async def test_another_thinking_setting_needs_a_full_re_measure(work):
     assert REMEASURE in work.refused(reports)
 
 
+async def test_a_class_of_another_pinned_model_or_route_set_is_not_added(work, monkeypatch):
+    _cpu(monkeypatch, "avx2")
+    same = await work.gate("same")
+    work.edit(lambda d: d.update(pinned_model="groq:another"))
+    other = await work.gate("new", model="another")
+
+    with pytest.raises(AssertionError, match=REMEASURE):
+        await work.add_class(other)
+    work.edit(lambda d: d.update(pinned_model=LABEL))
+    with monkeypatch.context() as patch, pytest.raises(AssertionError, match=REMEASURE):
+        patch.setattr(measurement, "ROUTES", ("hybrid", "chitchat"))
+        await work.add_class(same)
+    assert list(work.data()["sampled"]["requests"]) == ["arm"]
+
+
 async def test_a_run_of_another_model_needs_a_full_re_measure(work):
     reports = await work.gate_samples(2, "new", model="another")
 
@@ -382,6 +413,31 @@ async def test_scores_that_moved_without_a_new_request_need_a_full_re_measure(wo
     assert "q3" in why
 
 
+LUCKY: Any = {q: {0: 1.0, 1: 1.0} for q in ("q1", "q2", "q3", "q4")}
+
+
+@pytest.mark.parametrize("chunks", [CHUNKS, REWORDED])
+async def test_a_run_on_a_fresh_recording_is_refused(work, chunks):
+    """It draws every answer again, so the baseline could be redrawn until it is lucky."""
+    work.path = work.folder / "fresh.jsonl"
+    reports = await work.gate_samples(2, "luck", LUCKY, chunks=chunks)
+
+    assert "does not start with the baseline's (recording.jsonl)" in work.refused(reports)
+
+
+async def test_a_run_on_another_file_is_saved_by_appending_it_to_a_copy(work):
+    """Its answers for the affected query are used; the others' come from the baseline's."""
+    known = work.path.read_bytes()
+    work.path = work.folder / "fresh.jsonl"
+    await work.gate_samples(2, "elsewhere", LUCKY, chunks=REWORDED)
+    work.path.write_bytes(known + work.path.read_bytes())
+
+    reports = await work.gate_samples(2, "again", chunks=REWORDED, may_call=frozenset())
+
+    assert "Accepted 1 of 5 queries: q2" in work.accept(reports).output
+    assert work.data()["sampled"]["queries"]["q2"] == dict.fromkeys(METRICS, [1.0, 1.0])
+
+
 async def test_a_recording_with_other_decisions_for_a_kept_query_is_refused(work):
     """The baseline and its ledger would no longer describe the recording they name."""
     reports = await work.gate_samples(2, "new", chunks=REWORDED)
@@ -389,7 +445,7 @@ async def test_a_recording_with_other_decisions_for_a_kept_query_is_refused(work
     kept = next(r for r in reports[0].results if r.query_id == "q3").decision_keys[1]
     work.path.write_text("".join(x.replace("0.9", "0.8") if kept in x else x for x in lines))
 
-    assert "q3" in work.refused(reports)
+    assert "does not start with the baseline's" in work.refused(reports)
 
 
 async def test_a_run_without_its_recording_is_refused(work):

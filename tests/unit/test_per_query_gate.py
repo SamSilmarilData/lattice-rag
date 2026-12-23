@@ -461,6 +461,33 @@ async def test_another_gold_set_is_not_comparable(measured):
     assert (report.redraws, report.redraws_pending) == ([], [])
 
 
+async def test_a_run_of_a_newly_pinned_model_is_not_comparable_and_can_be_measured(measured):
+    """Someone edits ``pinned_model``: the scores in the file are still the old model's. q2
+    falls below the floor, which would redraw it in a comparable run."""
+    measured.edit(lambda d: d.update(pinned_model="groq:another"))
+
+    reports = await measured.gate_samples(2, "new", {"q2": {0: 0.1}}, model="another")
+
+    assert [(r.comparison, r.passed_gate) for r in reports] == [("other_model", None)] * 2
+    assert [r.redraws for r in reports] == [[], []]
+    assert [r.changed for r in reports[0].results] == [None] * 5
+    measured._write(reports)
+    sampled = load_baseline(measured.files[1]).sampled
+    assert sampled is not None
+    assert sampled.pinned_model == "groq:another"
+    replayed = await measured.gate("later", model="another", may_call=frozenset())
+    assert replayed.passed_gate is True
+
+
+async def test_another_thinking_setting_is_not_comparable_either(measured):
+    """A report's model label does not show it."""
+    measured.edit(lambda d: d["sampled"].update(pinned_model=f"{LABEL}@minimal"))
+
+    report = await measured.gate(may_call=frozenset())
+
+    assert (report.comparison, report.passed_gate) == ("other_model", None)
+
+
 async def test_an_eval_job_answered_by_another_model_is_not_comparable(measured):
     """Eval Jobs use the production Model Pool, with no pinned model and no recording."""
     run = scored_run(measured.path, "job", {"q2": {0: 0.1}}, model="other")

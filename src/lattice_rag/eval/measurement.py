@@ -146,21 +146,15 @@ def add_kernel_class(
     if not reports or reports[0].sample != 0:
         raise BaselineError("A Kernel Class is added from Sample 0, which this report lacks.")
     report = reports[0]
+    _refuse_another_basis(baseline, sampled, [report], report.gold_set_sha256)
     _refuse_unless_whole(report)
     _pinned_label(baseline, [report])
     kernel = _kernel_class([report])
     if kernel in sampled.requests:
         raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
-    if report.gold_set_sha256 != sampled.gold_set_sha256:
-        raise BaselineError("This run used another Gold Set than the baseline.")
     recording = _recording_behind(recording_path, [report])
     requests = _added_requests(report, next(iter(sampled.requests.values())))
-    if not _continues(recording_path, sampled.recording.sha256):
-        how = "" if sampled.recording.published is None else " (`lattice-rag fetch-recording`)"
-        raise BaselineError(
-            f"The Eval Recording {recording_path} does not start with the baseline's "
-            f"({sampled.recording.file}). Make the run on a copy of that file{how}."
-        )
+    _refuse_unless_continued(recording_path, sampled.recording)
     ledger = DecisionLedger.load(ledger_beside(path)) | _decisions(requests, recording_path)
     data = json.loads(path.read_text(encoding="utf-8"))
     data["version"] = next_version(baseline)
@@ -189,9 +183,9 @@ def accept_change(
     """Replace the results of the queries that ``reports`` sent something new for.
 
     ``reports`` are what :func:`measure_baseline` takes: two complete Samples of all of
-    ``gold_set``. Made on a copy of the baseline's recording, they replay every other query, whose
-    entries stay as they are. A query is affected when a generation request, a judge request, or
-    a Route or Noul decision of either Sample differs from the recorded one.
+    ``gold_set``, made on a copy of the baseline's recording. So they replay every other query,
+    whose entries stay as they are. A query is affected when a generation request, a judge
+    request, or a Route or Noul decision of either Sample differs from the recorded one.
 
     The means and Route Accuracy follow from the new results. The noise and the tolerance stay
     those of the last full measure, so an accepted change does not loosen the gate it is judged
@@ -199,7 +193,8 @@ def accept_change(
     any more. The replaced decisions stay in the Decision Ledger until :func:`prune_ledger`.
 
     Raises:
-        BaselineError: The run is not such a run or changed nothing, the model, Gold Set or Route
+        BaselineError: The run is not such a run (or its recording not such a copy), or changed
+            nothing, the model, Gold Set or Route
             set is not the measured one, or the gate fails and there is no ``reason``. The files
             are left as they were.
     """
@@ -207,7 +202,7 @@ def accept_change(
     sampled = baseline.sampled
     if sampled is None:
         raise BaselineError(f"{path} is no version 3 baseline: measure one first.")
-    _refuse_another_basis(baseline, sampled, reports, gold_set)
+    _refuse_another_basis(baseline, sampled, reports, gold_set_sha256(gold_set))
     _, kernel, judged = _whole_samples(baseline, reports, gold_set)
     measured_class = next(iter(sampled.requests))
     if kernel != measured_class:
@@ -219,6 +214,7 @@ def accept_change(
     if set(scores) != set(sampled.queries):
         raise BaselineError("This run does not cover the baseline's queries.")
     recording = _recording_behind(recording_path, reports)
+    _refuse_unless_continued(recording_path, sampled.recording)
     requests = _requests(reports)
     recorded = sampled.requests[kernel]
     affected = [q for q in sampled.queries if requests[q] != recorded[q]]
@@ -227,14 +223,7 @@ def accept_change(
             "Every query sent what the baseline recorded, so there is nothing to accept."
         )
     _refuse_moved(sampled, scores, requests, recorded)
-    kept = {q: requests[q] for q in sampled.queries if q not in affected}
-    used = load_ledger_of(path, baseline)
-    decided = _decisions(kept, recording_path).entries()
-    if other := sorted({e.query_id for e in decided if used.lookup(e.key) != e}):
-        raise BaselineError(
-            f"This Eval Recording holds other Route or Noul decisions for {', '.join(other)} than "
-            "the baseline's: make the run on a copy of the baseline's recording."
-        )
+    load_ledger_of(path, baseline)  # refuses one that is not this baseline's
     failures = _gate_failures(baseline, reports, gold_set, kernel)
     reason = (reason or "").strip()
     if failures and not reason:
@@ -299,10 +288,10 @@ def _refuse_another_basis(
     baseline: Baseline,
     sampled: SampledMeasurement,
     reports: Sequence[EvalRunResponse],
-    gold_set: GoldSet,
+    gold_set: str | None,
 ) -> None:
-    """Refuse a change after which no recorded result stands (ADR-0007): the kept ones would be
-    of another model, Gold Set or Route set than the new ones."""
+    """Refuse a run beside which no recorded result stands (ADR-0007): the kept ones would be of
+    another model, Gold Set or Route set. ``gold_set`` is the run's, by its content hash."""
     changed = []
     if baseline.pinned_model != sampled.pinned_model:
         changed.append(
@@ -312,13 +301,13 @@ def _refuse_another_basis(
     ran = {r.pinned_model for r in reports if r.arm is None or not r.arm.model_named}
     if other := sorted(m or "the Model Pool" for m in ran - {baseline.pinned_label()}):
         changed.append(f"it pins {baseline.pinned_label()}, and {', '.join(other)} answered")
-    if gold_set_sha256(gold_set) != sampled.gold_set_sha256:
+    if gold_set != sampled.gold_set_sha256:
         changed.append("the Gold Set is not the one it was measured on")
     if set(ROUTES) != set(sampled.routes):
         changed.append(f"the Routes were {', '.join(sampled.routes)} and are {', '.join(ROUTES)}")
     if changed:
         raise BaselineError(
-            f"This cannot be accepted into the baseline: {'; '.join(changed)}. A full re-measure "
+            f"This run cannot go into the baseline: {'; '.join(changed)}. A full re-measure "
             "is needed: `lattice-rag eval --samples 2`, then `lattice-rag measure-baseline`."
         )
 
@@ -340,8 +329,8 @@ def _refuse_moved(
     if moved:
         raise BaselineError(
             f"{', '.join(moved)} sent what the baseline recorded and scored differently: the "
-            "scoring of recorded judgments changed, or this is another recording. A full "
-            "re-measure is needed; it replays what is recorded."
+            "scoring of recorded judgments has changed. A full re-measure is needed; it replays "
+            "what is recorded."
         )
 
 
@@ -632,6 +621,17 @@ def _continues(path: Path, sha256: str) -> bool:
             if digest.hexdigest() == sha256:
                 return True
     return False
+
+
+def _refuse_unless_continued(path: Path, measured: RecordingRef) -> None:
+    """Refuse a recording that is not the baseline's with entries only added. In any other, the
+    queries nothing changed for could have been answered again."""
+    if not _continues(path, measured.sha256):
+        how = "" if measured.published is None else " (`lattice-rag fetch-recording`)"
+        raise BaselineError(
+            f"The Eval Recording {path} does not start with the baseline's ({measured.file}). "
+            f"Make the run on a copy of that file{how}."
+        )
 
 
 def _recording_behind(path: Path, reports: Sequence[EvalRunResponse]) -> RecordingRef:
