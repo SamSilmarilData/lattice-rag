@@ -6,6 +6,7 @@ from typing import Any
 
 import click
 
+from lattice_rag.compare_command import compare_arms_command
 from lattice_rag.drift_command import run_drift
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, run_eval
 from lattice_rag.harness import build_harness, close_harness
@@ -412,6 +413,7 @@ def benchmark(
 
 main.add_command(run_eval)
 main.add_command(run_drift)
+main.add_command(compare_arms_command)
 
 
 @main.command(name="measure-baseline")

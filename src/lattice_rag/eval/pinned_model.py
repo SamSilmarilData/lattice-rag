@@ -81,6 +81,8 @@ class QueryWatch:
     replayed: bool | None = None
     # The key of the request that answer belongs to
     generation_key: str | None = None
+    # That request's prompt, hashed without the model it went to
+    prompt_key: str | None = None
     # The key of the request that judged it
     judgment_key: str | None = None
     # The keys of the Route and Noul decisions its prompt was built from, each once
@@ -112,17 +114,26 @@ def pinned_eval_model(baseline: Baseline, env: Mapping[str, str]) -> ModelSpec:
     pinned default-pool member without its own ``@thinking`` gets the thinking setting
     production sends it (GEMINI_THINKING included), so eval and production ask alike.
     """
-    defaults = default_llm_pool(env)
     if baseline.pinned_model is None:
-        return defaults[0]
+        return default_llm_pool(env)[0]
     try:
-        spec = parse_model_spec(baseline.pinned_model)
+        return named_eval_model(baseline.pinned_model, env)
     except ValueError as e:
         raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
+
+
+def named_eval_model(raw: str, env: Mapping[str, str]) -> ModelSpec:
+    """The model ``raw`` names as an LLM_POOL member, with production's thinking setting unless
+    it states one.
+
+    Raises:
+        ValueError: ``raw`` is not one ``provider:model[@thinking]`` member.
+    """
+    spec = parse_model_spec(raw)
     # Only Gemini members take ``@thinking``, and Gemini model names hold no "@"
-    if spec.provider is GenerationProvider.GEMINI and "@" in baseline.pinned_model:
+    if spec.provider is GenerationProvider.GEMINI and "@" in raw:
         return spec
-    return next((d for d in defaults if d.label == spec.label), spec)
+    return next((d for d in default_llm_pool(env) if d.label == spec.label), spec)
 
 
 def _is_rate_limit(error: BaseException) -> bool:

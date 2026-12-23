@@ -191,22 +191,22 @@ def test_forcing_graph_context_on_leaves_no_query_unchanged(files):
     assert affected(result) == dict.fromkeys(GENERATED, "changed")
 
 
-class PulsarEntities(_NoEntities):
-    """Finds one relation, in the Chunks about pulsars."""
+class OneRelation(_NoEntities):
+    """Finds the same relation in every Chunk."""
 
     def extract_entities_batch(self, texts: list[str]) -> list[list[EntityData]]:
         found = [EntityData("Pulsar", "Object"), EntityData("Neutron star", "Object")]
-        return [found if "Pulsars are" in text else [] for text in texts]
+        return [found for _ in texts]
 
     def extract_triples(self, text: str, entities: list[EntityData]) -> list[RelationData]:
-        return [RelationData("Pulsar", "Neutron star", "IS_A")] if entities else []
+        return [RelationData("Pulsar", "Neutron star", "IS_A")]
 
 
-def test_relational_graph_context_changes_the_queries_that_get_relations(files):
+def test_relational_graph_context_changes_only_prompts_that_get_relations(files):
     """The command seeds entities, as the measured run did."""
-    result = drift(files, "--graph-context", "relational", extractor=PulsarEntities)
+    result = drift(files, "--graph-context", "relational", extractor=OneRelation)
 
-    assert affected(result)["q_pulsar"] == "changed"
+    assert affected(result) == dict.fromkeys(GENERATED, "changed")
     assert affected(drift(files, "--graph-context", "relational")) == {}
 
 
