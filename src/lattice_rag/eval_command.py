@@ -294,7 +294,9 @@ def run_eval(
     # the model an Experiment Arm names
     try:
         baseline_model = pinned_eval_model(load_baseline(baseline), os.environ)
-        pinned = named_eval_model(named_model, os.environ) if named_model else baseline_model
+        pinned = (
+            baseline_model if named_model is None else named_eval_model(named_model, os.environ)
+        )
         other_arm = read_reports(Path(differs_from)) if differs_from else []
     except (BaselineError, FileNotFoundError) as e:
         raise click.UsageError(str(e)) from e
@@ -349,7 +351,7 @@ def run_eval(
     budget = TokenBudget(token_cap, estimator)
 
     click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
-    if named_model:
+    if named_model is not None:
         click.echo(
             f"Model of this arm: {pinned.label} (the baseline pins {baseline_model.label})\n"
         )

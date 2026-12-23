@@ -38,6 +38,7 @@ from lattice_rag.eval.arms import (
     comparison_lines,
     differing_queries,
     experiment_arm,
+    verdict_of,
 )
 from lattice_rag.eval.gate import Baseline, load_baseline
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
@@ -139,8 +140,9 @@ def arm(score: float, asked: str, *, samples: int = 1, **fields: Any) -> list[Ev
     ]
 
 
-def only_row(comparison: ArmComparison) -> ArmRow:
-    [row] = comparison.rows
+def only_row(comparison: ArmComparison) -> Any:
+    """The one row with scores: the hand-built arms are judged on faithfulness alone."""
+    [row] = [r for r in comparison.rows if r.difference is not None]
     return row
 
 
@@ -172,6 +174,38 @@ def test_the_verdict_on_a_slice_of_ten_queries(second, tolerance, mean, verdict)
     assert (row.slice, row.metric) == ("long_context", "faithfulness")
     assert msgspec.structs.astuple(row.difference) == (mean, 0.0224, 10, 10)
     assert row.verdict == verdict
+
+
+@pytest.mark.parametrize(
+    ("mean", "error", "tolerance", "verdict"),
+    [
+        # "Exceeds" is more than: a difference of exactly the tolerance, or exactly 2 x SE
+        (0.06, 0.01, 0.06, "inconclusive"),
+        (0.04, 0.02, 0.01, "inconclusive"),
+        # A range that ends exactly at the tolerance is inside it
+        (0.01, 0.02, 0.05, "no meaningful difference"),
+        (-0.01, 0.01, 0.03, "no meaningful difference"),
+    ],
+)
+def test_the_verdict_exactly_on_a_boundary(mean, error, tolerance, verdict):
+    assert verdict_of(MetricDifference(mean, error, 10, 10), tolerance) == verdict
+
+
+def test_a_query_that_differs_in_any_shared_sample_is_changed():
+    """q0's requests differ in Sample 0 only: (0.8 + 0.8) / 2 - (0.6 + 0.8) / 2 = 0.1, over ten
+    queries 0.01."""
+    first, second = arm(0.8, "off", samples=2), arm(0.8, "off", samples=2)
+    first[0].results[0] = result("q0", 0.6, "other")
+
+    row = only_row(compare_arms(first, second, baseline(), GOLD))
+
+    assert (row.difference.mean, row.difference.changed) == (0.01, 1)
+
+
+def test_a_judgment_without_a_recorded_request_cannot_show_that_it_is_unchanged():
+    keys = {"generation_key": None, "judgment_key": None}
+    first, second = ([report([result(q, s, "x", **keys) for q in TEN])] for s in (0.8, 0.86))
+    assert only_row(compare_arms(first, second, baseline(), GOLD)).difference.changed == 10
 
 
 def test_a_second_sample_can_settle_an_inconclusive_difference():
@@ -234,7 +268,9 @@ def test_every_slice_and_judged_metric_gets_its_own_row():
     compared = compare_arms(side("off", 0.4), side("on", 0.6), baseline(gold=gold), gold)
 
     assert [
-        (r.slice, r.metric, r.difference.mean, r.difference.queries) for r in compared.rows
+        (r.slice, r.metric, r.difference.mean, r.difference.queries)
+        for r in compared.rows
+        if r.difference
     ] == [
         ("factoid", "faithfulness", 0.2, 2),
         ("factoid", "answer_relevance", 0.0, 2),
@@ -281,7 +317,9 @@ def test_excluding_vetoes_keeps_the_querys_other_samples_and_metrics():
 
     compared = compare_arms(first, second, baseline(), GOLD, exclude_vetoed=True)
 
-    assert [(r.metric, r.difference.mean, r.difference.queries) for r in compared.rows] == [
+    assert [
+        (r.metric, r.difference.mean, r.difference.queries) for r in compared.rows if r.difference
+    ] == [
         ("faithfulness", 0.0, 10),
         ("answer_relevance", 0.0, 10),
     ]
@@ -315,10 +353,74 @@ def test_two_unknown_kernel_classes_are_not_the_same_one():
         compare_arms(first, second, baseline(), GOLD)
 
 
-def test_arms_over_different_queries_are_refused():
-    short = [report([result(q, 0.8, "on") for q in TEN[:9]])]
+@pytest.mark.parametrize("swap", [False, True])
+def test_arms_over_different_queries_are_refused(swap):
+    arms = [arm(0.8, "off"), [report([result(q, 0.8, "on") for q in TEN[:9]])]]
+    first, second = arms[::-1] if swap else arms
     with pytest.raises(ArmsNotComparableError, match="Only one has q9"):
-        compare_arms(arm(0.8, "off"), short, baseline(), GOLD)
+        compare_arms(first, second, baseline(), GOLD)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"arm": ExperimentArm(OTHER, settings=OFF)},
+        {"arm": ExperimentArm(PINNED, settings=ON)},
+        {"kernel_class": "avx2"},
+        {"gold_set_sha256": "other"},
+    ],
+)
+def test_an_arm_whose_samples_come_from_different_runs_is_refused(fields):
+    first, second = arm(0.8, "off", samples=2), arm(0.8, "on", samples=2)
+    second[1] = msgspec.structs.replace(second[1], **fields)
+    with pytest.raises(ArmsNotComparableError, match="Sample 1 of an arm ran with another"):
+        compare_arms(first, second, baseline(), GOLD)
+
+
+def test_an_arm_with_another_models_answers_is_refused():
+    second = arm(0.8, "on", answers_by_model={PINNED: 9, OTHER: 1})
+    with pytest.raises(ArmsNotComparableError, match=f"holds answers from {OTHER}"):
+        compare_arms(arm(0.8, "off"), second, baseline(), GOLD)
+
+
+def test_arms_scored_by_different_judges_are_refused():
+    """Their requests can be the same, so the scores would count as unchanged."""
+    first, second = (
+        arm(s, "off", settings={**OFF, "judge questions": j}) for s, j in ((0.9, "a"), (0.0, "b"))
+    )
+    with pytest.raises(ArmsNotComparableError, match="different judges"):
+        compare_arms(first, second, baseline(), GOLD)
+
+
+def test_a_slice_that_failed_in_one_arm_is_reported_as_not_compared():
+    failed = {"faithfulness": None, "error": EvalQueryError.NO_ANSWER_TEXT}
+    second = [report([result(q, 0, "on", **failed) for q in TEN])]
+
+    compared = compare_arms(arm(0.8, "off"), second, baseline(), GOLD)
+
+    assert [(r.metric, r.difference, r.left_out) for r in compared.rows][0] == (
+        "faithfulness", None, 10,
+    )  # fmt: skip
+    text = "\n".join(comparison_lines(compared, ("a", "b")))
+    assert "faithfulness        not compared: no query has a score in both" in text
+
+
+def test_a_verdict_says_how_many_queries_are_not_in_it():
+    second = arm(0.9, "on")
+    for r in second[0].results[:8]:
+        r.faithfulness, r.error = None, EvalQueryError.NO_ANSWER_TEXT
+
+    compared = compare_arms(arm(0.8, "off"), second, baseline(noise=0.01), GOLD)
+
+    assert only_row(compared).difference.queries == 2
+    text = "\n".join(comparison_lines(compared, ("a", "b")))
+    assert "better (8 of 10 queries not in it)" in text
+
+
+def test_an_unfinished_arm_cannot_decide_which_queries_get_a_further_sample():
+    [own], [other] = arm(0.8, "off"), arm(0.8, "on", completion=EvalCompletion.TOKEN_CAP)
+    with pytest.raises(ArmsNotComparableError, match="incomplete"):
+        differing_queries(own, other)
 
 
 def test_the_given_gold_set_and_the_baselines_must_be_the_arms_own():
@@ -369,6 +471,21 @@ def test_two_models_that_were_not_asked_the_same_are_refused(change):
     second.results[4] = msgspec.structs.replace(second.results[4], **change)
     with pytest.raises(ArmsNotComparableError, match=r"for q4\. .*same --recording"):
         compare_arms(arm(0.8, "off"), [second], baseline(), GOLD)
+
+
+def test_two_models_must_be_asked_the_same_in_every_shared_sample():
+    first, second = arm(0.8, "off", samples=2), arm(0.8, "on", samples=2, model=OTHER)
+    second[1].results[4].prompt_key = "p"
+    with pytest.raises(ArmsNotComparableError, match=r"for q4 \(sample 1\)"):
+        compare_arms(first, second, baseline(), GOLD)
+
+
+def test_a_query_that_failed_in_one_of_two_models_does_not_refuse_the_comparison():
+    first, second = arm(0.8, "off"), arm(0.8, "on", model=OTHER)
+    second[0].results[4] = result(
+        "q4", 0, "on", faithfulness=None, prompt_key=None, error=EvalQueryError.NO_ANSWER_TEXT
+    )
+    assert only_row(compare_arms(first, second, baseline(), GOLD)).difference.queries == 9
 
 
 def test_a_models_own_thinking_setting_is_part_of_the_model():
@@ -710,6 +827,7 @@ def test_equal_arms_say_that_no_further_sample_was_drawn(offline):
     ("args", "message"),
     [
         (["--model", "nonsense"], "--model"),
+        (["--model", ""], "--model"),
         (["--model", "groq:a,groq:b"], "exactly one"),
         (["--differs-from", "base.json"], "add --samples 2"),
         (["--differs-from", "ds.json", "--samples", "2"], "not an `eval --output` report"),

@@ -23,7 +23,7 @@ from lattice_rag.api.dtos import (
 )
 from lattice_rag.config import AppConfig, ModelSpec
 from lattice_rag.eval.comparison import mean_difference
-from lattice_rag.eval.gate import METRICS, Baseline, judged_scores
+from lattice_rag.eval.gate import METRICS, Baseline, judged_scores, metrics_for_slice
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
 from lattice_rag.eval.triage_gate import judge_fingerprint
 
@@ -64,8 +64,11 @@ class ArmRow:
 
     slice: str
     metric: str
-    difference: MetricDifference
-    verdict: ArmVerdict
+    # Both None when no query of the Slice has a score in both arms
+    difference: MetricDifference | None
+    verdict: ArmVerdict | None
+    # The Slice's queries without a score in both arms (failed, or a veto left out)
+    left_out: int = 0
 
 
 @dataclass(frozen=True)
@@ -140,8 +143,8 @@ def refuse_unless_alike(
     ``gold_set`` is the content hash of the Gold Set the run uses.
 
     Raises:
-        ArmsNotComparableError: Another Gold Set or Kernel Class, or another model and one more
-            setting.
+        ArmsNotComparableError: Another Gold Set, Kernel Class or judge, or another model and one
+            more setting.
     """
     if arm is None or other.arm is None:
         raise ArmsNotComparableError(
@@ -154,6 +157,11 @@ def refuse_unless_alike(
         raise ArmsNotComparableError(
             "The arms ran on different Kernel Classes, which rank Chunks differently: "
             f"{kernel_class or 'unknown'} and {other.kernel_class or 'unknown'}."
+        )
+    if arm.settings.get(JUDGE) != other.arm.settings.get(JUDGE):
+        raise ArmsNotComparableError(
+            "The arms were scored by different judges: the judge's questions or its veto threshold "
+            "changed between them. Make both reports again with the same code."
         )
     if arm.model != other.arm.model and (extra := setting_differences(arm, other.arm)):
         raise ArmsNotComparableError(
@@ -226,6 +234,8 @@ def compare_arms(
             before, after = scores[metric]
             found = mean_difference(queries, before, after, changed, sampled.noise.get(metric, 0.0))
             if found is None:
+                if metric in metrics_for_slice(name):
+                    rows.append(ArmRow(name, metric, None, None, len(queries)))
                 continue
             if metric not in sampled.noise:
                 raise ArmsNotComparableError(f"The baseline has no noise figure for {metric}.")
@@ -233,7 +243,8 @@ def compare_arms(
             shown = msgspec.structs.replace(
                 found, mean=round(found.mean, 4), standard_error=round(found.standard_error, 4)
             )
-            rows.append(ArmRow(name, metric, shown, verdict_of(shown, tolerance)))
+            left_out = len(queries) - shown.queries
+            rows.append(ArmRow(name, metric, shown, verdict_of(shown, tolerance), left_out))
     assert first[0].arm is not None and second[0].arm is not None, "checked above"
     return ArmComparison(
         arms=(first[0].arm, second[0].arm),
@@ -255,7 +266,22 @@ def _refuse_unless_finished(reports: Sequence[EvalRunResponse]) -> None:
             "An arm needs its Samples in order from Sample 0, and a report holds "
             f"{', '.join(map(str, drawn)) or 'none'}."
         )
+    first = reports[0]
     for report in reports:
+        if (report.arm, report.kernel_class, report.gold_set_sha256) != (
+            first.arm,
+            first.kernel_class,
+            first.gold_set_sha256,
+        ):
+            raise ArmsNotComparableError(
+                f"Sample {report.sample} of an arm ran with another model, setting, Kernel Class or "
+                "Gold Set than its Sample 0. An arm is one `lattice-rag eval` run."
+            )
+        if report.arm and (others := set(report.answers_by_model) - {report.arm.model}):
+            raise ArmsNotComparableError(
+                f"Sample {report.sample} of an arm of {report.arm.model} holds answers from "
+                f"{', '.join(sorted(others))}. Every answer must come from the arm's model."
+            )
         if report.completion is not EvalCompletion.COMPLETE:
             raise ArmsNotComparableError(
                 f"Sample {report.sample} of an arm is incomplete ({report.completion}). Run the "
@@ -408,9 +434,15 @@ def comparison_lines(comparison: ArmComparison, names: tuple[str, str]) -> list[
     ]
     for row in comparison.rows:
         d = row.difference
+        if d is None:
+            lines.append(
+                f"{row.slice:<14} {row.metric:<19} not compared: no query has a score in both"
+            )
+            continue
+        left_out = f" ({row.left_out} of {row.left_out + d.queries} queries not in it)"
         lines.append(
             f"{row.slice:<14} {row.metric:<19} {d.mean:>+10.4f} {d.standard_error:>10.4f} "
-            f"{d.queries:>8} {d.changed:>8}  {row.verdict}"
+            f"{d.queries:>8} {d.changed:>8}  {row.verdict}{left_out if row.left_out else ''}"
         )
     if comparison.inconclusive:
         a, b = comparison.samples
