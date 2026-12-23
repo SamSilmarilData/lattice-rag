@@ -469,10 +469,11 @@ def measure_baseline(
     sampled = measured.sampled
     assert sampled is not None, "both write a version 3 baseline"
     if add_class:
-        added = sampled.prompts[kernel]
+        added = sampled.prompts(kernel)
         click.echo(f"Kernel Class {kernel} added to {baseline}: {len(added)} prompts")
-        for other, prompts in sampled.prompts.items():
+        for other in sampled.requests:
             if other != kernel:
+                prompts = sampled.prompts(other)
                 differ = [q for q in added if added[q] != prompts.get(q)]
                 click.echo(f"  {len(differ)} differ from {other}: {', '.join(differ) or '-'}")
         return

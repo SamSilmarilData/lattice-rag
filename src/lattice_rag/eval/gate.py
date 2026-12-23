@@ -22,7 +22,7 @@ every threshold the gate applies, so the gate's rules are visible in one place:
      "recording": {"file": str, "sha256": str},
      "gold_set_version": str, "gold_set_sha256": str,
      "queries": {id: {metric: [float, float]}},      # one score per Sample
-     "prompts": {kernel_class: {id: str}},           # Sample 0's generation request keys
+     "requests": {kernel_class: {id: {...}}},        # see QueryRequests
      "noise": {metric: float}, "tolerance_rule": str,
      "route_accuracy_samples": [float, ...], "route_accuracy": float | null}}
 ```
@@ -116,6 +116,20 @@ class RecordingRef(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     sha256: str
 
 
+class QueryRequests(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
+    """What one Kernel Class's Samples sent for one query, by Eval Recording key: a later run
+    that sent the same did not change the query."""
+
+    # The generation request of each Sample, in order; empty when no model answers (chitchat)
+    generation: list[str] = []
+    # The judge's request of each Sample. It holds the context, the answer, the reference
+    # answer and the questions
+    judgments: list[str] = []
+    # Metric -> this class's own score in each Sample. Only for a class added later, and only
+    # where it sent something else than the measured class; ``None``: the measured scores hold
+    scores: dict[str, list[float]] | None = None
+
+
 class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """What a version 3 baseline was measured from: two Samples of one Live Tier run."""
 
@@ -124,14 +138,23 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     gold_set_sha256: str
     # Gold Set id -> metric -> its score in each Sample, in order: as many scores as Samples
     queries: dict[str, dict[str, list[float]]]
-    # Kernel Class -> Gold Set id -> Sample 0's generation request, by its Eval Recording key.
-    # Queries no model answers (chitchat) have none
-    prompts: dict[str, dict[str, str]]
+    # Kernel Class -> Gold Set id -> what was sent for it. The first class is the measured one
+    requests: dict[str, dict[str, QueryRequests]]
     # Metric -> standard deviation of one query's score between Samples
     noise: dict[str, float]
     tolerance_rule: str
     route_accuracy_samples: list[float] = []  # advisory: never part of the tolerance
     route_accuracy: float | None = None
+
+    def prompts(self, kernel_class: str) -> dict[str, str]:
+        """Each generated query's Sample 0 request key on ``kernel_class``."""
+        sent = self.requests[kernel_class]
+        return {q: r.generation[0] for q, r in sent.items() if r.generation}
+
+    def scores(self, kernel_class: str) -> dict[str, dict[str, list[float]]]:
+        """Each query's scores per metric and Sample, as they are on ``kernel_class``."""
+        sent = self.requests[kernel_class]
+        return {q: sent[q].scores or measured for q, measured in self.queries.items() if q in sent}
 
 
 class Baseline(msgspec.Struct, frozen=True):
