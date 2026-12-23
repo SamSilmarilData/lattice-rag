@@ -240,7 +240,7 @@ interface EvalRunResponse {
   sample: number;                      // Which Sample the report is of (`lattice-rag eval --samples`); always 0 for Eval Jobs
   kernelClass: string | null;          // Kernel Class the prompts were built on; null when unknown
   goldSetSha256: string | null;        // Hash of the Gold Set's content
-  comparison: "valid" | "other_model" | "unknown_kernel_class" | "other_gold_set";  // Whether the baseline's scores apply to this run
+  comparison: "valid" | "other_model" | "unknown_kernel_class" | "partial_kernel_class" | "other_gold_set";  // Whether the baseline's scores apply to this run
   metricDifferences: Record<string, MetricDifference>;  // Version 3 baselines: per metric ("answer_correctness"); empty when not compared
   redraws: EvalQueryResult[];          // Further Samples of changed Known-Good Queries below the floor; always empty for Eval Jobs
   redrawsPending: string[];            // Known-Good Queries an incomplete run did not finish redrawing; always empty for Eval Jobs

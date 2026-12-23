@@ -215,6 +215,38 @@ def test_a_query_no_model_answered_in_the_baseline_is_changed_when_one_would_now
     assert affected(drift(files)) == {"q_pulsar": "changed"}
 
 
+def _forget(files: Path, *queries: str) -> None:
+    """As after an accepted change that affected them, on a Kernel Class it was not made on."""
+
+    def forget(baseline: Any) -> None:
+        for q in queries:
+            del baseline["sampled"]["requests"]["arm"][q]
+
+    _edit_json(files / "baseline.json", forget)
+
+
+def test_a_query_without_an_entry_on_this_class_is_unresolved(files, monkeypatch):
+    """Whatever would be sent for it now: also nothing at all."""
+    _forget(files, "q_pulsar", "q_risotto")
+    monkeypatch.setattr(
+        "lattice_rag.routing.router.is_pure_chitchat", lambda q: q == "hello" or "risotto" in q
+    )
+
+    result = drift(files)
+
+    assert affected(result) == dict.fromkeys(["q_pulsar", "q_risotto"], "unresolved")
+    assert "No results on this Kernel Class since a change was accepted: q_pulsar, q_risotto" in (
+        result.output
+    )
+    assert "a decision Jev has not been asked for" not in result.output
+
+
+def test_a_greeting_without_an_entry_is_not_left_out(files):
+    _forget(files, "q_hi")
+
+    assert affected(drift(files)) == {"q_hi": "unresolved"}
+
+
 def test_an_external_redis_is_not_asked(files, monkeypatch):
     """Not even for the FAQ, which answers when generation fails; conftest.py checks."""
     monkeypatch.setenv("REDIS_URL", "redis://redis.example.com:6379/0")
@@ -301,6 +333,13 @@ def test_a_kernel_class_the_baseline_does_not_cover_is_unknown(files, monkeypatc
     _unknown(drift(files), "Kernel Class")
 
 
+def test_a_newly_pinned_model_is_unknown(files):
+    """Every prompt would go to another model than the one that answered."""
+    _edit_json(files / "baseline.json", lambda b: b.update(pinned_model="groq:another"))
+
+    _unknown(drift(files), "measured with another model")
+
+
 def test_another_gold_set_is_unknown(files):
     path = files / "gold.json"
     path.write_text(path.read_text().replace('"reference"', '"edited"'))
@@ -308,13 +347,12 @@ def test_another_gold_set_is_unknown(files):
     _unknown(drift(files), "another Gold Set")
 
 
-def test_the_committed_baseline_is_unknown_until_it_is_version_3():
+def test_a_version_2_baseline_is_unknown():
     root = Path(__file__).resolve().parents[2]
     args = ["--dataset", str(root / "eval_dataset.json")]
 
-    result = CliRunner().invoke(
-        cli.main, ["drift", *args, "--baseline", str(root / "eval_baseline.json")]
-    )
+    old = Path(__file__).with_name("baseline_v2.json")
+    result = CliRunner().invoke(cli.main, ["drift", *args, "--baseline", str(old)])
 
     _unknown(result, "version 2")
 

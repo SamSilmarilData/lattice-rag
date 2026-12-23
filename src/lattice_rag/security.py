@@ -49,15 +49,21 @@ SECRET_SHAPES = {
 }
 
 
-def secrets_in(text: str, *, known: Iterable[str], public: str = "") -> list[str]:
+MIN_CREDENTIAL = 8
+
+
+def secrets_in(text: str, *, known: Iterable[SecretStr], public: str = "") -> list[str]:
     """The kinds of secret ``text`` seems to hold, without the secrets themselves.
 
     Args:
-        known: Secret values, found wherever they appear.
+        known: Secret values, found wherever they appear. Those under eight characters are not
+            looked for: they are placeholders, and ordinary text holds them.
         public: Text that is already public: something shaped like a secret that it also
             holds is an example, not a leak, whatever name it is given.
     """
-    found = ["one of this machine's own credentials"] if any(k in text for k in known) else []
+    values = [k.get_secret_value() for k in known]
+    ours = any(len(v) >= MIN_CREDENTIAL and v in text for v in values)
+    found = ["one of this machine's own credentials"] if ours else []
     for kind, shape in SECRET_SHAPES.items():
         part = "value" if "value" in shape.groupindex else 0
         if any(m[part] not in public for m in shape.finditer(text)):

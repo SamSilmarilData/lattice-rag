@@ -9,6 +9,7 @@ from pathlib import Path
 
 import click
 
+from lattice_rag.eval_command import baseline_option
 from lattice_rag.harness import build_harness, close_harness
 
 
@@ -20,13 +21,7 @@ from lattice_rag.harness import build_harness, close_harness
     type=click.Path(path_type=Path),
     help="Path to the Gold Set",
 )
-@click.option(
-    "--baseline",
-    default="eval_baseline.json",
-    show_default=True,
-    type=click.Path(path_type=Path),
-    help="Version 3 baseline to compare with; its Decision Ledger lies beside it",
-)
+@baseline_option("Version 3 baseline to compare with; its Decision Ledger lies beside it")
 @click.option(
     "--graph-context",
     type=click.Choice(["on", "off", "relational"], case_sensitive=False),

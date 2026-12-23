@@ -96,6 +96,18 @@ def new_recording_path(path: Path, now: datetime) -> Path:
     return fresh
 
 
+def lines_of(path: Path, sha256: str) -> int | None:
+    """How many of the first lines of ``path`` are exactly the file that hashed to ``sha256``;
+    ``None`` when it does not start with that file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for number, line in enumerate(f, start=1):
+            digest.update(line)
+            if digest.hexdigest() == sha256:
+                return number
+    return None
+
+
 class SystemOneClient(Protocol):
     """The part of ``AsyncTypeSafeClient`` the router, guardrail and judge use."""
 

@@ -38,6 +38,7 @@ from lattice_rag.eval.arms import (
     comparison_lines,
     differing_queries,
     experiment_arm,
+    shipped_arm,
     verdict_of,
 )
 from lattice_rag.eval.gate import Baseline, load_baseline
@@ -48,6 +49,7 @@ from lattice_rag.vocabulary import GenerationProvider, RecordKind
 from tests.unit.test_answer_replay import LABEL, Run, write_files
 from tests.unit.test_per_query_gate import scored_run
 
+BASELINE_V2 = Path(__file__).with_name("baseline_v2.json")
 PINNED = "gemini:m"
 OTHER = "groq:n"
 OFF = {"GRAPH_CONTEXT_IN_PROMPT": "off", "--force-hops": "per Route"}
@@ -436,7 +438,7 @@ def test_the_given_gold_set_and_the_baselines_must_be_the_arms_own():
 
 def test_a_version_2_baseline_has_no_noise_to_compare_with():
     with pytest.raises(ArmsNotComparableError, match="version 3 baseline"):
-        compare_arms(arm(0.8, "off"), arm(0.8, "on"), load_baseline("eval_baseline.json"), GOLD)
+        compare_arms(arm(0.8, "off"), arm(0.8, "on"), load_baseline(BASELINE_V2), GOLD)
 
 
 def test_arms_of_two_models_are_compared_and_the_report_names_both():
@@ -692,7 +694,8 @@ async def test_an_arm_that_names_its_model_never_becomes_the_baseline(tmp_path):
     with pytest.raises(BaselineError, match="--model"):
         measure_baseline(files[1], named, path, gold, "now")
     assert files[1].read_bytes() == before
-    assert measure_baseline(files[1], reports, path, gold, "now").pinned_model == LABEL
+    own = [msgspec.structs.replace(r, arm=shipped_arm(LABEL, None)) for r in reports]
+    assert measure_baseline(files[1], own, path, gold, "now").pinned_model == LABEL
 
 
 # --- The command line ----------------------------------------------------------------------
@@ -755,7 +758,137 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, small_gold_sets: No
     monkeypatch.setattr("lattice_rag.eval.hermetic.detect_kernel_class", lambda: "arm")
     for key in ("TYPESAFE_API_KEY", "GROQ_API_KEY"):
         monkeypatch.setenv(key, "mock")
+    for name in SETTINGS.values():  # a developer's .env may set one
+        monkeypatch.delenv(name, raising=False)
     return made
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_a_run_without_the_baselines_answers_is_warned_before_it_pays(offline, published):
+    offline.eval("--samples", "2", "--output", "samples.json")
+    offline("measure-baseline", "samples.json")
+    if published:
+        data = json.loads(offline.baseline.read_text())
+        asset = {"tag": "t", "asset": "a", "sha256": "0"}
+        data["sampled"]["recording"]["published"] = asset
+        offline.baseline.write_text(json.dumps(data))
+    runs = len(offline.runs)
+    assert "Warning" not in offline.eval("--output", "same.json")
+    (offline.folder / "r.jsonl").unlink()
+    offline.eval("--query", "q1")  # one answer, drawn again
+
+    two = ("--query", "q1", "--query", "q2")
+    replayed = offline.eval("--replay", "only", *two)
+    (offline.folder / "r.jsonl").unlink()
+    offline.eval("--query", "q1")
+    text = offline.eval(*two)
+    (offline.folder / "r.jsonl").unlink()
+    planned = offline.eval("--plan", "--samples", "2")
+
+    assert "r.jsonl lacks 6 of the 6 answers" in planned
+    warning = "lacks 1 of the 2 answers"
+    assert text.index(warning) < text.index("Evaluation Results")
+    how = "`lattice-rag fetch-recording`" if published else "a copy of r.jsonl"
+    assert all(how in said for said in (text, planned, replayed))
+    assert "This run asks for them again" in text
+    assert "This run would ask for them again" in planned
+    # It makes no calls, so it cannot ask
+    assert warning in replayed
+    assert "This run makes no calls: a query that needs one of them stays unresolved" in replayed
+    assert "again" not in replayed[replayed.index("Warning") :].split("===")[0]
+    assert len(offline.runs) == runs + 6
+
+
+def test_no_warning_where_the_baselines_answers_do_not_apply(offline):
+    offline.eval("--samples", "2", "--output", "samples.json")
+    offline("measure-baseline", "samples.json")
+
+    further = offline.eval("--samples", "3")
+    fresh = offline.eval("--replay", "refresh")
+    (offline.folder / "r.jsonl").unlink()
+    other = offline.eval("--model", "groq:other-model", code=3)
+    (offline.folder / "r.jsonl").unlink()
+    data = json.loads(offline.baseline.read_text())
+    offline.baseline.write_text(json.dumps({**data, "pinned_model": "groq:newer"}))
+    newer = offline.eval(code=3)
+
+    assert "Warning" not in further + fresh + other + newer
+
+
+SHIPPED = "made with settings other than the shipped defaults"
+
+
+@pytest.mark.parametrize(
+    ("options", "env", "why"),
+    [
+        (["--graph-context", "on"], {}, "GRAPH_CONTEXT_IN_PROMPT (on, off)"),
+        (["--force-hops", "2"], {}, "--force-hops (2, per Route)"),
+        ([], {"GRAPH_CONTEXT_IN_PROMPT": "relational"}, "GRAPH_CONTEXT_IN_PROMPT (relational"),
+        ([], {"GUARDRAIL_SKIP_RERANK_SCORE": "1.5"}, "GUARDRAIL_SKIP_RERANK_SCORE (1.5, None)"),
+        (
+            [],
+            {"GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD": "0.5"},
+            "GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD (0.5, 0.35)",
+        ),
+        (
+            [],
+            {"GUARDRAIL_SKIP_MASSIVE_CONTEXT": "true"},
+            "GUARDRAIL_SKIP_MASSIVE_CONTEXT (True, False)",
+        ),
+        ([], {"LLM_MAX_TOKENS": "600"}, "LLM_MAX_TOKENS (600, 768)"),
+        ([], {"EMBED_MODEL": "x/y"}, "EMBED_MODEL (x/y,"),
+        ([], {"RERANKER_MODEL": "x/y"}, "RERANKER_MODEL (x/y,"),
+        ([], {"RERANKER_ONNX_REPO": "x/y"}, "RERANKER_ONNX_REPO (x/y,"),
+        ([], {"RERANKER_ONNX_REVISION": "abc"}, "RERANKER_ONNX_REVISION (abc,"),
+        ([], {"TYPESAFE_DEFAULT_MODEL": "jev-x"}, "TYPESAFE_DEFAULT_MODEL (jev-x,"),
+    ],
+)
+def test_a_run_with_other_settings_is_no_baseline(offline, monkeypatch, options, env, why):
+    """The baseline describes the shipped defaults: anything else is an Experiment Arm. The
+    commands still run in the overriding environment, which must not count as the default."""
+    offline.eval("--samples", "2", "--output", "shipped.json")
+    offline("measure-baseline", "shipped.json")
+    before = offline.baseline.read_bytes()
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    offline.eval(*options, "--samples", "2", "--output", "arm.json")
+
+    for command, more in (
+        ("measure-baseline", []),
+        ("accept-baseline", ["--reason", "any"]),
+        ("measure-baseline", ["--add-kernel-class"]),
+    ):
+        # The class is covered already, which is not what must refuse it
+        if more == ["--add-kernel-class"]:
+            requests = {"avx2": json.loads(before)["sampled"]["requests"]["arm"]}
+            data = json.loads(before)
+            data["sampled"]["requests"] = requests
+            offline.baseline.write_text(json.dumps(data))
+        text = offline(command, "arm.json", *more, code=1)
+        assert SHIPPED in text
+        assert why in text
+        offline.baseline.write_bytes(before)
+
+
+def test_a_run_with_the_shipped_defaults_can_become_a_baseline(offline):
+    """Also when an option names the default itself."""
+    offline.eval(
+        "--graph-context", "off", "--samples", "2", "--output", "samples.json",
+    )  # fmt: skip
+
+    offline("measure-baseline", "samples.json")
+
+
+def test_the_environment_free_configuration_is_the_shipped_one(monkeypatch):
+    """`AppConfig`'s own defaults and those `load_config` falls back to are written twice."""
+    for name in SETTINGS.values():
+        monkeypatch.delenv(name, raising=False)
+    model = ModelSpec(GenerationProvider.GEMINI, "gemini-3-flash", "low")
+
+    arm = experiment_arm(load_config(), model, model_named=False, force_hops=None)
+
+    assert arm == shipped_arm("gemini:gemini-3-flash", None)
 
 
 def test_two_arms_from_recording_to_verdict(offline, monkeypatch):
@@ -839,11 +972,26 @@ def test_equal_arms_say_that_no_further_sample_was_drawn(offline):
         (["--model", "groq:a,groq:b"], "exactly one"),
         (["--differs-from", "base.json"], "add --samples 2"),
         (["--differs-from", "ds.json", "--samples", "2"], "not an `eval --output` report"),
+        (["--differs-from", "empty.json", "--samples", "2"], "holds no report"),
     ],
 )
 def test_bad_arm_options_are_usage_errors(offline, args, message):
+    (offline.folder / "empty.json").write_text("[]")
+
     assert message in offline.eval(*args, code=2)
     assert offline.runs == []
+
+
+def test_an_arm_that_turns_out_not_to_be_comparable_is_refused_and_no_crash(offline, monkeypatch):
+    """Two models must be asked the same, which shows only once Sample 0 is drawn."""
+    offline.eval("--output", "a.json")
+    monkeypatch.setattr("lattice_rag.eval.recording.prompt_key", lambda *_: "another prompt")
+
+    text = offline.eval(
+        "--model", "groq:other", "--samples", "2", "--differs-from", "a.json", code=2
+    )
+
+    assert "Traceback" not in text
 
 
 def test_arms_that_cannot_be_compared_exit_2(offline):

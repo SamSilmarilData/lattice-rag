@@ -15,8 +15,8 @@ import json
 import math
 import os
 import statistics
-import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, get_args
@@ -24,6 +24,8 @@ from typing import Final, get_args
 import msgspec
 
 from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
+from lattice_rag.eval.arms import setting_differences, shipped_arm
+from lattice_rag.eval.files import staged
 from lattice_rag.eval.gate import (
     METRICS,
     Baseline,
@@ -38,7 +40,7 @@ from lattice_rag.eval.gate import (
 )
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
 from lattice_rag.eval.ledger import DecisionLedger, LedgerEntry, ledger_beside, load_ledger_of
-from lattice_rag.eval.recording import EvalRecording
+from lattice_rag.eval.recording import EvalRecording, lines_of
 from lattice_rag.vocabulary import Route
 
 BASELINE_VERSION: Final = "3.0.0"
@@ -123,7 +125,9 @@ def measure_baseline(
 def add_kernel_class(
     path: Path, reports: Sequence[EvalRunResponse], recording_path: Path
 ) -> tuple[Baseline, str]:
-    """Add what the Kernel Class ``reports`` ran on sent to a version 3 baseline.
+    """Add what the Kernel Class ``reports`` ran on sent to a version 3 baseline. A class that an
+    accepted change left without some queries is replaced as a whole, never filled in: its other
+    entries can hold scores that today's scoring code would not give.
 
     The measured scores, noise and tolerance stay. A query for which this class sent something
     else than the measured class keeps its own Sample 0 scores beside its requests, so later runs
@@ -149,8 +153,9 @@ def add_kernel_class(
     _refuse_another_basis(baseline, sampled, [report], report.gold_set_sha256)
     _refuse_unless_whole(report)
     _pinned_label(baseline, [report])
+    _refuse_other_settings(baseline, [report])
     kernel = _kernel_class([report])
-    if kernel in sampled.requests:
+    if kernel in sampled.requests and not sampled.missing(kernel):
         raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
     recording = _recording_behind(recording_path, [report])
     requests = _added_requests(report, next(iter(sampled.requests.values())))
@@ -169,7 +174,8 @@ class Accepted:
 
     baseline: Baseline
     queries: list[str]  # the affected ones, whose results were replaced
-    dropped_classes: list[str]
+    # Every other Kernel Class, with how many queries it still has results for
+    other_classes: dict[str, int]
 
 
 def accept_change(
@@ -189,8 +195,10 @@ def accept_change(
 
     The means and Route Accuracy follow from the new results. The noise and the tolerance stay
     those of the last full measure, so an accepted change does not loosen the gate it is judged
-    by. Every other Kernel Class is dropped: what it sends for the affected queries is not known
-    any more. The replaced decisions stay in the Decision Ledger until :func:`prune_ledger`.
+    by. Every other Kernel Class loses its entries for the affected queries, as what it sends for
+    them is not known any more, and gets no verdict until it is added again. Its other entries
+    still say truly what it sent. The replaced decisions stay in the Decision Ledger until
+    :func:`prune_ledger`.
 
     Raises:
         BaselineError: The run is not such a run (or its recording not such a copy), or changed
@@ -232,20 +240,26 @@ def accept_change(
             "why with --reason."
         )
 
-    dropped = [k for k in sampled.requests if k != kernel]
     data = json.loads(path.read_text(encoding="utf-8"))
     updated = data["sampled"]
     for q in affected:
         updated["queries"][q] = scores[q]
         updated["requests"][kernel][q] = msgspec.to_builtins(requests[q])
-    updated["requests"] = {kernel: updated["requests"][kernel]}
+    others = {k: sent for k, sent in updated["requests"].items() if k != kernel}
+    for sent in others.values():
+        for q in affected:
+            sent.pop(q, None)
+    # One with nothing left would read as covered, with every query drifted
+    updated["requests"] = {kernel: updated["requests"][kernel]} | {
+        k: sent for k, sent in others.items() if sent
+    }
     updated["recording"] = msgspec.to_builtins(recording)
     updated["route_accuracy_samples"], updated["route_accuracy"] = _route_accuracy(reports)
     floor = baseline.gate_thresholds.min_query_floor
     known_good = set(baseline.known_good or ())
     note = f"{accepted_at}: accepted {len(affected)} of {len(scores)} queries"
     note += f" ({', '.join(affected)}) on {kernel}."
-    note += f" Dropped Kernel Classes: {', '.join(dropped)}." if dropped else ""
+    note += f" No longer covered: {', '.join(others)}." if others else ""
     note += f" The gate failed ({'; '.join(failures)})." if failures else ""
     note += f" Reason: {reason}" if reason else ""
     data |= {
@@ -262,7 +276,9 @@ def accept_change(
     # An affected query's new answer wins over a leftover one to the same request
     ledger = _decisions({q: requests[q] for q in affected}, recording_path)
     ledger |= DecisionLedger.load(ledger_beside(path))
-    return Accepted(write_baseline(path, data, ledger), affected, dropped)
+    return Accepted(
+        write_baseline(path, data, ledger), affected, {k: len(sent) for k, sent in others.items()}
+    )
 
 
 def prune_ledger(path: Path) -> list[LedgerEntry]:
@@ -411,34 +427,26 @@ def write_baseline(path: Path, data: dict[str, object], ledger: DecisionLedger) 
     for file in (target, ledger_file):
         if file.exists() and not os.access(file, os.W_OK):
             raise BaselineError(f"{file} cannot be written; {unchanged}.")
-    staged: list[Path] = []
-
-    def stage(content: bytes, beside: Path) -> Path:
-        with tempfile.NamedTemporaryFile(dir=beside.parent, delete=False) as part:
-            staged.append(Path(part.name))
-            part.write(content)
-        # A temporary file is private to its owner; keep the mode of the file it replaces
-        staged[-1].chmod(beside.stat().st_mode if beside.exists() else 0o644)
-        return staged[-1]
-
+    content = (json.dumps(data, indent=2) + "\n").encode()
     try:
-        new_baseline = stage((json.dumps(data, indent=2) + "\n").encode(), target)
-        new_ledger = stage(ledger.encoded(), ledger_file)
-        old_ledger = stage(ledger_file.read_bytes(), ledger_file) if ledger_file.exists() else None
-        os.replace(new_ledger, ledger_file)
-        try:
-            os.replace(new_baseline, target)
-        except OSError:
-            if old_ledger is None:
-                ledger_file.unlink()
-            else:
-                os.replace(old_ledger, ledger_file)
-            raise
+        # Everything is on disk, the way back included, before the first file changes
+        old = staged(ledger_file.read_bytes(), ledger_file) if ledger_file.exists() else None
+        with (
+            staged(content, target) as new_baseline,
+            staged(ledger.encoded(), ledger_file) as new_ledger,
+            old or nullcontext() as old_ledger,
+        ):
+            os.replace(new_ledger, ledger_file)
+            try:
+                os.replace(new_baseline, target)
+            except OSError:
+                if old_ledger is None:
+                    ledger_file.unlink()
+                else:
+                    os.replace(old_ledger, ledger_file)
+                raise
     except OSError as e:
         raise BaselineError(f"Cannot write {target} and its ledger ({e}); {unchanged}.") from e
-    finally:
-        for file in staged:
-            file.unlink(missing_ok=True)
     return load_baseline(path)
 
 
@@ -490,6 +498,7 @@ def _whole_samples(
     for report in reports:
         _refuse_unless_whole(report)
     model = _pinned_label(baseline, reports)
+    _refuse_other_settings(baseline, reports)
     kernel = _kernel_class(reports)
     judged = [{r.query_id or "": judged_scores(r) for r in report.results} for report in reports]
     first, second = judged
@@ -565,6 +574,25 @@ def _pinned_label(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> str
     return model
 
 
+def _refuse_other_settings(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> None:
+    """Refuse an Experiment Arm: a baseline describes what the code does by default. The default is
+    the code's, as the environment can hold the very override the run was made with."""
+    for report in reports:
+        if report.arm is None:
+            raise BaselineError(
+                f"Sample {report.sample} does not say which settings it ran with. Make it again "
+                "with `lattice-rag eval --output`; recorded calls replay."
+            )
+        shipped = shipped_arm(report.arm.model, baseline.pinned_model)
+        if changed := setting_differences(report.arm, shipped):
+            raise BaselineError(
+                f"Sample {report.sample} was made with settings other than the shipped defaults, "
+                f"which a baseline describes: {', '.join(changed)}, each as (this run, default). "
+                "Run it again without those options and environment variables. To adopt one, "
+                "change its default in the code first."
+            )
+
+
 def _kernel_class(reports: Sequence[EvalRunResponse]) -> str:
     kernels = {r.kernel_class for r in reports}
     kernel = next(iter(kernels))
@@ -612,21 +640,10 @@ def _added_requests(
     return added
 
 
-def _continues(path: Path, sha256: str) -> bool:
-    """Whether the first lines of ``path`` are exactly the file that hashed to ``sha256``."""
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        for line in f:
-            digest.update(line)
-            if digest.hexdigest() == sha256:
-                return True
-    return False
-
-
 def _refuse_unless_continued(path: Path, measured: RecordingRef) -> None:
     """Refuse a recording that is not the baseline's with entries only added. In any other, the
     queries nothing changed for could have been answered again."""
-    if not _continues(path, measured.sha256):
+    if lines_of(path, measured.sha256) is None:
         how = "" if measured.published is None else " (`lattice-rag fetch-recording`)"
         raise BaselineError(
             f"The Eval Recording {path} does not start with the baseline's ({measured.file}). "

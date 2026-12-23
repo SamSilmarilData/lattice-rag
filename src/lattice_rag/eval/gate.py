@@ -169,7 +169,8 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     gold_set_sha256: str
     # Gold Set id -> metric -> its score in each Sample, in order: as many scores as Samples
     queries: dict[str, dict[str, list[float]]]
-    # Kernel Class -> Gold Set id -> what was sent for it. The first class is the measured one
+    # Kernel Class -> Gold Set id -> what was sent for it. The first class is the measured one and
+    # holds every query. Another loses those a change accepted since then affected (#85)
     requests: dict[str, dict[str, QueryRequests]]
     # Metric -> standard deviation of one query's score between Samples, at the last full measure
     noise: dict[str, float]
@@ -188,6 +189,11 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
             BaselineError: ``pinned_model`` is malformed.
         """
         return _model_label(self.pinned_model)
+
+    def missing(self, kernel_class: str | None) -> set[str]:
+        """The queries without an entry on ``kernel_class``: all of them where the baseline does
+        not cover it, and elsewhere those affected by a change accepted since it was added."""
+        return self.queries.keys() - self.requests.get(kernel_class or "", {}).keys()
 
     def prompts(self, kernel_class: str) -> dict[str, str]:
         """The generation request key of each query a model answered in Sample 0 on
@@ -322,6 +328,8 @@ def comparability(
         return BaselineComparison.OTHER_GOLD_SET
     if sampled is not None and kernel_class not in sampled.requests:
         return BaselineComparison.UNKNOWN_KERNEL_CLASS
+    if sampled is not None and sampled.missing(kernel_class):
+        return BaselineComparison.PARTIAL_KERNEL_CLASS
     return BaselineComparison.VALID
 
 

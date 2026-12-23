@@ -16,18 +16,19 @@ import hashlib
 import json
 import os
 import re
-import shutil
+import shlex
 import subprocess
-import tempfile
 import zlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
 import httpx
 import msgspec
 
+from lattice_rag.eval.files import staged
 from lattice_rag.eval.gate import (
     Baseline,
     PublishedAsset,
@@ -36,7 +37,7 @@ from lattice_rag.eval.gate import (
     load_baseline,
 )
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
-from lattice_rag.eval.recording import Entry, EvalRecording
+from lattice_rag.eval.recording import Entry, EvalRecording, lines_of, new_recording_path
 from lattice_rag.security import SecretStr, sanitize_error_detail, secrets_in
 
 REPOSITORY: Final = "SamSilmarilData/lattice-rag"
@@ -90,7 +91,7 @@ def needed_keys(sampled: SampledMeasurement) -> frozenset[str]:
 
 
 def prepare_recording(
-    baseline: Baseline, recording_path: Path, gold_set: GoldSet, credentials: Iterable[str]
+    baseline: Baseline, recording_path: Path, gold_set: GoldSet, credentials: Iterable[SecretStr]
 ) -> PreparedRecording:
     """Check that ``recording_path`` is the baseline's recording and safe to publish, and trim
     and compress it.
@@ -113,6 +114,18 @@ def prepare_recording(
     if gold_set_sha256(gold_set) != sampled.gold_set_sha256:
         raise PublishError("This is not the Gold Set the baseline was measured on.")
     if _sha256(recording_path.read_bytes()) != sampled.recording.sha256:
+        if (measured := lines_of(recording_path, sampled.recording.sha256)) is not None:
+            # Never a file that is there: it can hold Samples paid for since
+            copy = new_recording_path(
+                recording_path.with_suffix(".measured.jsonl"), datetime.now(UTC)
+            )
+            raise PublishError(
+                f"{recording_path} was added to since the baseline was measured from it. Its first "
+                f"{measured} lines are what was measured. Copy them out:\n"
+                f"  {shlex.join(['head', '-n', str(measured), str(recording_path)])} > "
+                f"{shlex.quote(str(copy))}\n"
+                f"and publish that file, with --recording {shlex.quote(str(copy))}"
+            )
         raise PublishError(
             f"{recording_path} is not the Eval Recording the baseline was measured from "
             f"({sampled.recording.file}, SHA-256 {sampled.recording.sha256}), or has changed since."
@@ -147,7 +160,7 @@ def publish_recording(
     gold_set: GoldSet,
     *,
     token: SecretStr,
-    credentials: Iterable[str],
+    credentials: Iterable[SecretStr],
 ) -> PreparedRecording:
     """Publish the baseline's recording and store where it is in the baseline file.
 
@@ -162,7 +175,7 @@ def publish_recording(
     baseline = load_baseline(baseline_path)
     before = baseline_path.read_bytes()
     prepared = prepare_recording(
-        baseline, recording_path, gold_set, [*credentials, token.get_secret_value(), *_env_tokens()]
+        baseline, recording_path, gold_set, [*credentials, token, *_env_tokens()]
     )
     if not os.access(baseline_path, os.W_OK):
         raise PublishError(f"{baseline_path} cannot be written.")
@@ -232,8 +245,8 @@ def _store(baseline_path: Path, before: bytes, prepared: PreparedRecording) -> N
         ) from e
 
 
-def _env_tokens() -> list[str]:
-    return [token for name in ("GH_TOKEN", "GITHUB_TOKEN") if (token := os.environ.get(name))]
+def _env_tokens() -> list[SecretStr]:
+    return [SecretStr(v) for name in ("GH_TOKEN", "GITHUB_TOKEN") if (v := os.environ.get(name))]
 
 
 def github_token() -> SecretStr:
@@ -242,19 +255,19 @@ def github_token() -> SecretStr:
     Raises:
         PublishError: There is none.
     """
-    token = next(iter(_env_tokens()), "")
+    token = next(iter(_env_tokens()), SecretStr(""))
     if not token:
         try:
             said = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
-            token = said.stdout.strip() if said.returncode == 0 else ""
+            token = SecretStr(said.stdout.strip() if said.returncode == 0 else "")
         except OSError:
-            token = ""
+            pass
     if not token:
         raise PublishError(
             "Publishing needs a GitHub token that may write releases: set GH_TOKEN or run "
             "`gh auth login`."
         )
-    return SecretStr(token)
+    return token
 
 
 def _sha256(data: bytes) -> str:
@@ -267,17 +280,11 @@ def _write_whole(target: Path, data: bytes, *, replace: bool = False) -> None:
     Raises:
         OSError: It cannot be written, or exists and is not to be replaced.
     """
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as part:
-        try:
-            part.write(data)
-            part.close()
-            if replace:
-                shutil.copymode(target, part.name)
-                os.replace(part.name, target)
-            else:
-                os.link(part.name, target)  # refuses a file that is there, unlike a rename
-        finally:
-            Path(part.name).unlink(missing_ok=True)
+    with staged(data, target) as part:
+        if replace:
+            os.replace(part, target)
+        else:
+            os.link(part, target)  # refuses a file that is there, unlike a rename
 
 
 def _sampled(baseline: Baseline, error: type[ValueError]) -> SampledMeasurement:
@@ -301,17 +308,16 @@ def _notes(baseline: Baseline, prepared: PreparedRecording) -> str:
 
 
 def _refuse_secrets(
-    entries: Iterable[Entry], gold_set: GoldSet, credentials: Iterable[str]
+    entries: Iterable[Entry], gold_set: GoldSet, credentials: Iterable[SecretStr]
 ) -> None:
     """Refuse entries that hold one of ``credentials`` or something shaped like a secret.
 
     The Gold Set is public and part of every prompt, so a secret-shaped example quoted from it
-    is no leak; one of ``credentials`` always is. Credentials under eight characters are not
-    looked for: they are placeholders, and ordinary text holds them.
+    is no leak; one of ``credentials`` always is.
 
     The message quotes nothing from the recording but the ids of Gold Set queries.
     """
-    known = [c for c in credentials if len(c) >= 8]
+    known = list(credentials)
     ids = {q.id for q in gold_set.queries}
     public = "\n".join(text for _, text in _texts(msgspec.to_builtins(gold_set)))
     found: list[str] = []

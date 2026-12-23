@@ -17,6 +17,7 @@ import pytest
 from click.testing import CliRunner, Result
 
 from lattice_rag import cli
+from lattice_rag.eval import arms
 from lattice_rag.eval.gold_set import GoldSet
 from lattice_rag.eval.hermetic import _NoEntities
 
@@ -24,8 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KEYS = ("TYPESAFE_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 KEYS += ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID")
 # Settings a developer's .env may hold that change what is sent
-SETTINGS = ("GRAPH_CONTEXT_IN_PROMPT", "GUARDRAIL_SKIP_RERANK_SCORE")
-SETTINGS += ("GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD", "GUARDRAIL_SKIP_MASSIVE_CONTEXT")
+SETTINGS = tuple(arms.SETTINGS.values())
 MODEL = "groq:m"
 
 

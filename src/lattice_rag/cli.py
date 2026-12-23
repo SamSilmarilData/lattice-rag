@@ -488,7 +488,8 @@ def measure_baseline(
         for other in sampled.requests:
             if other != kernel:
                 prompts = sampled.prompts(other)
-                differ = [q for q in added if added[q] != prompts.get(q)]
+                known = sampled.requests[other]
+                differ = [q for q in added if q in known and added[q] != prompts.get(q)]
                 click.echo(f"  {len(differ)} differ from {other}: {', '.join(differ) or '-'}")
         return
     for metric, mean in measured.metrics.items():

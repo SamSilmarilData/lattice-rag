@@ -55,7 +55,7 @@ cd frontend && npm run build                         # tsc -b && vite build -> f
 
 Evaluation is split into two tiers (ADR-0002). Actions are pinned to commit SHAs.
 
-- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (`scripts/check.sh`; accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`, and `audit.yml` runs the audit daily), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. The job also runs `tests/hermetic/`: a canary that proves a broken retriever fails the tier, and the real reranker test.
+- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (`scripts/check.sh`; accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`, and `audit.yml` runs the audit daily), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. The job also runs `tests/hermetic/`: a canary that proves a broken retriever fails the tier, one that proves it shows up as Prompt Drift, and the real reranker test.
 - **Live Tier**, `.github/workflows/live-tier.yml`, runs on demand only (`workflow_dispatch`). It is advisory and never runs on PRs. It runs `lattice-rag eval` judged by Jev (faithfulness, context precision, answer relevance, answer correctness). A missing secret is a visible failure. Its gate rules (tolerance, Known-Good Queries, `provider_degraded`, Noul veto) are in `docs/production-readiness.md` §6, and their numbers in `eval_baseline.json`.
 
 The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/gold_set.py`) tags each query with a Slice, an `expected_route`, a `reference_answer` and verbatim Gold Passages. When metrics move on purpose, accept the change into a version 3 baseline with `lattice-rag accept-baseline`; for a new pinned model, Gold Set or Route set, re-measure with `lattice-rag eval --samples 2 --output` on a new `--recording` file and `lattice-rag measure-baseline` (see `docs/production-readiness.md` §6).
@@ -66,7 +66,7 @@ The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/g
 
 The object graph is wired manually in two places, and the two must stay in sync:
 - `app.py` `lifespan()` builds every service, stores it on `app.state`, and exposes it to controllers through Litestar DI providers (`provide_*`). `ApplicationCore` is an `InitPluginProtocol` that registers the controllers (the query controller inside a rate-limited `Router`), static SPA mounting, CORS, OpenAPI, the redacting log formatter, and the RFC 9457 exception handler.
-- `harness.py` `build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, and `eval` CLI commands (`eval` lives in `eval_command.py`, the rest in `cli.py`; `compare-arms`, which needs no graph, in `compare_command.py`). `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
+- `harness.py` `build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, `eval` and `drift` CLI commands (`eval` lives in `eval_command.py`, `drift` in `drift_command.py`, the rest in `cli.py`). `compare-arms`, `publish-recording`, `fetch-recording`, `accept-baseline` and `prune-ledger` need no graph and live in their own `*_command.py`. `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
 
 When you add a dependency to `RAGOrchestrator` or `RetrievalPipeline`, update both places.
 
@@ -87,7 +87,7 @@ Read `docs/agents/storage-and-api.md` before changing the write path, Entity ide
 ### Security conventions
 
 `security.py` provides:
-- `SecretStr`, which masks values in `str` and `repr` and is falsy when empty. Call `.get_secret_value()` only where the key is passed to an SDK.
+- `SecretStr`, which masks values in `str` and `repr` and is falsy when empty. Call `.get_secret_value()` only where the key is passed to an SDK or an API request. Two places compare it instead: the admin guard (`api/guards.py`) and `secrets_in`, the scan of a recording before it is published.
 - `REDACT_PATTERN` / `sanitize_error_detail`, the single redaction pattern.
 - `RedactingFormatter` (installed as Litestar's `standard` formatter and by `configure_logging()` for the CLI) and `configure_structlog()`, which routes structlog through stdlib so every log line is redacted.
 

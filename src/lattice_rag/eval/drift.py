@@ -9,7 +9,7 @@ query is *unresolved*, whatever prompt the assumption leads to.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -20,7 +20,7 @@ import structlog
 from lattice_rag.api.dtos import BaselineComparison
 from lattice_rag.eval.cost import TokenEstimator
 from lattice_rag.eval.current_query import working_on
-from lattice_rag.eval.gate import Baseline, SampledMeasurement, load_baseline
+from lattice_rag.eval.gate import Baseline, load_baseline
 from lattice_rag.eval.gold_set import GoldQuery, GoldSet, gold_set_sha256
 from lattice_rag.eval.hermetic import detect_kernel_class
 from lattice_rag.eval.ledger import DecisionLedger, LedgerEntry, load_ledger_of
@@ -50,7 +50,8 @@ class DriftStatus(StrEnum):
 
     UNCHANGED = "unchanged"
     CHANGED = "changed"
-    # It needs a decision the Decision Ledger lacks, or its pipeline failed or fell back
+    # It needs a decision the Decision Ledger lacks, its pipeline failed or fell back, or the
+    # baseline has no results for it on this Kernel Class
     UNRESOLVED = "unresolved"
 
 
@@ -64,6 +65,8 @@ class QueryDrift(msgspec.Struct, frozen=True):
     status: DriftStatus
     tokens: int
     failed: bool = False
+    # The baseline has no results for it on this Kernel Class since a change was accepted
+    no_entry: bool = False
 
 
 class DriftReport(msgspec.Struct, frozen=True):
@@ -93,6 +96,8 @@ class DriftReference(msgspec.Struct, frozen=True):
     ledger: DecisionLedger
     # Gold Set id -> key of the generation request its Sample 0 sent
     prompts: dict[str, str]
+    # Gold Set ids the baseline has no entry for on this class
+    missing: frozenset[str] = frozenset()
 
     def recording(self) -> EvalRecording:
         """The ledger's decisions and the baseline's prompts as a recording to plan over."""
@@ -121,25 +126,27 @@ def load_reference(
     # Before any reason for "unknown": a malformed ledger is an error on every machine
     ledger = load_ledger_of(baseline_path, baseline)
     kernel_class = detect_kernel_class()
-    prompts = _prompts(baseline.sampled, baseline.version, gold_set, kernel_class)
+    prompts = _prompts(baseline, gold_set, kernel_class)
     # Decided in #71 §9: a new default needs its own look (#65), not a list of changed prompts
     if configured is not GraphContextMode.OFF:
         raise UnknownDriftError(
             f"GRAPH_CONTEXT_IN_PROMPT is `{configured}`; name a mode with --graph-context to "
             "compare it"
         )
-    assert kernel_class is not None, "the baseline covers it"
-    return baseline, DriftReference(kernel_class, ledger, prompts)
+    assert kernel_class is not None and baseline.sampled is not None, "the baseline covers it"
+    missing = frozenset(baseline.sampled.missing(kernel_class))
+    return baseline, DriftReference(kernel_class, ledger, prompts, missing)
 
 
-def _prompts(
-    sampled: SampledMeasurement | None, version: str, gold_set: GoldSet, kernel_class: str | None
-) -> dict[str, str]:
+def _prompts(baseline: Baseline, gold_set: GoldSet, kernel_class: str | None) -> dict[str, str]:
+    sampled = baseline.sampled
     if sampled is None:
         raise UnknownDriftError(
-            f"the baseline is version {version}, which records no prompts; it takes a version 3 "
+            f"the baseline is version {baseline.version}, which records no prompts; it takes a version 3 "
             "one from `lattice-rag measure-baseline`"
         )
+    if baseline.pinned_model != sampled.pinned_model:
+        raise UnknownDriftError(NOT_COMPARABLE_REASONS[BaselineComparison.OTHER_MODEL])
     if gold_set_sha256(gold_set) != sampled.gold_set_sha256:
         raise UnknownDriftError(NOT_COMPARABLE_REASONS[BaselineComparison.OTHER_GOLD_SET])
     if kernel_class not in sampled.requests:
@@ -209,7 +216,8 @@ async def _query_drift(
             )
     recorded = reference.prompts.get(q.id)
     asks_anew = q.id in plan.missing().get(RecordKind.GENERATION, ())
-    if failed or q.id in plan.approximate_for:
+    no_entry = q.id in reference.missing
+    if no_entry or failed or q.id in plan.approximate_for:
         status = DriftStatus.UNRESOLVED
     elif asks_anew or watch.generation_key != recorded:
         status = DriftStatus.CHANGED
@@ -217,7 +225,7 @@ async def _query_drift(
         return None
     else:
         status = DriftStatus.UNCHANGED
-    return QueryDrift(q.id, q.slice, route, status, plan.tokens - before, failed)
+    return QueryDrift(q.id, q.slice, route, status, plan.tokens - before, failed, no_entry)
 
 
 def _fell_back(state: PipelineState, orchestrator: RAGOrchestrator) -> bool:
@@ -284,15 +292,16 @@ def drift_lines(report: DriftReport) -> list[str]:
     )
     if affected:
         lines.append(f"Answering them again: ~{report.tokens:,} generation tokens per Sample")
-    if unresolved:
+    if any(not (q.no_entry or q.failed) for q in unresolved):
         lines.append(
             "Unresolved: the prompt depends on a decision Jev has not been asked for. Tokens "
             "assume the Expected Route, and every candidate Chunk kept"
         )
-    lines += _failed_line(q.query_id for q in affected if q.failed)
+    if no_entry := ", ".join(q.query_id for q in affected if q.no_entry):
+        lines.append(
+            f"No results on this Kernel Class since a change was accepted: {no_entry} (add the "
+            "class again with `lattice-rag measure-baseline --add-kernel-class`)"
+        )
+    if failed := ", ".join(q.query_id for q in affected if q.failed):
+        lines.append(f"Pipeline failed for: {failed} (see the log)")
     return lines
-
-
-def _failed_line(ids: Iterable[str]) -> list[str]:
-    names = ", ".join(ids)
-    return [f"Pipeline failed for: {names} (see the log)"] if names else []

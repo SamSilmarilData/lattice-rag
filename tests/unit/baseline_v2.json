@@ -1,0 +1,67 @@
+{
+  "version": "2.0.0",
+  "updated_at": "2026-10-28T15:06:26Z",
+  "total_queries": 83,
+  "pinned_model": "gemini:gemini-3.5-flash-lite",
+  "metrics": {
+    "faithfulness": 0.7941,
+    "context_precision": 0.7366,
+    "answer_relevance": 0.8445,
+    "answer_correctness": 0.752
+  },
+  "gate_thresholds": {
+    "max_regression_delta": 0.03,
+    "min_query_floor": 0.5,
+    "route_accuracy_floor": 0.8,
+    "pass_thresholds": {
+      "faithfulness": 0.7,
+      "context_precision": 0.65,
+      "answer_relevance": 0.7,
+      "answer_correctness": 0.7
+    }
+  },
+  "measurement": {
+    "runs": [
+      {
+        "faithfulness": 0.8076,
+        "context_precision": 0.728,
+        "answer_relevance": 0.84,
+        "answer_correctness": 0.7461
+      },
+      {
+        "faithfulness": 0.7844,
+        "context_precision": 0.7448,
+        "answer_relevance": 0.8493,
+        "answer_correctness": 0.7636
+      },
+      {
+        "faithfulness": 0.7902,
+        "context_precision": 0.7371,
+        "answer_relevance": 0.8443,
+        "answer_correctness": 0.7463
+      }
+    ],
+    "means": {
+      "faithfulness": 0.7941,
+      "context_precision": 0.7366,
+      "answer_relevance": 0.8445,
+      "answer_correctness": 0.752
+    },
+    "stdev": {
+      "faithfulness": 0.0121,
+      "context_precision": 0.0084,
+      "answer_relevance": 0.0047,
+      "answer_correctness": 0.01
+    },
+    "tolerance": 0.03,
+    "tolerance_rule": "max_regression_delta = 2 x the largest per-metric sample standard deviation of the run means, rounded up to 0.01 (minimum 0.01); metrics = mean of the run means",
+    "measured_at": "2026-10-28T15:06:26Z",
+    "notes": "Model mix over 3 runs: groq:openai/gpt-oss-120b 138, groq:qwen/qwen3.8-27b 102. Measured on integration/gold-set-v3-rebaseline at 32baf85 (spec #22 phases 4-5, #57 Model Pool, review fixes): Gold Set 3.0.0 (83 queries), three Routes (ADR-0003), GRAPH_CONTEXT_IN_PROMPT=off (#47), GUARDRAIL_MASSIVE_CONTEXT_THRESHOLD=0.35 (#48), default LLM_POOL, three sequential `lattice-rag eval --output` runs on 2026-10-28, ephemeral DB, macOS, local ONNX models. No pipeline, judge or provider_degraded errors. The qwen/gpt-oss-120b split comes from qwen's 8k tokens-per-minute limit, not its daily quota, so it is the steady-state mix. faithfulness sd 0.0121 is the widest: 2 x 0.0121 = 0.0242, rounded up to 0.03 (was 0.06 on Gold Set v2's 30 queries). Per-run passed queries 51/54/55. Noul contradiction vetoes (faithfulness 0.0) per run 6/7/7, mostly factoid eval_55/eval_56 and long_context. Route Accuracy before the ADR-0003 collapse: 0.7375 (five Routes, 2026-10-27 default run); after: 0.975/0.9625/0.975 here. The jump comes from the smaller Route set, not a better router. Not comparable with the Gold Set v2 baseline it replaces (means 0.8233/0.8156/0.861/0.8913), which was measured on an arbitrarily assembled 10-Chunk corpus.",
+    "route_accuracy_runs": [
+      0.975,
+      0.9625,
+      0.975
+    ],
+    "route_accuracy": 0.9708
+  }
+}

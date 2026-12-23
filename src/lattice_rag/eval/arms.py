@@ -25,7 +25,9 @@ from lattice_rag.config import AppConfig, ModelSpec
 from lattice_rag.eval.comparison import mean_difference
 from lattice_rag.eval.gate import METRICS, Baseline, judged_scores, metrics_for_slice
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
+from lattice_rag.eval.pinned_model import named_eval_model
 from lattice_rag.eval.triage_gate import judge_fingerprint
+from lattice_rag.security import SecretStr
 
 # The AppConfig fields that can change a score, by the variable that sets them. The model is
 # apart (ExperimentArm.model)
@@ -101,6 +103,16 @@ def experiment_arm(
     settings[FORCE_HOPS] = str(force_hops or "per Route")
     settings[JUDGE] = judge_fingerprint()
     return ExperimentArm(model.label, model.thinking, model_named, settings)
+
+
+def shipped_arm(model: str, pinned: str | None) -> ExperimentArm:
+    """The arm a run of ``model`` (as ``provider:model``) is with the code's own defaults, whatever
+    the environment sets. ``pinned`` is the baseline's ``pinned_model``, which can state a
+    thinking setting."""
+    none = SecretStr("")
+    defaults = AppConfig(typesafe_api_key=none, groq_api_key=none, gemini_api_key=none)
+    spec = named_eval_model(pinned or model, {})
+    return experiment_arm(defaults, spec, model_named=False, force_hops=None)
 
 
 def verdict_of(difference: MetricDifference, tolerance: float) -> ArmVerdict:

@@ -377,6 +377,9 @@ class BaselineComparison(StrEnum):
     OTHER_MODEL = "other_model"
     # The baseline has no requests recorded on this CPU's Kernel Class
     UNKNOWN_KERNEL_CLASS = "unknown_kernel_class"
+    # A change was accepted on another Kernel Class, and this one has no results since for the
+    # queries it affected
+    PARTIAL_KERNEL_CLASS = "partial_kernel_class"
     # The baseline was measured on another Gold Set
     OTHER_GOLD_SET = "other_gold_set"
 

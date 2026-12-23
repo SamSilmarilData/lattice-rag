@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from click.testing import CliRunner
 from lattice_rag import cli
 from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.ledger import DecisionLedger, LedgerError, ledger_beside
+from tests.unit.arm_helpers import as_shipped
 from tests.unit.test_answer_replay import CHUNKS, Run, write_files
 from tests.unit.test_measure_baseline import GOOD, Files, _on_avx2
 
@@ -64,7 +66,7 @@ async def test_measuring_a_baseline_writes_its_first_samples_decisions(tmp_path,
     await Run(recording, "older", chunks=older).evaluate((dataset, baseline))
     drawn = await Run(recording, "first").evaluate_samples((dataset, baseline), 2)
     report = tmp_path / "run.json"
-    report.write_bytes(msgspec.json.encode(drawn))
+    report.write_bytes(msgspec.json.encode(as_shipped(drawn, baseline)))
     args = [str(report), "--baseline", str(baseline), "--recording", str(recording)]
 
     done = CliRunner().invoke(cli.main, ["measure-baseline", *args, "--dataset", str(dataset)])
@@ -143,6 +145,32 @@ def test_the_baseline_and_its_ledger_are_written_together_or_not_at_all(
     assert after == before
     expected = {files.baseline, files.recording, files.report, files.dataset}
     assert set(files.baseline.parent.iterdir()) - {files.ledger} == expected
+
+
+def test_a_route_is_stored_as_the_router_reads_it(files):
+    files.record([*GOOD])
+    written = files.recording.read_text()
+    files.recording.write_text(written.replace('"choice": "hybrid"', '"choice": " Hybrid"'))
+
+    assert files.measure(*GOOD, record=False).exit_code == 0
+
+    routes = [e for e in _lines(files.ledger) if e["kind"] == "route"]
+    assert {e["answers"]["route"]["choice"] for e in routes} == {"hybrid"}
+
+
+def test_measuring_keeps_the_files_modes_and_the_links_to_them(files, tmp_path):
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    real = files.baseline.rename(kept / "baseline.json")
+    files.baseline.symlink_to(real)
+    real.chmod(0o640)
+
+    assert files.measure(*GOOD).exit_code == 0
+
+    assert files.baseline.is_symlink()
+    assert json.loads(real.read_text())["version"] == "3.0.0"
+    assert stat.S_IMODE(real.stat().st_mode) == 0o640
+    assert stat.S_IMODE(files.ledger.stat().st_mode) == 0o644
 
 
 @pytest.mark.parametrize("content", [None, "{"])

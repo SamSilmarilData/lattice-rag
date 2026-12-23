@@ -80,7 +80,7 @@ lattice-rag/
 │   ├── cli.py                   # Command-line interface (Click)
 │   ├── eval_command.py          # The `lattice-rag eval` command (Live Tier)
 │   ├── compare_command.py       # The `lattice-rag compare-arms` command
-│   ├── harness.py               # Service graph behind the query, benchmark and eval commands
+│   ├── harness.py               # Service graph behind the query, benchmark, eval and drift commands
 │   ├── benchmark.py             # Empirical benchmark engine & SLA verification
 │   ├── api/
 │   │   ├── dtos.py              # msgspec Structs (camelCase wire contracts)
@@ -232,6 +232,12 @@ lattice-rag eval --query eval_07 --slice multihop --token-cap 20000
 # Re-measure the baseline and tolerance from two Samples (independent draws); recorded Samples are replayed
 lattice-rag eval --samples 2 --recording eval_recording-baseline.jsonl --output samples.json
 lattice-rag measure-baseline samples.json --recording eval_recording-baseline.jsonl
+
+# After a deliberate change: replace only the affected queries' results in a version 3 baseline, from a run on
+# a copy of its recording; then drop Decision Ledger entries nothing uses any more
+lattice-rag eval --samples 2 --recording eval_recording-accept.jsonl --output accept.json
+lattice-rag accept-baseline accept.json --recording eval_recording-accept.jsonl
+lattice-rag prune-ledger
 
 # Publish the recording behind that baseline as a GitHub release asset, or fetch and verify it without credentials
 lattice-rag publish-recording --recording eval_recording-baseline.jsonl

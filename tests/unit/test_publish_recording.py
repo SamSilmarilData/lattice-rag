@@ -10,7 +10,9 @@ import gzip
 import hashlib
 import json
 import os
+import shlex
 import stat
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.gate import load_baseline
 from lattice_rag.eval.gold_set import gold_set_sha256, load_gold_set
 from lattice_rag.security import SECRET_SHAPES, secrets_in
+from tests.unit.arm_helpers import as_shipped
 from tests.unit.github_fake import TOKEN, FakeGitHub
 from tests.unit.test_answer_replay import CHUNKS, Run, _calls, _outcome, write_files
 
@@ -60,7 +63,7 @@ class Workspace:
         return CliRunner().invoke(cli.main, options)
 
     def measure(self, reports: list[Any], recording: Path, *more: str) -> Result:
-        self.report.write_bytes(msgspec.json.encode(reports))
+        self.report.write_bytes(msgspec.json.encode(as_shipped(reports, self.baseline)))
         data = ["--recording", recording, "--dataset", self.dataset]
         return self.invoke("measure-baseline", self.report, *data, *more)
 
@@ -212,6 +215,46 @@ async def test_a_version_2_baseline_has_nothing_to_publish_or_fetch(work, tmp_pa
         assert done.exit_code == 1
         assert "only a version 3 baseline has an Eval Recording" in done.output
     assert work.github.requests == []
+
+
+async def test_a_recording_that_was_added_to_can_still_be_published(work, tmp_path):
+    """The confirming Sample was drawn on the measured file itself instead of on a copy. The
+    message gives the command that gets that file back, into a file of its own: an earlier copy
+    can hold Samples paid for since."""
+    folder = tmp_path / "my runs $HOME; x"
+    folder.mkdir()
+    work.recording = work.recording.rename(folder / work.recording.name)
+    earlier = folder / "working.measured.jsonl"
+    earlier.write_text("paid for\n")
+    measured = work.recording.read_bytes()
+    more = Run(work.recording, "confirm")
+    await more.evaluate_samples((work.dataset, work.baseline), 4)
+    assert work.recording.read_bytes().startswith(measured)
+    before = work.baseline.read_bytes()
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert work.github.requests == []
+    assert work.baseline.read_bytes() == before
+    [command] = [line for line in done.output.splitlines() if line.strip().startswith("head ")]
+    subprocess.run(command, shell=True, check=True, cwd=tmp_path)
+    assert earlier.read_text() == "paid for\n"
+    [copy] = set(folder.iterdir()) - {earlier, work.recording}
+    assert copy.read_bytes() == measured
+    assert f"--recording {shlex.quote(str(copy))}" in done.output
+    assert work.publish(copy).exit_code == 0
+
+
+async def test_a_recording_that_is_another_one_has_no_such_way_back(work):
+    _tamper(work, ANSWER, "another answer")
+    work.recording.write_bytes(work.recording.read_bytes().replace(b"another answer", b"edited"))
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert "is not the Eval Recording the baseline was measured from" in done.output
+    assert "head -n" not in done.output
 
 
 # --- Secrets --------------------------------------------------------------------------------
