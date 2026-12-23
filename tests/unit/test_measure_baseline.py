@@ -83,6 +83,7 @@ class Files:
         self.recording = folder / "recording.jsonl"
         self.report = folder / "run.json"
         self.dataset = folder / "gold.json"
+        self.ledger = folder / "decision_ledger.jsonl"
         self.write_baseline(version="2.0.0", metrics={"faithfulness": 0.5}, pinned_model=MODEL)
 
     def write_baseline(self, **fields: Any) -> None:
@@ -94,12 +95,19 @@ class Files:
             "response": {"answer": "A."}, "usage": {}, "time": "2026-12-23T00:00:00+00:00",
             "latency_ms": 1.0,
         }  # fmt: skip
+        choice = {"choice": "hybrid", "confidence": 0.9, "probabilities": {"hybrid": 0.9}}
+        decisions = {
+            "route": {"route": {"type": "choice", **choice}},
+            "noul": {"relevant_0": {"type": "noul", "noul": 0.8}},
+        }
         results = [r for report in reports for r in report.results]
-        keys = [
-            key for r in results for key in (r.generation_key, r.judgment_key, *r.decision_keys)
-        ]
         with self.recording.open("a") as f:
-            f.writelines(json.dumps({**entry, "key": key}) + "\n" for key in keys if key)
+            for r in results:
+                lines = [{**entry, "key": k} for k in (r.generation_key, r.judgment_key) if k]
+                for key in r.decision_keys:
+                    kind = key.split()[0]
+                    lines.append({**entry, "key": key, "kind": kind, "response": decisions[kind]})
+                f.writelines(json.dumps(line) + "\n" for line in lines)
 
     def gold_set_hash(self) -> str:
         return gold_set_sha256(load_gold_set(self.dataset))
