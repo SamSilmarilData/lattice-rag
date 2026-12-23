@@ -18,7 +18,7 @@ from click.testing import CliRunner, Result
 
 from lattice_rag import cli
 from lattice_rag.eval.gold_set import GoldSet
-from lattice_rag.eval.hermetic import NoEntities
+from lattice_rag.eval.hermetic import _NoEntities
 
 ROOT = Path(__file__).resolve().parents[1]
 KEYS = ("TYPESAFE_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -42,7 +42,12 @@ def _invoke(*args: str) -> Result:
     return CliRunner().invoke(cli.main, list(args))
 
 
-def _setup(patch: pytest.MonkeyPatch, embedding_service: Any, key: str) -> None:
+def _setup(
+    patch: pytest.MonkeyPatch, embedding_service: Any, key: str, extractor: Any = _NoEntities
+) -> None:
+    # GLiNER is slow, and entities reach no prompt while graph context is off. Both commands must
+    # seed alike, though: LatticeDB's BM25 finds other Chunks in a database with entities
+    patch.setattr("lattice_rag.storage.extract.EntityExtractor", extractor)
     for name in KEYS:
         patch.setenv(name, key)
     for name in SETTINGS:
@@ -75,8 +80,6 @@ def measure(folder: Path, gold_set: GoldSet, embedding_service: Any) -> None:
         patch.setattr("typesafe_sdk.AsyncTypeSafeClient", fakes.FakeJev)
         patch.setitem(model_pool.ADAPTERS, groq, fakes._fake_answers(model_pool.ADAPTERS[groq]))
         patch.setitem(pinned_model.FIXED_PACE_SECONDS, groq, 0.0)
-        # Entities reach no prompt while graph context is off, and GLiNER is slow
-        patch.setattr("lattice_rag.storage.extract.EntityExtractor", NoEntities)
         files = ("--dataset", str(dataset), "--baseline", str(baseline))
         files += ("--recording", str(recording))
         ran = _invoke("eval", *files, "--samples", "2", "--output", str(report))
@@ -85,10 +88,16 @@ def measure(folder: Path, gold_set: GoldSet, embedding_service: Any) -> None:
         assert done.exit_code == 0, done.output
 
 
-def drift(folder: Path, embedding_service: Any, *args: str, key: str = "") -> Result:
+def drift(
+    folder: Path,
+    embedding_service: Any,
+    *args: str,
+    key: str = "",
+    extractor: Any = _NoEntities,
+) -> Result:
     """``lattice-rag drift`` against that baseline. The keys are ``key``: none, by default."""
     with pytest.MonkeyPatch.context() as patch:
-        _setup(patch, embedding_service, key)
+        _setup(patch, embedding_service, key, extractor)
         files = (
             "--dataset",
             str(folder / "gold.json"),

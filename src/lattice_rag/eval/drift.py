@@ -22,7 +22,7 @@ from lattice_rag.eval.cost import TokenEstimator
 from lattice_rag.eval.current_query import working_on
 from lattice_rag.eval.gate import Baseline, SampledMeasurement, load_baseline
 from lattice_rag.eval.gold_set import GoldQuery, GoldSet, gold_set_sha256
-from lattice_rag.eval.hermetic import NoEntities, detect_kernel_class
+from lattice_rag.eval.hermetic import detect_kernel_class
 from lattice_rag.eval.ledger import DecisionLedger, LedgerEntry, load_ledger_of
 from lattice_rag.eval.pinned_model import PinnedModel
 from lattice_rag.eval.plan import RunPlan
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from lattice_rag.orchestration.graph import RAGOrchestrator
     from lattice_rag.retrieval.embeddings import EmbeddingService
     from lattice_rag.storage.db import LatticeStore
+    from lattice_rag.storage.extract import EntityExtractor
 
 logger = structlog.get_logger(__name__)
 
@@ -103,16 +104,12 @@ class UnknownDriftError(Exception):
 
 
 def load_reference(
-    baseline_path: Path,
-    gold_set: GoldSet,
-    *,
-    graph_context: GraphContextMode,
-    forced: bool,
+    baseline_path: Path, gold_set: GoldSet, configured: GraphContextMode
 ) -> tuple[Baseline, DriftReference]:
     """The baseline at ``baseline_path``, and what to compare this checkout with on this CPU.
 
-    ``graph_context`` is the mode that applies, and ``forced`` whether it was asked for on the
-    command line instead of coming from the configuration.
+    ``configured`` is the graph context mode this checkout runs with by default. Pass ``OFF``
+    when the caller forces a mode instead.
 
     Raises:
         BaselineError: The baseline or its ledger is malformed (or they do not match).
@@ -124,14 +121,11 @@ def load_reference(
     ledger = load_ledger_of(baseline_path, baseline)
     kernel_class = detect_kernel_class()
     prompts = _prompts(baseline.sampled, baseline.version, gold_set, kernel_class)
-    # `on` adds its rule to every prompt, whatever the graph. In every other case only the graph
-    # itself tells whether a prompt moved
-    if graph_context is not GraphContextMode.OFF and not (
-        forced and graph_context is GraphContextMode.ON
-    ):
+    # Decided in #71 §9: a new default needs its own look (#65), not a list of changed prompts
+    if configured is not GraphContextMode.OFF:
         raise UnknownDriftError(
-            f"graph context is `{graph_context}`, and this check seeds no entities, so it cannot "
-            "build those prompts"
+            f"GRAPH_CONTEXT_IN_PROMPT is `{configured}`; name a mode with --graph-context to "
+            "compare it"
         )
     assert kernel_class is not None, "the baseline covers it"
     return baseline, DriftReference(kernel_class, ledger, prompts)
@@ -154,12 +148,19 @@ def _prompts(
 
 
 async def seed_corpus(
-    store: LatticeStore, embedding_service: EmbeddingService, gold_set: GoldSet
+    store: LatticeStore,
+    embedding_service: EmbeddingService,
+    extractor: EntityExtractor,
+    gold_set: GoldSet,
 ) -> None:
-    """Seed ``store`` without entities, as the Hermetic Tier does: they change no Chunk, and
-    reach no prompt while graph context is off."""
+    """Seed ``store`` exactly as the eval that measured the baseline did.
+
+    Entities matter even while graph context is off: LatticeDB's BM25 finds other Chunks in a
+    database without them. Seeded without, 2 of the Gold Set's 80 generated queries came out
+    unresolved on unmodified code (2026-12-23, ARM).
+    """
     ingester = DocumentIngester(
-        store=store, embedding_service=embedding_service, extractor=NoEntities()
+        store=store, embedding_service=embedding_service, extractor=extractor
     )
     for doc in gold_set.corpus:
         await ingester.ingest(doc_id=doc.document_id, title=doc.title, text=doc.text)
@@ -250,7 +251,7 @@ def _stand_in(
     )
 
 
-def drift_lines(report: DriftReport, *, graph_forced_on: bool = False) -> list[str]:
+def drift_lines(report: DriftReport) -> list[str]:
     """The report in words: the affected queries, then what they come to."""
     lines = []
     affected = report.affected
@@ -270,10 +271,7 @@ def drift_lines(report: DriftReport, *, graph_forced_on: bool = False) -> list[s
         f"({len(changed)} changed, {len(unresolved)} unresolved)"
     )
     if affected:
-        without = ", without the graph's own" if graph_forced_on else ""
-        lines.append(
-            f"Answering them again: ~{report.tokens:,} generation tokens per Sample{without}"
-        )
+        lines.append(f"Answering them again: ~{report.tokens:,} generation tokens per Sample")
     if unresolved:
         lines.append(
             "Unresolved: the prompt depends on a decision Jev has not been asked for. Tokens "

@@ -290,7 +290,9 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
 
 **Affected** is changed plus unresolved. Each affected query is listed with its Slice, Route and estimated generation tokens; for an unresolved one the Route and tokens assume the Expected Route and that Noul keeps every candidate. Queries without a prompt, such as greetings, are not counted.
 
-The result is **unknown**, never unchanged, when the baseline is version 2 (the committed one, until #83), does not cover this Kernel Class or was measured on another Gold Set, and when graph context is enabled by configuration: the command seeds no entities, so it cannot build those prompts. `--graph-context on` compares as if it were enabled. Every prompt then differs, so no query is unchanged, but the token estimate leaves the graph out. `--graph-context relational` is unknown.
+The result is **unknown**, never unchanged, when the baseline is version 2 (the committed one, until #83), does not cover this Kernel Class or was measured on another Gold Set, and when graph context is enabled by configuration (#71 §9; #65 decides what to do if it changes that default). `--graph-context on` or `relational` compares as if that mode were enabled; with `on` every prompt differs, so no query is unchanged.
+
+The command seeds its database with entities, as the Live Tier does and unlike the Hermetic Tier. Entities reach no prompt while graph context is off, but LatticeDB's BM25 returns other Chunks in a database without them: seeded that way, unmodified code showed 2 of 80 queries as unresolved (measured 2026-12-23 on ARM).
 
 Drift is information: the command exits 0 whatever it finds. It exits 1 when the baseline or the ledger is missing or malformed, or when the ledger lacks a decision the baseline used. The baseline is the reference, so drift that is already on `main` shows too. Running it in the PR gate is planned (#84).
 

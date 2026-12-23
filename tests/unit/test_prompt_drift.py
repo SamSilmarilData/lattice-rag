@@ -22,7 +22,9 @@ from click.testing import CliRunner, Result
 
 from lattice_rag import cli
 from lattice_rag.eval import gold_set as gold_set_module
+from lattice_rag.eval.hermetic import _NoEntities
 from lattice_rag.retrieval.embeddings import EmbeddingService
+from lattice_rag.storage.db import EntityData, RelationData
 from tests import drift_workflow
 from tests.unit.test_hermetic_tier import WordHashEmbedder, WordOverlapReranker, _q, gold_set
 
@@ -76,8 +78,8 @@ def files(measured: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     return Path(shutil.copytree(measured, tmp_path / "files"))
 
 
-def drift(files: Path, *args: str, broken_for: str | None = None, key: str = "") -> Result:
-    result = drift_workflow.drift(files, models(broken_for), *args, key=key)
+def drift(files: Path, *args: str, broken_for: str | None = None, **options: Any) -> Result:
+    result = drift_workflow.drift(files, models(broken_for), *args, **options)
     assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
     return result
 
@@ -187,11 +189,25 @@ def test_forcing_graph_context_on_leaves_no_query_unchanged(files):
     result = drift(files, "--graph-context", "on")
 
     assert affected(result) == dict.fromkeys(GENERATED, "changed")
-    assert "without the graph" in result.output
 
 
-def test_forcing_relational_graph_context_is_unknown(files):
-    _unknown(drift(files, "--graph-context", "relational"), "entities")
+class PulsarEntities(_NoEntities):
+    """Finds one relation, in the Chunks about pulsars."""
+
+    def extract_entities_batch(self, texts: list[str]) -> list[list[EntityData]]:
+        found = [EntityData("Pulsar", "Object"), EntityData("Neutron star", "Object")]
+        return [found if "Pulsars are" in text else [] for text in texts]
+
+    def extract_triples(self, text: str, entities: list[EntityData]) -> list[RelationData]:
+        return [RelationData("Pulsar", "Neutron star", "IS_A")] if entities else []
+
+
+def test_relational_graph_context_changes_the_queries_that_get_relations(files):
+    """The command seeds entities, as the measured run did."""
+    result = drift(files, "--graph-context", "relational", extractor=PulsarEntities)
+
+    assert affected(result)["q_pulsar"] == "changed"
+    assert affected(drift(files, "--graph-context", "relational")) == {}
 
 
 @pytest.mark.parametrize("mode", ["on", "relational"])
@@ -199,7 +215,7 @@ def test_graph_context_on_by_default_is_unknown(files, monkeypatch, mode):
     monkeypatch.setattr("tests.drift_workflow.SETTINGS", ())
     monkeypatch.setenv("GRAPH_CONTEXT_IN_PROMPT", mode)
 
-    _unknown(drift(files), "entities")
+    _unknown(drift(files), f"GRAPH_CONTEXT_IN_PROMPT is `{mode}`")
     assert affected(drift(files, "--graph-context", "off")) == {}
 
 
