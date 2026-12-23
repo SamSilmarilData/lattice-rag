@@ -18,6 +18,7 @@ every threshold the gate applies, so the gate's rules are visible in one place:
                          "answer_relevance": float, "answer_correctness": float}},
   "known_good": [str, ...],                          # Gold Set ids that cleared the floor in
                                                      # both Samples
+  "notes": [str, ...],                               # one line per accepted change (#85)
   "sampled": {                                       # see SampledMeasurement
      "recording": {"file": str, "sha256": str,
                    "published": {"tag": str, "asset": str, "sha256": str}},  # once published
@@ -25,10 +26,12 @@ every threshold the gate applies, so the gate's rules are visible in one place:
      "queries": {id: {metric: [float, float]}},      # one score per Sample
      "requests": {kernel_class: {id: {...}}},        # see QueryRequests
      "noise": {metric: float}, "tolerance_rule": str,
+     "pinned_model": str, "routes": [str, ...],      # what it was measured with
      "route_accuracy_samples": [float, ...], "route_accuracy": float | null}}
 ```
 
-``lattice-rag measure-baseline`` writes all of it from two Samples (``eval/measurement.py``)
+``lattice-rag measure-baseline`` writes all of it from two Samples (``eval/measurement.py``),
+and ``accept-baseline`` replaces the results of the queries a deliberate change affected,
 except the floors and the per-query pass thresholds, which are policy and are set by hand.
 ``known_good`` lets the gate fail on new failures rather than on every hard query.
 
@@ -168,9 +171,13 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     queries: dict[str, dict[str, list[float]]]
     # Kernel Class -> Gold Set id -> what was sent for it. The first class is the measured one
     requests: dict[str, dict[str, QueryRequests]]
-    # Metric -> standard deviation of one query's score between Samples
+    # Metric -> standard deviation of one query's score between Samples, at the last full measure
     noise: dict[str, float]
     tolerance_rule: str
+    # The baseline's ``pinned_model`` and the Route set of the time. The first can be edited
+    # and the second is code; once either differs, only a full re-measure gives a baseline
+    pinned_model: str
+    routes: list[str]
     route_accuracy_samples: list[float] = []  # advisory: never part of the tolerance
     route_accuracy: float | None = None
 
@@ -202,6 +209,8 @@ class Baseline(msgspec.Struct, frozen=True):
     # The Pinned Eval Model every Live Tier answer comes from, as an LLM_POOL member
     # (``provider:model[@thinking]``). None: the default Model Pool's first member.
     pinned_model: str | None = None
+    # Which changes were accepted since the last full measure, and why if the gate failed
+    notes: list[str] = []
 
     def pinned_label(self) -> str | None:
         """The Pinned Eval Model as reports name it (``provider:model``), if there is one.

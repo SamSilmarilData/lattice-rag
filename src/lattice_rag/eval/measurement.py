@@ -1,8 +1,11 @@
-"""Measuring a version 3 baseline from two Samples of one Live Tier run (#79).
+"""Measuring a version 3 baseline from two Samples of one Live Tier run (#79), and accepting a
+deliberate change into it (#85).
 
 ``lattice-rag eval --samples 2 --output run.json`` draws the Samples and ``lattice-rag
 measure-baseline run.json`` turns them into a baseline that says what it measured: the Pinned
 Eval Model, the Eval Recording, each query's scores and prompt, and each metric's noise.
+``lattice-rag accept-baseline run.json`` takes the same kind of run after a change and replaces
+only the results of the queries the change affected.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, get_args
 
 import msgspec
 
@@ -28,16 +31,20 @@ from lattice_rag.eval.gate import (
     QueryRequests,
     RecordingRef,
     SampledMeasurement,
+    apply_gate,
     judged_scores,
     load_baseline,
+    queries_to_redraw,
 )
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
-from lattice_rag.eval.ledger import DecisionLedger, ledger_beside
+from lattice_rag.eval.ledger import DecisionLedger, LedgerEntry, ledger_beside, load_ledger_of
 from lattice_rag.eval.recording import EvalRecording
+from lattice_rag.vocabulary import Route
 
 BASELINE_VERSION: Final = "3.0.0"
 BASELINE_SAMPLES: Final = 2
 MIN_TOLERANCE: Final = 0.01
+ROUTES: Final[tuple[str, ...]] = get_args(Route)
 TOLERANCE_RULE: Final = (
     "max_regression_delta = 2 x the standard error of a mean difference when every query is "
     "redrawn with one candidate Sample, sd x sqrt((1/2 + 1/1) / n), for the metric where it is "
@@ -75,61 +82,38 @@ def measure_baseline(
             left as it was.
     """
     baseline = load_baseline(path)
-    drawn = [r.sample for r in reports]
-    if drawn != list(range(BASELINE_SAMPLES)):
-        raise BaselineError(
-            f"A baseline is measured from Samples 0 and 1 of one run, and this report holds "
-            f"{', '.join(map(str, drawn)) or 'none'}. Draw them with `lattice-rag eval "
-            f"--samples {BASELINE_SAMPLES} --output <file>`: recorded Samples are replayed."
-        )
-    for report in reports:
-        _refuse_unless_whole(report)
-    model = _pinned_label(baseline, reports)
-    kernel = _kernel_class(reports)
-    judged = [{r.query_id or "": judged_scores(r) for r in report.results} for report in reports]
-    first, second = judged
-    if {q: set(s) for q, s in first.items()} != {q: set(s) for q, s in second.items()}:
-        raise BaselineError("The two Samples cover different queries or metrics.")
-    used = gold_set_sha256(gold_set)
-    if any(r.gold_set_sha256 != used for r in reports):
-        raise BaselineError(
-            "This run used another Gold Set than the one given here: a different --dataset, or "
-            "the file was edited since."
-        )
+    model, kernel, judged = _whole_samples(baseline, reports, gold_set)
     recording = _recording_behind(recording_path, reports)
     requests = _requests(reports)
 
-    queries = {
-        q: {m: [scores[q][m] for scores in judged] for m in first[q]}
-        for q in first  # in Gold Set order
-    }
+    queries = _per_query(judged)
     summary = _summarize(queries)
-    accuracies = [r.route_accuracy for r in reports if r.route_accuracy is not None]
+    accuracies, accuracy = _route_accuracy(reports)
+    pinned = baseline.pinned_model or model
     sampled = SampledMeasurement(
         recording=recording,
         gold_set_version=gold_set.version,
-        gold_set_sha256=used,
+        gold_set_sha256=gold_set_sha256(gold_set),
         queries=queries,
         requests={kernel: requests},
         noise=summary.noise,
         tolerance_rule=TOLERANCE_RULE,
+        pinned_model=pinned,
+        routes=list(ROUTES),
         route_accuracy_samples=accuracies,
-        route_accuracy=round(statistics.fmean(accuracies), 4) if accuracies else None,
+        route_accuracy=accuracy,
     )
     floor = baseline.gate_thresholds.min_query_floor
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("measurement", None)
+    data.pop("notes", None)  # they are about results that are replaced here
     data |= {
         "version": next_version(baseline),
         "updated_at": measured_at,
         "total_queries": len(queries),
-        "pinned_model": baseline.pinned_model or model,
+        "pinned_model": pinned,
         "metrics": summary.means,
-        "known_good": [
-            q
-            for q, scores in queries.items()
-            if all(s >= floor for draws in scores.values() for s in draws)
-        ],
+        "known_good": [q for q, scores in queries.items() if _clears(scores, floor)],
         "sampled": msgspec.to_builtins(sampled),
     }
     data["gate_thresholds"]["max_regression_delta"] = summary.tolerance
@@ -183,6 +167,225 @@ def add_kernel_class(
     data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
     data["sampled"]["recording"] = msgspec.to_builtins(recording)
     return write_baseline(path, data, ledger), kernel
+
+
+@dataclass(frozen=True)
+class Accepted:
+    """What :func:`accept_change` changed."""
+
+    baseline: Baseline
+    queries: list[str]  # the affected ones, whose results were replaced
+    dropped_classes: list[str]
+
+
+def accept_change(
+    path: Path,
+    reports: Sequence[EvalRunResponse],
+    recording_path: Path,
+    gold_set: GoldSet,
+    accepted_at: str,
+    reason: str | None = None,
+) -> Accepted:
+    """Replace the results of the queries that ``reports`` sent something new for.
+
+    ``reports`` are what :func:`measure_baseline` takes: two complete Samples of all of
+    ``gold_set``. Made on a copy of the baseline's recording, they replay every other query, whose
+    entries stay as they are. A query is affected when a generation request, a judge request, or
+    a Route or Noul decision of either Sample differs from the recorded one.
+
+    The means and Route Accuracy follow from the new results. The noise and the tolerance stay
+    those of the last full measure, so an accepted change does not loosen the gate it is judged
+    by. Every other Kernel Class is dropped: what it sends for the affected queries is not known
+    any more. The replaced decisions stay in the Decision Ledger until :func:`prune_ledger`.
+
+    Raises:
+        BaselineError: The run is not such a run or changed nothing, the model, Gold Set or Route
+            set is not the measured one, or the gate fails and there is no ``reason``. The files
+            are left as they were.
+    """
+    baseline = load_baseline(path)
+    sampled = baseline.sampled
+    if sampled is None:
+        raise BaselineError(f"{path} is no version 3 baseline: measure one first.")
+    _refuse_another_basis(baseline, sampled, reports, gold_set)
+    _, kernel, judged = _whole_samples(baseline, reports, gold_set)
+    measured_class = next(iter(sampled.requests))
+    if kernel != measured_class:
+        raise BaselineError(
+            f"The baseline was measured on Kernel Class {measured_class}, and this run is from "
+            f"{kernel}: make the run on {measured_class}, or measure a new baseline here."
+        )
+    scores = _per_query(judged)
+    if set(scores) != set(sampled.queries):
+        raise BaselineError("This run does not cover the baseline's queries.")
+    recording = _recording_behind(recording_path, reports)
+    requests = _requests(reports)
+    recorded = sampled.requests[kernel]
+    affected = [q for q in sampled.queries if requests[q] != recorded[q]]
+    if not affected:
+        raise BaselineError(
+            "Every query sent what the baseline recorded, so there is nothing to accept."
+        )
+    _refuse_moved(sampled, scores, requests, recorded)
+    kept = {q: requests[q] for q in sampled.queries if q not in affected}
+    used = load_ledger_of(path, baseline)
+    decided = _decisions(kept, recording_path).entries()
+    if other := sorted({e.query_id for e in decided if used.lookup(e.key) != e}):
+        raise BaselineError(
+            f"This Eval Recording holds other Route or Noul decisions for {', '.join(other)} than "
+            "the baseline's: make the run on a copy of the baseline's recording."
+        )
+    failures = _gate_failures(baseline, reports, gold_set, kernel)
+    reason = (reason or "").strip()
+    if failures and not reason:
+        raise BaselineError(
+            f"The gate fails for this run ({'; '.join(failures)}). To accept it all the same, say "
+            "why with --reason."
+        )
+
+    dropped = [k for k in sampled.requests if k != kernel]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    updated = data["sampled"]
+    for q in affected:
+        updated["queries"][q] = scores[q]
+        updated["requests"][kernel][q] = msgspec.to_builtins(requests[q])
+    updated["requests"] = {kernel: updated["requests"][kernel]}
+    updated["recording"] = msgspec.to_builtins(recording)
+    updated["route_accuracy_samples"], updated["route_accuracy"] = _route_accuracy(reports)
+    floor = baseline.gate_thresholds.min_query_floor
+    known_good = set(baseline.known_good or ())
+    note = f"{accepted_at}: accepted {len(affected)} of {len(scores)} queries"
+    note += f" ({', '.join(affected)}) on {kernel}."
+    note += f" Dropped Kernel Classes: {', '.join(dropped)}." if dropped else ""
+    note += f" The gate failed ({'; '.join(failures)})." if failures else ""
+    note += f" Reason: {reason}" if reason else ""
+    data |= {
+        "version": next_version(baseline),
+        "updated_at": accepted_at,
+        "metrics": _summarize(updated["queries"]).means,
+        "known_good": [
+            q
+            for q in sampled.queries
+            if (_clears(scores[q], floor) if q in affected else q in known_good)
+        ],
+        "notes": [*baseline.notes, note],
+    }
+    # An affected query's new answer wins over a leftover one to the same request
+    ledger = _decisions({q: requests[q] for q in affected}, recording_path)
+    ledger |= DecisionLedger.load(ledger_beside(path))
+    return Accepted(write_baseline(path, data, ledger), affected, dropped)
+
+
+def prune_ledger(path: Path) -> list[LedgerEntry]:
+    """Remove the decisions that no Kernel Class of the baseline at ``path`` uses from the
+    Decision Ledger beside it, and return them.
+
+    Raises:
+        BaselineError: The baseline is not version 3, or the ledger is missing or malformed or
+            lacks a decision the baseline used. The files are left as they were.
+    """
+    baseline = load_baseline(path)
+    if baseline.sampled is None:
+        raise BaselineError(f"{path} is no version 3 baseline, so no Decision Ledger is its own.")
+    used = load_ledger_of(path, baseline)
+    held = DecisionLedger.load(ledger_beside(path))
+    removed = [e for e in held.entries() if used.lookup(e.key) is None]
+    if removed:
+        write_baseline(path, json.loads(path.read_text(encoding="utf-8")), used)
+    return removed
+
+
+def _refuse_another_basis(
+    baseline: Baseline,
+    sampled: SampledMeasurement,
+    reports: Sequence[EvalRunResponse],
+    gold_set: GoldSet,
+) -> None:
+    """Refuse a change after which no recorded result stands (ADR-0007): the kept ones would be
+    of another model, Gold Set or Route set than the new ones."""
+    changed = []
+    if baseline.pinned_model != sampled.pinned_model:
+        changed.append(
+            f"it was measured with {sampled.pinned_model}, and now pins {baseline.pinned_model}"
+        )
+    # An arm that named its model changed nothing: _pinned_label says how to run it instead
+    ran = {r.pinned_model for r in reports if r.arm is None or not r.arm.model_named}
+    if other := sorted(m or "the Model Pool" for m in ran - {baseline.pinned_label()}):
+        changed.append(f"it pins {baseline.pinned_label()}, and {', '.join(other)} answered")
+    if gold_set_sha256(gold_set) != sampled.gold_set_sha256:
+        changed.append("the Gold Set is not the one it was measured on")
+    if set(ROUTES) != set(sampled.routes):
+        changed.append(f"the Routes were {', '.join(sampled.routes)} and are {', '.join(ROUTES)}")
+    if changed:
+        raise BaselineError(
+            f"This cannot be accepted into the baseline: {'; '.join(changed)}. A full re-measure "
+            "is needed: `lattice-rag eval --samples 2`, then `lattice-rag measure-baseline`."
+        )
+
+
+def _refuse_moved(
+    sampled: SampledMeasurement,
+    scores: Mapping[str, Mapping[str, Sequence[float]]],
+    requests: Mapping[str, QueryRequests],
+    recorded: Mapping[str, QueryRequests],
+) -> None:
+    """Refuse a run in which the same answers to the same requests scored otherwise. The gate
+    counts such a query as unchanged, and the kept scores would not be those of this code."""
+    moved = [
+        q
+        for q, sent in requests.items()
+        if (sent.generation, sent.judgments) == (recorded[q].generation, recorded[q].judgments)
+        and scores[q] != sampled.queries[q]
+    ]
+    if moved:
+        raise BaselineError(
+            f"{', '.join(moved)} sent what the baseline recorded and scored differently: the "
+            "scoring of recorded judgments changed, or this is another recording. A full "
+            "re-measure is needed; it replays what is recorded."
+        )
+
+
+def _gate_failures(
+    baseline: Baseline, reports: Sequence[EvalRunResponse], gold_set: GoldSet, kernel: str
+) -> list[str]:
+    """Why each Sample fails ``baseline``'s gate, if it does. The gate is applied here again: a
+    report's own verdict can be of another baseline file, or of one edited since."""
+    by_id = {q.id: q for q in gold_set.queries}
+    failures = []
+    for report in reports:
+        redrawn = {r.query_id for r in report.redraws}
+        if redrawn != set(queries_to_redraw(report.results, baseline, kernel)):
+            raise BaselineError(
+                f"Sample {report.sample} was gated on another baseline: other Known-Good Queries "
+                "were redrawn than this one asks for. Make the run again with this --baseline; "
+                "recorded calls replay."
+            )
+        gated = apply_gate(
+            [by_id[r.query_id or ""] for r in report.results],
+            report.results,
+            baseline,
+            kernel_class=kernel,
+            gold_set=report.gold_set_sha256,
+            redraws=report.redraws,
+        )
+        if gated.passed_gate:
+            continue
+        tolerance = baseline.gate_thresholds.max_regression_delta
+        why = [
+            f"{metric} {d.mean:+.4f} with a tolerance of {tolerance}"
+            for metric, d in gated.metric_differences.items()
+            if d.mean < -tolerance
+        ]
+        if gated.floor_failures:
+            why.append(f"below the floor: {', '.join(gated.floor_failures)}")
+        failures.append(f"Sample {report.sample}: {', '.join(why)}")
+    return failures
+
+
+def _route_accuracy(reports: Sequence[EvalRunResponse]) -> tuple[list[float], float | None]:
+    """Route Accuracy of each Sample that has one, and their mean."""
+    accuracies = [r.route_accuracy for r in reports if r.route_accuracy is not None]
+    return accuracies, round(statistics.fmean(accuracies), 4) if accuracies else None
 
 
 def _decisions(requests: Mapping[str, QueryRequests], recording_path: Path) -> DecisionLedger:
@@ -277,6 +480,52 @@ def _summarize(queries: Mapping[str, Mapping[str, Sequence[float]]]) -> _Summary
     # The inner round drops floating-point dust that would push a whole hundredth up by one
     tolerance = max(MIN_TOLERANCE, math.ceil(round(widest * 100, 6)) / 100)
     return _Summary(means, noise, tolerance)
+
+
+def _whole_samples(
+    baseline: Baseline, reports: Sequence[EvalRunResponse], gold_set: GoldSet
+) -> tuple[str, str, list[dict[str, dict[str, float]]]]:
+    """Refuse anything but Samples 0 and 1 of all of ``gold_set``, complete, from one model and
+    on one Kernel Class.
+
+    Returns:
+        The model, the Kernel Class and, per Sample, each query's scores.
+    """
+    drawn = [r.sample for r in reports]
+    if drawn != list(range(BASELINE_SAMPLES)):
+        raise BaselineError(
+            f"A baseline is measured from Samples 0 and 1 of one run, and this report holds "
+            f"{', '.join(map(str, drawn)) or 'none'}. Draw them with `lattice-rag eval "
+            f"--samples {BASELINE_SAMPLES} --output <file>`: recorded Samples are replayed."
+        )
+    for report in reports:
+        _refuse_unless_whole(report)
+    model = _pinned_label(baseline, reports)
+    kernel = _kernel_class(reports)
+    judged = [{r.query_id or "": judged_scores(r) for r in report.results} for report in reports]
+    first, second = judged
+    if {q: set(s) for q, s in first.items()} != {q: set(s) for q, s in second.items()}:
+        raise BaselineError("The two Samples cover different queries or metrics.")
+    used = gold_set_sha256(gold_set)
+    if any(r.gold_set_sha256 != used for r in reports):
+        raise BaselineError(
+            "This run used another Gold Set than the one given here: a different --dataset, or "
+            "the file was edited since."
+        )
+    return model, kernel, judged
+
+
+def _per_query(
+    judged: Sequence[Mapping[str, Mapping[str, float]]],
+) -> dict[str, dict[str, list[float]]]:
+    """Each query's scores per metric, one per Sample, in Gold Set order."""
+    first = judged[0]
+    return {q: {m: [scores[q][m] for scores in judged] for m in first[q]} for q in first}
+
+
+def _clears(scores: Mapping[str, Sequence[float]], floor: float) -> bool:
+    """Whether a query is Known-Good: every metric at or above ``floor`` in every Sample."""
+    return all(s >= floor for draws in scores.values() for s in draws)
 
 
 def _refuse_unless_whole(report: EvalRunResponse) -> None:

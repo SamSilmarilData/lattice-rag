@@ -1,7 +1,7 @@
 """The Prompt Drift workflow, run through its real commands: ``eval --samples 2``,
-``measure-baseline`` and ``drift``. Jev and the Pinned Eval Model are ``scripts/fake_eval.py``'s
-fakes; the caller chooses the local models. Used by the unit tests with fake ones and by the
-canary in ``tests/hermetic`` with the real ones.
+``measure-baseline``, ``accept-baseline`` and ``drift``. Jev and the Pinned Eval Model are
+``scripts/fake_eval.py``'s fakes; the caller chooses the local models. Used by the unit tests
+with fake ones and by the canary in ``tests/hermetic`` with the real ones.
 """
 
 from __future__ import annotations
@@ -57,15 +57,11 @@ def _setup(
     )
 
 
-def measure(folder: Path, gold_set: GoldSet, embedding_service: Any) -> None:
+def measure(
+    folder: Path, gold_set: GoldSet, embedding_service: Any, extractor: Any = _NoEntities
+) -> None:
     """Measure a version 3 baseline of ``gold_set`` in ``folder``, from fake answers."""
-    from lattice_rag.eval import pinned_model
-    from lattice_rag.generation import model_pool
-    from lattice_rag.vocabulary import GenerationProvider
-
-    fakes = fake_eval()
     dataset, baseline = folder / "gold.json", folder / "baseline.json"
-    recording, report = folder / "recording.jsonl", folder / "samples.json"
     dataset.write_bytes(msgspec.json.encode(gold_set))
     thresholds = dict.fromkeys(
         ("faithfulness", "context_precision", "answer_relevance", "answer_correctness"), 0.5
@@ -74,18 +70,43 @@ def measure(folder: Path, gold_set: GoldSet, embedding_service: Any) -> None:
     baseline.write_text(
         json.dumps({"version": "2.0.0", "pinned_model": MODEL, "gate_thresholds": gate})
     )
-    groq = GenerationProvider.GROQ
+    done = _update("measure-baseline", folder, embedding_service, extractor)
+    assert done.exit_code == 0, done.output
+
+
+def accept(
+    folder: Path, embedding_service: Any, *args: str, extractor: Any = _NoEntities
+) -> Result:
+    """Accept what this checkout sends now into that baseline."""
+    return _update("accept-baseline", folder, embedding_service, extractor, *args)
+
+
+def _update(
+    command: str, folder: Path, embedding_service: Any, extractor: Any, *args: str
+) -> Result:
+    """Run two Samples over the folder's recording with fake providers, then ``command``."""
+    from lattice_rag.eval import pinned_model
+    from lattice_rag.generation import model_pool
+    from lattice_rag.vocabulary import GenerationProvider
+
+    fakes, groq = fake_eval(), GenerationProvider.GROQ
+    report = str(folder / "samples.json")
     with pytest.MonkeyPatch.context() as patch:
-        _setup(patch, embedding_service, "fake")
+        _setup(patch, embedding_service, "fake", extractor)
         patch.setattr("typesafe_sdk.AsyncTypeSafeClient", fakes.FakeJev)
         patch.setitem(model_pool.ADAPTERS, groq, fakes._fake_answers(model_pool.ADAPTERS[groq]))
         patch.setitem(pinned_model.FIXED_PACE_SECONDS, groq, 0.0)
-        files = ("--dataset", str(dataset), "--baseline", str(baseline))
-        files += ("--recording", str(recording))
-        ran = _invoke("eval", *files, "--samples", "2", "--output", str(report))
+        files = (
+            "--dataset",
+            str(folder / "gold.json"),
+            "--baseline",
+            str(folder / "baseline.json"),
+        )
+        files += ("--recording", str(folder / "recording.jsonl"))
+        run = (*files, "--samples", "2", "--output", report, "--no-fail-on-regression")
+        ran = _invoke("eval", *run)
         assert ran.exit_code == 0, ran.output
-        done = _invoke("measure-baseline", str(report), *files)
-        assert done.exit_code == 0, done.output
+        return _invoke(command, report, *files, *args)
 
 
 def drift(

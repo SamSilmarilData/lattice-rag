@@ -1,0 +1,505 @@
+"""Accepting a deliberate change into the baseline, and pruning the Decision Ledger (#85).
+
+The seams are the ``accept-baseline`` and ``prune-ledger`` commands with the files they write.
+Runs come from the eval runner over a recording on disk with fake providers, as in
+test_per_query_gate.py.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import msgspec
+import pytest
+from click.testing import CliRunner, Result
+
+from lattice_rag import cli
+from lattice_rag.api.dtos import ExperimentArm
+from lattice_rag.eval import measurement
+from lattice_rag.eval.gate import load_baseline
+from lattice_rag.eval.gold_set import load_gold_set
+from lattice_rag.eval.publishing import prepare_recording
+from lattice_rag.vocabulary import RecordKind
+from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, write_files
+from tests.unit.test_per_query_gate import METRICS, REWORDED, Measured, _cpu
+
+pytestmark = pytest.mark.usefixtures("small_gold_sets")
+
+PUBLISHED = {"tag": "eval-baseline-3.0.0", "asset": "a.jsonl.gz", "sha256": "0"}
+
+
+@pytest.fixture(autouse=True)
+def on_arm(monkeypatch: pytest.MonkeyPatch) -> None:
+    _cpu(monkeypatch, "arm")
+
+
+class Accepting(Measured):
+    """A measured baseline, and the commands that change it."""
+
+    @property
+    def baseline(self) -> Path:
+        return self.files[1]
+
+    @property
+    def ledger(self) -> Path:
+        return self.folder / "decision_ledger.jsonl"
+
+    def data(self) -> Any:
+        return json.loads(self.baseline.read_text())
+
+    def ledger_keys(self) -> set[str]:
+        return {json.loads(line)["key"] for line in self.ledger.read_text().splitlines()}
+
+    def state(self) -> tuple[bytes, bytes]:
+        return self.baseline.read_bytes(), self.ledger.read_bytes()
+
+    def accept(self, reports: Any, *options: str) -> Result:
+        run = self.folder / "accept.json"
+        run.write_bytes(msgspec.json.encode(reports))
+        args = ["--baseline", str(self.baseline), "--dataset", str(self.files[0])]
+        args += ["--recording", str(self.path), *options]
+        return CliRunner().invoke(cli.main, ["accept-baseline", str(run), *args])
+
+    def refused(self, reports: Any, *options: str) -> str:
+        """The message of a refusal that changed nothing."""
+        before = self.state()
+        done = self.accept(reports, *options)
+        assert done.exit_code == 1, done.output
+        assert self.state() == before
+        return " ".join(done.output.split())
+
+    def prune(self) -> Result:
+        return CliRunner().invoke(cli.main, ["prune-ledger", "--baseline", str(self.baseline)])
+
+
+@pytest.fixture
+async def work(tmp_path: Path) -> Accepting:
+    """q1 scored 0.9 and 0.7, q4 0.9 and 0.3 (below the floor), the rest 0.8 twice."""
+    work = Accepting(tmp_path)
+    await work.measure({"q1": {0: 0.9, 1: 0.7}, "q4": {0: 0.9, 1: 0.3}})
+    return work
+
+
+async def test_only_the_affected_query_is_paid_for_and_replaced(work):
+    """By hand: q2 goes from 0.8 twice to 0.9 and 1.0, so the faithfulness mean goes from
+    (0.8 + 0.8 + 0.8 + 0.6) / 4 = 0.75 to (0.8 + 0.95 + 0.8 + 0.6) / 4 = 0.7875."""
+    before, old_ledger = work.data(), work.ledger.read_text().splitlines()
+    assert before["metrics"]["faithfulness"] == 0.75
+
+    reports = await work.gate_samples(2, "new", {"q2": {0: 0.9, 1: 1.0}}, chunks=REWORDED)
+    assert work.run.groq.questions == ["q2", "q2"]
+    done = work.accept(reports)
+
+    assert done.exit_code == 0, done.output
+    assert "Accepted 1 of 5 queries: q2" in done.output
+    after = work.data()
+    assert after["metrics"]["faithfulness"] == 0.7875
+    sampled, was = after["sampled"], before["sampled"]
+    assert sampled["queries"].pop("q2") == dict.fromkeys(METRICS, [0.9, 1.0])
+    del was["queries"]["q2"]
+    accepted = sampled["requests"]["arm"].pop("q2")
+    old = was["requests"]["arm"].pop("q2")
+    sent = [next(r for r in report.results if r.query_id == "q2") for report in reports]
+    assert accepted == {
+        "generation": [r.generation_key for r in sent],
+        "judgments": [r.judgment_key for r in sent],
+        "decisions": [r.decision_keys for r in sent],
+    }
+    assert not {*accepted["generation"], *accepted["judgments"]} & {
+        *old["generation"], *old["judgments"],
+    }  # fmt: skip
+    # Every other entry, in the same order and the same bytes
+    for part in ("queries", "requests"):
+        assert json.dumps(sampled[part]) == json.dumps(was[part])
+    new_ledger = work.ledger.read_text().splitlines()
+    assert set(old_ledger) < set(new_ledger)
+    assert set(accepted["decisions"][0]) <= work.ledger_keys()
+    # What a full measure derives stays: an accepted change must not widen its own gate
+    assert (sampled["noise"], sampled["tolerance_rule"]) == (was["noise"], was["tolerance_rule"])
+    assert after["gate_thresholds"] == before["gate_thresholds"]
+
+
+# q2 at 0.6 in both Samples: 0.2 below its baseline, which is 0.05 of the mean over four queries
+WORSE: Any = {"q2": {0: 0.6, 1: 0.6}}
+
+
+def _tolerance(work: Accepting, value: float) -> None:
+    work.edit(lambda d: d["gate_thresholds"].update(max_regression_delta=value))
+
+
+async def test_the_accepted_change_is_what_the_next_run_is_compared_with(work):
+    accepted = await work.gate_samples(2, "new", chunks=REWORDED)
+    assert work.accept(accepted).exit_code == 0
+
+    replayed = await work.gate_samples(2, "later", chunks=REWORDED, may_call=frozenset())
+
+    for report in replayed:
+        assert report.passed_gate is True
+        assert [r.changed for r in report.results] == [False] * 5
+
+
+@pytest.mark.parametrize("rescored", [False, True])
+async def test_a_change_that_reached_the_model_alike_replaces_only_the_decisions(
+    tmp_path, rescored
+):
+    """Noul was asked about another candidate and dropped it, as it did the one before, so every
+    prompt is the same. Prompt Drift needs the new decision to know that. The gate sees no
+    difference then, so scores that moved all the same are refused, as for any other query."""
+
+    def drop_the_first(run: Any) -> None:
+        run.jev[RecordKind.NOUL].reply = lambda answers: [
+            a.update(noul=0.1 if name.endswith("_0") else 0.9) for name, a in answers.items()
+        ]
+
+    work = Accepting(tmp_path)
+    first = Run(work.path, "first")
+    drop_the_first(first)
+    work._write(await first.evaluate_samples(work.files, 2))
+    before = work.data()
+    again = Run(work.path, "new", chunks={**CHUNKS, "shared": "Another candidate."})
+    drop_the_first(again)
+    reports = await again.evaluate_samples(work.files, 2)
+    assert again.groq.bodies == []
+    if rescored:
+        reports[0].results[0].faithfulness = 0.123
+        assert REMEASURE in work.refused(reports)
+        return
+
+    assert "Accepted 4 of 5 queries: q1, q2, q3, q4" in work.accept(reports).output
+
+    after = work.data()
+    assert after["sampled"]["queries"] == before["sampled"]["queries"]
+    for q, sent in after["sampled"]["requests"]["arm"].items():
+        was = before["sampled"]["requests"]["arm"][q]
+        assert (sent["generation"], sent["judgments"]) == (was["generation"], was["judgments"])
+        assert (sent["decisions"] == was["decisions"]) is (q == "hi")
+
+
+async def test_the_updated_baseline_is_ready_to_publish(work):
+    """Its recording holds the kept entries and the new ones."""
+    work.edit(lambda d: d["sampled"]["recording"].update(published=PUBLISHED))
+
+    assert work.accept(await work.gate_samples(2, "new", chunks=REWORDED)).exit_code == 0
+
+    baseline = load_baseline(work.baseline)
+    assert baseline.version == "3.1.0"  # 3.0.0 is the tag of the published one
+    assert baseline.sampled is not None
+    assert baseline.sampled.recording.published is None
+    ready = prepare_recording(baseline, work.path, load_gold_set(work.files[0]), [])
+    # Per Sample four Routes, four Noul decisions, four answers and four judgments, and the
+    # greeting's one judgment. Left out are the Noul decision, answer and judgment that q2 had in
+    # each Sample; its Route was asked for in the same words
+    assert (ready.entries, ready.dropped) == (33, 6)
+
+
+# --- Refused --------------------------------------------------------------------------------
+
+
+async def test_a_failed_gate_is_accepted_only_with_a_reason_that_is_kept(work):
+    _tolerance(work, 0.04)
+    reports = await work.gate_samples(2, "new", WORSE, chunks=REWORDED)
+
+    why = work.refused(reports)
+    assert "The gate fails" in why
+    assert "Sample 0" in why and "Sample 1" in why
+    assert "faithfulness -0.0500" in why
+    assert "--reason" in why
+    assert "The gate fails" in work.refused(reports, "--reason", "  ")
+    done = work.accept(reports, "--reason", "Shorter Chunks, half the tokens")
+
+    assert done.exit_code == 0, done.output
+    [note] = work.data()["notes"]
+    assert "Shorter Chunks, half the tokens" in note
+    assert "q2" in note and "gate failed" in note
+    assert load_baseline(work.baseline).notes == [note]
+
+
+async def test_one_failing_sample_is_a_failed_gate(work):
+    _tolerance(work, 0.04)
+    reports = await work.gate_samples(2, "new", {"q2": {1: 0.6}}, chunks=REWORDED)
+
+    why = work.refused(reports)
+
+    assert "Sample 1" in why and "Sample 0" not in why
+
+
+async def test_a_known_good_query_below_the_floor_is_a_failed_gate(work):
+    _tolerance(work, 1.0)
+    low: Any = {"q2": dict.fromkeys(range(4), 0.1)}
+
+    why = work.refused(await work.gate_samples(2, "new", low, chunks=REWORDED))
+
+    assert "below the floor: q2" in why
+
+
+async def test_the_gate_is_that_of_the_baseline_being_changed(work):
+    """The reports say they passed, by a tolerance the baseline no longer has."""
+    reports = await work.gate_samples(2, "new", WORSE, chunks=REWORDED)
+    assert [r.passed_gate for r in reports] == [True, True]
+    _tolerance(work, 0.04)
+
+    assert "The gate fails" in work.refused(reports)
+
+
+async def test_a_run_gated_on_another_baseline_lacks_the_redraws_and_is_refused(work):
+    _tolerance(work, 1.0)
+    low: Any = {"q2": {0: 0.1, 1: 0.8}}
+    known_good = work.data()["known_good"]
+    work.edit(lambda d: d.update(known_good=[]))
+    reports = await work.gate_samples(2, "new", low, chunks=REWORDED)
+    work.edit(lambda d: d.update(known_good=known_good))
+
+    assert "gated on another baseline" in work.refused(reports, "--reason", "any")
+
+
+async def test_an_accept_that_needed_no_reason_is_noted_too(work):
+    work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
+    work.accept(await work.gate_samples(2, "newer", chunks={**REWORDED, "q3": "New."}))
+
+    first, second = work.data()["notes"]
+    assert "accepted 1 of 5 queries (q2)" in first
+    assert "accepted 1 of 5 queries (q3)" in second
+    assert "gate failed" not in first + second
+
+
+@pytest.mark.parametrize(
+    ("options", "why"),
+    [
+        ({"query_ids": ["q2"]}, "Sample 0 is partial"),
+        ({"slices": ["factoid"]}, "Sample 0 is partial"),
+        ({"further_queries": lambda _: {"q2"}}, "Sample 1 is partial"),
+    ],
+)
+async def test_a_limited_run_is_refused(work, options, why):
+    run = Run(work.path, "new", chunks=REWORDED)
+
+    assert why in work.refused(await run.evaluate_samples(work.files, 2, **options))
+
+
+async def test_a_partial_run_that_lost_its_mark_is_refused(work):
+    run = Run(work.path, "new", chunks=REWORDED)
+    reports = await run.evaluate_samples(work.files, 2, query_ids=["q2"])
+    unmarked = [msgspec.structs.replace(r, partial=False) for r in reports]
+
+    assert "does not cover the baseline's queries" in work.refused(unmarked)
+
+
+async def test_an_incomplete_run_is_refused(work):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED, token_cap=700)
+
+    assert "is incomplete (token_cap)" in work.refused(reports)
+
+
+@pytest.mark.parametrize("samples", [1, 3])
+async def test_only_two_samples_are_accepted(work, samples):
+    reports = await work.gate_samples(samples, "new", chunks=REWORDED)
+
+    assert "Samples 0 and 1" in work.refused(reports)
+
+
+async def test_a_run_that_changed_nothing_is_refused(work):
+    reports = await work.gate_samples(2, "same")
+
+    assert "nothing to accept" in work.refused(reports)
+
+
+async def test_an_unmeasured_baseline_is_refused(work):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    write_files(work.folder, 4, greeting=True)  # version 2
+
+    assert "no version 3 baseline" in work.refused(reports)
+
+
+REMEASURE = "full re-measure"
+
+
+async def test_another_pinned_model_needs_a_full_re_measure(work):
+    """The usual way to change it: edit the baseline, then run."""
+    work.edit(lambda d: d.update(pinned_model="groq:another"))
+    reports = await work.gate_samples(2, "new", model="another")
+
+    why = work.refused(reports)
+
+    assert REMEASURE in why
+    assert f"{LABEL}, and now pins groq:another" in why
+
+
+async def test_another_thinking_setting_needs_a_full_re_measure(work):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    # Both name the same model in a report
+    work.edit(lambda d: d["sampled"].update(pinned_model=f"{LABEL}@minimal"))
+
+    assert REMEASURE in work.refused(reports)
+
+
+async def test_a_run_of_another_model_needs_a_full_re_measure(work):
+    reports = await work.gate_samples(2, "new", model="another")
+
+    assert REMEASURE in work.refused(reports)
+
+
+async def test_an_arm_that_named_its_model_is_no_change_to_accept(work):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    arm = ExperimentArm(LABEL, model_named=True)
+
+    named = [msgspec.structs.replace(r, arm=arm) for r in reports]
+
+    assert "without --model" in work.refused(named)
+
+
+async def test_another_gold_set_needs_a_full_re_measure(work):
+    dataset = work.files[0]
+    dataset.write_text(dataset.read_text().replace("an embedded graph", "a graph"))
+    reports = await work.gate_samples(2, "new")
+
+    assert REMEASURE in work.refused(reports)
+
+
+async def test_another_route_set_needs_a_full_re_measure(work, monkeypatch):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    monkeypatch.setattr(
+        measurement, "ROUTES", ("hybrid", "massive_context", "chitchat", "relational")
+    )
+
+    why = work.refused(reports)
+
+    assert REMEASURE in why
+    assert "Route" in why
+
+
+async def test_scores_that_moved_without_a_new_request_need_a_full_re_measure(work):
+    """As after an edit to how recorded judgments are scored: the kept queries' scores would be
+    of the old rule and the new ones' of the new."""
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    q3 = next(r for r in reports[1].results if r.query_id == "q3")
+    q3.faithfulness = 0.7
+
+    why = work.refused(reports)
+
+    assert REMEASURE in why
+    assert "q3" in why
+
+
+async def test_a_recording_with_other_decisions_for_a_kept_query_is_refused(work):
+    """The baseline and its ledger would no longer describe the recording they name."""
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    lines = work.path.read_text().splitlines(keepends=True)
+    kept = next(r for r in reports[0].results if r.query_id == "q3").decision_keys[1]
+    work.path.write_text("".join(x.replace("0.9", "0.8") if kept in x else x for x in lines))
+
+    assert "q3" in work.refused(reports)
+
+
+async def test_a_run_without_its_recording_is_refused(work):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    work.path.write_text("")
+
+    assert "lacks" in work.refused(reports)
+
+
+# --- Known-Good Queries and Kernel Classes ---------------------------------------------------
+
+
+async def test_known_good_is_decided_again_for_the_affected_queries_only(work):
+    """q4 clears the floor now, q2 misses it in one Sample, and q3 was not touched: whatever
+    the file says about it stays."""
+    work.edit(lambda d: d["known_good"].remove("q3"))
+    assert work.data()["known_good"] == ["q1", "q2", "hi"]
+    scores: Any = {"q2": {1: 0.4, 2: 0.8, 3: 0.8}, "q4": {0: 0.9, 1: 0.9}}
+    chunks = {**REWORDED, "q4": "Fact 4, reworded."}
+
+    done = work.accept(await work.gate_samples(2, "new", scores, chunks=chunks))
+
+    assert done.exit_code == 0, done.output
+    assert work.data()["known_good"] == ["q1", "q4", "hi"]
+    assert "Known-Good now: q4" in done.output
+    assert "Known-Good no longer: q2" in done.output
+
+
+async def test_other_kernel_classes_are_dropped_and_read_as_unknown(work, monkeypatch):
+    """What they send for the affected queries is not known any more."""
+    _cpu(monkeypatch, "avx2")
+    await work.add_class(await work.gate("avx2", chunks={**CHUNKS, "q3": "Ranked otherwise."}))
+    _cpu(monkeypatch, "arm")
+
+    done = work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
+
+    assert done.exit_code == 0, done.output
+    assert list(work.data()["sampled"]["requests"]) == ["arm"]
+    assert "avx2" in done.output and "--add-kernel-class" in done.output
+    assert "avx2" in work.data()["notes"][0]
+    _cpu(monkeypatch, "avx2")
+    both = {**REWORDED, "q3": "Ranked otherwise."}
+    report = await work.gate("later", chunks=both, may_call=frozenset())
+    assert (report.comparison, report.passed_gate) == ("unknown_kernel_class", None)
+    assert [r.changed for r in report.results] == [None] * 5
+    # Its own answers are still in the recording, so covering it again is free here
+    await work.add_class(report)
+    assert (await work.gate("last", chunks=both, may_call=frozenset())).passed_gate is True
+
+
+@pytest.mark.parametrize("covered", [True, False])
+async def test_a_run_on_another_kernel_class_is_refused(work, monkeypatch, covered):
+    _cpu(monkeypatch, "avx2")
+    if covered:
+        await work.add_class(await work.gate("avx2"))
+
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+
+    assert "measured on Kernel Class arm, and this run is from avx2" in work.refused(reports)
+
+
+async def test_measuring_again_starts_without_notes(work):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    assert work.accept(reports).exit_code == 0
+
+    work._write(reports)
+
+    assert "notes" not in work.data()
+
+
+# --- Pruning --------------------------------------------------------------------------------
+
+
+async def test_pruning_removes_only_what_no_covered_class_uses_and_lists_it(work, monkeypatch):
+    _cpu(monkeypatch, "avx2")
+    await work.add_class(await work.gate("avx2", chunks={**CHUNKS, "q3": "Ranked otherwise."}))
+    _cpu(monkeypatch, "arm")
+    # While avx2 is covered, what only it uses stays
+    assert "nothing to remove" in work.prune().output
+    was = work.data()["sampled"]["requests"]
+    work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
+    before, full = work.baseline.read_bytes(), work.ledger_keys()
+    replaced = set(was["arm"]["q2"]["decisions"][0]) - set(
+        work.data()["sampled"]["requests"]["arm"]["q2"]["decisions"][0]
+    )
+    dropped = set(was["avx2"]["q3"]["decisions"][0]) - set(was["arm"]["q3"]["decisions"][0])
+    assert (len(replaced), len(dropped)) == (1, 1)  # each one Noul request
+
+    done = work.prune()
+
+    assert done.exit_code == 0, done.output
+    assert full - work.ledger_keys() == replaced | dropped
+    listed = {line.split()[-1] for line in done.output.splitlines() if "v1:" in line}
+    assert listed == replaced | dropped
+    assert "Removed 2 of 10 decisions" in done.output
+    assert work.baseline.read_bytes() == before
+    assert "nothing to remove" in work.prune().output
+
+
+@pytest.mark.parametrize("trouble", ["version 2", "no ledger", "short ledger"])
+async def test_a_ledger_that_does_not_belong_to_its_baseline_is_not_pruned(work, trouble):
+    if trouble == "version 2":
+        write_files(work.folder, 4, greeting=True)
+    elif trouble == "no ledger":
+        work.ledger.unlink()
+    else:
+        work.ledger.write_text("".join(work.ledger.read_text().splitlines(keepends=True)[1:]))
+    before = work.ledger.exists() and work.ledger.read_text()
+
+    done = work.prune()
+
+    assert done.exit_code == 1
+    assert (work.ledger.exists() and work.ledger.read_text()) == before

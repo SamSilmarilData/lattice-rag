@@ -93,6 +93,8 @@ def baseline(noise: float = 0.05, tolerance: float = 0.05, gold: GoldSet = GOLD)
                 "requests": {"arm": {}},
                 "noise": dict.fromkeys(metrics, noise),
                 "tolerance_rule": "",
+                "pinned_model": PINNED,
+                "routes": [],
             },
         },
         Baseline,
