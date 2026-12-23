@@ -49,6 +49,7 @@ from lattice_rag.vocabulary import GenerationProvider, RecordKind
 from tests.unit.test_answer_replay import LABEL, Run, write_files
 from tests.unit.test_per_query_gate import scored_run
 
+BASELINE_V2 = Path(__file__).with_name("baseline_v2.json")
 PINNED = "gemini:m"
 OTHER = "groq:n"
 OFF = {"GRAPH_CONTEXT_IN_PROMPT": "off", "--force-hops": "per Route"}
@@ -437,7 +438,7 @@ def test_the_given_gold_set_and_the_baselines_must_be_the_arms_own():
 
 def test_a_version_2_baseline_has_no_noise_to_compare_with():
     with pytest.raises(ArmsNotComparableError, match="version 3 baseline"):
-        compare_arms(arm(0.8, "off"), arm(0.8, "on"), load_baseline("eval_baseline.json"), GOLD)
+        compare_arms(arm(0.8, "off"), arm(0.8, "on"), load_baseline(BASELINE_V2), GOLD)
 
 
 def test_arms_of_two_models_are_compared_and_the_report_names_both():

@@ -15,8 +15,8 @@ import json
 import math
 import os
 import statistics
-import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, get_args
@@ -25,6 +25,7 @@ import msgspec
 
 from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
 from lattice_rag.eval.arms import setting_differences, shipped_arm
+from lattice_rag.eval.files import staged
 from lattice_rag.eval.gate import (
     METRICS,
     Baseline,
@@ -426,34 +427,26 @@ def write_baseline(path: Path, data: dict[str, object], ledger: DecisionLedger) 
     for file in (target, ledger_file):
         if file.exists() and not os.access(file, os.W_OK):
             raise BaselineError(f"{file} cannot be written; {unchanged}.")
-    staged: list[Path] = []
-
-    def stage(content: bytes, beside: Path) -> Path:
-        with tempfile.NamedTemporaryFile(dir=beside.parent, delete=False) as part:
-            staged.append(Path(part.name))
-            part.write(content)
-        # A temporary file is private to its owner; keep the mode of the file it replaces
-        staged[-1].chmod(beside.stat().st_mode if beside.exists() else 0o644)
-        return staged[-1]
-
+    content = (json.dumps(data, indent=2) + "\n").encode()
     try:
-        new_baseline = stage((json.dumps(data, indent=2) + "\n").encode(), target)
-        new_ledger = stage(ledger.encoded(), ledger_file)
-        old_ledger = stage(ledger_file.read_bytes(), ledger_file) if ledger_file.exists() else None
-        os.replace(new_ledger, ledger_file)
-        try:
-            os.replace(new_baseline, target)
-        except OSError:
-            if old_ledger is None:
-                ledger_file.unlink()
-            else:
-                os.replace(old_ledger, ledger_file)
-            raise
+        # Everything is on disk, the way back included, before the first file changes
+        old = staged(ledger_file.read_bytes(), ledger_file) if ledger_file.exists() else None
+        with (
+            staged(content, target) as new_baseline,
+            staged(ledger.encoded(), ledger_file) as new_ledger,
+            old or nullcontext() as old_ledger,
+        ):
+            os.replace(new_ledger, ledger_file)
+            try:
+                os.replace(new_baseline, target)
+            except OSError:
+                if old_ledger is None:
+                    ledger_file.unlink()
+                else:
+                    os.replace(old_ledger, ledger_file)
+                raise
     except OSError as e:
         raise BaselineError(f"Cannot write {target} and its ledger ({e}); {unchanged}.") from e
-    finally:
-        for file in staged:
-            file.unlink(missing_ok=True)
     return load_baseline(path)
 
 

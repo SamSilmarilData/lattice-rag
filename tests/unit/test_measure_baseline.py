@@ -731,12 +731,18 @@ async def test_a_recording_with_other_answers_to_the_same_requests_is_refused(tm
 # --- Versions -------------------------------------------------------------------------------
 
 
-def test_the_committed_version_2_baseline_still_loads():
-    committed = load_baseline(Path(__file__).resolve().parents[2] / "eval_baseline.json")
+def test_the_committed_baseline_loads():
+    """Whatever its version: #83 commits the first version 3 one."""
+    load_baseline(Path(__file__).resolve().parents[2] / "eval_baseline.json")
 
-    assert committed.version == "2.0.0"
-    assert committed.measurement is not None
-    assert committed.gate_thresholds.max_regression_delta == committed.measurement.tolerance
+
+def test_a_version_2_baseline_still_loads():
+    """A copy of the last one that was committed."""
+    old = load_baseline(Path(__file__).with_name("baseline_v2.json"))
+
+    assert old.version == "2.0.0"
+    assert old.measurement is not None
+    assert old.gate_thresholds.max_regression_delta == old.measurement.tolerance
 
 
 @pytest.mark.parametrize("field", ["sampled", "known_good", "pinned_model"])

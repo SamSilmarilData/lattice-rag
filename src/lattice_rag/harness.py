@@ -1,4 +1,4 @@
-"""The service graph behind the `query`, `benchmark` and `eval` commands.
+"""The service graph behind the `query`, `benchmark`, `eval` and `drift` commands.
 
 One of the two composition roots; ``app.py`` ``lifespan()`` is the other. ``cli.py`` imports this
 module for every command, so the services are imported inside the functions.

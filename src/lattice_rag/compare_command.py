@@ -6,17 +6,13 @@ from pathlib import Path
 
 import click
 
+from lattice_rag.eval_command import baseline_option
+
 
 @click.command(name="compare-arms")
 @click.argument("first", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("second", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option(
-    "--baseline",
-    default="eval_baseline.json",
-    show_default=True,
-    type=click.Path(path_type=Path),
-    help="The version 3 baseline that holds the noise and the tolerance",
-)
+@baseline_option("The version 3 baseline that holds the noise and the tolerance")
 @click.option(
     "--dataset",
     default="eval_dataset.json",

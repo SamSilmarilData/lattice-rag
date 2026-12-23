@@ -347,13 +347,12 @@ def test_another_gold_set_is_unknown(files):
     _unknown(drift(files), "another Gold Set")
 
 
-def test_the_committed_baseline_is_unknown_until_it_is_version_3():
+def test_a_version_2_baseline_is_unknown():
     root = Path(__file__).resolve().parents[2]
     args = ["--dataset", str(root / "eval_dataset.json")]
 
-    result = CliRunner().invoke(
-        cli.main, ["drift", *args, "--baseline", str(root / "eval_baseline.json")]
-    )
+    old = Path(__file__).with_name("baseline_v2.json")
+    result = CliRunner().invoke(cli.main, ["drift", *args, "--baseline", str(old)])
 
     _unknown(result, "version 2")
 

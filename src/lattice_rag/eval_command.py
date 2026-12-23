@@ -32,6 +32,17 @@ DEFAULT_EVAL_RECORDING = "eval_recording.jsonl"
 DEFAULT_TOKEN_CAP = 100_000
 
 
+def baseline_option[**P, R](purpose: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """``--baseline`` of a command that works on a version 3 baseline; ``purpose`` is its help."""
+    return click.option(
+        "--baseline",
+        default="eval_baseline.json",
+        show_default=True,
+        type=click.Path(path_type=Path),
+        help=purpose,
+    )
+
+
 def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, None]:
     """Exit with ``EXIT_CRASHED`` and a redacted traceback when ``command`` raises."""
 

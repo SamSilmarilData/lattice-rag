@@ -10,15 +10,9 @@ from pathlib import Path
 
 import click
 
-from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
+from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, baseline_option
 
-_baseline_option = click.option(
-    "--baseline",
-    default="eval_baseline.json",
-    show_default=True,
-    type=click.Path(path_type=Path),
-    help="The version 3 baseline whose recording this is",
-)
+_baseline_option = baseline_option("The version 3 baseline whose recording this is")
 
 
 @click.command(name="publish-recording")

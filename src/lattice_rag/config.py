@@ -236,7 +236,7 @@ class AppConfig:
     # True when the app booted without TYPESAFE_API_KEY and runs in degraded hermetic mode
     using_mock_keys: bool = False
 
-    def credentials(self) -> list[str]:
+    def credentials(self) -> list[SecretStr]:
         """The secret values that are set, to check that none of them is about to be published."""
         keys = (
             self.typesafe_api_key,
@@ -247,11 +247,11 @@ class AppConfig:
         )
         redis_password = urlsplit(self.redis_url).password or ""
         values = [
-            *(k.get_secret_value() for k in keys),
+            *keys,
             # No key, but it identifies the account
-            self.cloudflare_account_id,
-            redis_password,
-            unquote(redis_password),
+            SecretStr(self.cloudflare_account_id),
+            SecretStr(redis_password),
+            SecretStr(unquote(redis_password)),
         ]
         return [v for v in values if v]
 
