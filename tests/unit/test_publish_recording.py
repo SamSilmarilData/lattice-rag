@@ -177,6 +177,17 @@ async def test_only_the_recording_the_baseline_was_measured_from_is_published(wo
     _refused(work, work.publish(other), "is not the Eval Recording the baseline was measured from")
 
 
+async def test_a_recording_that_lacks_a_needed_request_is_refused(work):
+    """The baseline names a key its file does not hold, as after a bad merge."""
+    text = work.baseline.read_text()
+    sampled = load_baseline(work.baseline).sampled
+    assert sampled is not None
+    [route, *_] = sampled.requests["arm"]["q1"].decisions[1]
+    work.baseline.write_text(text.replace(route, "v1:unknown"))
+
+    _refused(work, work.publish(), "lacks 1 of the 25 requests the baseline needs")
+
+
 async def test_another_gold_set_than_the_baselines_is_refused(work):
     work.dataset.write_text(work.dataset.read_text().replace("A greeting.", "Hi."))
 
@@ -238,6 +249,13 @@ async def test_this_machines_own_credentials_are_found_whatever_they_look_like(
 
     _refused(work, done, "generation of q1, response: one of this machine's own credentials")
     assert "plain-looking" not in done.output
+
+
+async def test_a_placeholder_credential_is_not_searched_for(work, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    _tamper(work, ANSWER, "a fake answer")
+
+    assert work.publish().exit_code == 0
 
 
 async def test_a_secret_used_as_a_name_is_found_and_not_shown(work):
