@@ -154,6 +154,10 @@ export interface EvalQueryResult {
   // Eval Recording key of the judge's request (context, answer and reference answer); null when
   // the query was not judged or the run had no recording
   judgmentKey?: string | null;
+  // Hash of the prompt behind the answer, without the model it went to; null whenever replayed is
+  promptKey?: string | null;
+  // Whether the judge's Noul contradiction veto set faithfulness to zero
+  faithfulnessVetoed?: boolean;
   // Unverified Answer: Jev could not route the query or check its Chunks
   unverified?: boolean;
   // Whether anything sent for this query differs from what a version 3 baseline recorded. null
@@ -164,6 +168,17 @@ export interface EvalQueryResult {
   differences?: Record<string, number>;
   // Samples behind the differences and the floor: 3 for a redrawn query
   sampleCount?: number;
+}
+
+// What a `lattice-rag eval` run was configured with
+export interface ExperimentArm {
+  model: string;
+  // Gemini thinking setting
+  thinking: string | null;
+  // The run named its model (--model) instead of using the baseline's
+  modelNamed: boolean;
+  // Every other setting that can change a score, by option or environment variable
+  settings: Record<string, string>;
 }
 
 // Whether a run's scores can be compared with the baseline's
@@ -237,6 +252,8 @@ export interface EvalRunResponse {
   // The Pinned Eval Model ('provider:model') of a `lattice-rag eval` run; null for Eval
   // Jobs, which use the production Model Pool
   pinnedModel: string | null;
+  // The settings of a `lattice-rag eval` run, for comparing Experiment Arms; null for Eval Jobs
+  arm?: ExperimentArm | null;
   // 'daily_limit', 'short_of_requests' (fewer requests left than the rest needed),
   // 'provider_down' (three provider_degraded queries in a row) or 'token_cap': the
   // run stopped; notReached lists the Gold Set ids it never answered, in no result or mean

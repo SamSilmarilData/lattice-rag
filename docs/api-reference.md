@@ -180,6 +180,8 @@ interface EvalQueryResult {
   savedUsage: TokenUsage | null;     // What a replayed answer cost when recorded; not in usageByModel
   generationKey: string | null;      // Eval Recording key of the generation request behind the answer; null whenever replayed is
   judgmentKey: string | null;        // Eval Recording key of the judge's request (context, answer, reference answer); null when not judged or without a recording
+  promptKey: string | null;          // Hash of the prompt behind the answer, without the model it went to; null whenever replayed is
+  faithfulnessVetoed: boolean;       // The judge's Noul contradiction veto set faithfulness to zero
   unverified: boolean;               // Unverified Answer: Jev could not route the query or check its Chunks
   changed: boolean | null;           // Whether anything sent for the query differs from what a version 3 baseline recorded; null when not compared
   differences: Record<string, number>;  // Per metric ("answer_correctness"): mean score minus the baseline's; exactly 0 when not changed
@@ -229,6 +231,7 @@ interface EvalRunResponse {
   usageByModel: Record<string, TokenUsage>;  // Summed over results, keyed "provider:model"
   totalUsage: TokenUsage | null;       // Spent by this run, over every model; null when no provider reported usage
   savedUsage: TokenUsage | null;       // Saved by replayed answers; null when none was replayed (always for Eval Jobs)
+  arm: ExperimentArm | null;           // `lattice-rag eval` only: { model, thinking, modelNamed, settings } the run was configured with
   completion: "complete" | "daily_limit" | "short_of_requests" | "provider_down" | "token_cap" | "unresolved";  // Always "complete" for Eval Jobs
   partial: boolean;                    // `lattice-rag eval --query/--slice`: no gate verdict; always false for Eval Jobs
   notReached: string[];                // Gold Set ids an incomplete run has no result for

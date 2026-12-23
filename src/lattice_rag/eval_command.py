@@ -210,6 +210,24 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     "Samples already recorded are replayed, so raising the number pays only for the new ones. "
     "Each is gated on its own, and --output becomes a list with one report per Sample.",
 )
+@click.option(
+    "--model",
+    "named_model",
+    default=None,
+    metavar="PROVIDER:MODEL",
+    help="Experiment Arm of another model: every answer comes from this one, written as in "
+    "LLM_POOL. The baseline and the model it pins stay as they are. Use the other arm's "
+    "--recording, so that both replay the same Route and Noul decisions.",
+)
+@click.option(
+    "--differs-from",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    metavar="REPORT",
+    help="Draw the Samples after the first only for the queries that differ from this other "
+    "Experiment Arm's --output report; the rest would add no information. Needs --samples 2 or "
+    "more. See `lattice-rag compare-arms`.",
+)
 @_crash_is_no_gate_result
 def run_eval(
     dataset: str,
@@ -225,6 +243,8 @@ def run_eval(
     query_ids: tuple[str, ...],
     slices: tuple[str, ...],
     samples: int,
+    named_model: str | None,
+    differs_from: str | None,
 ) -> None:
     """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline.
 
@@ -240,25 +260,49 @@ def run_eval(
     import asyncio
     import os
     import tempfile
+    from dataclasses import replace
     from datetime import UTC, datetime
+
+    import msgspec
 
     from lattice_rag.api.dtos import EvalCompletion
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
     from lattice_rag.eval.access import ReplayMode, RunRefusedError, open_recording
+    from lattice_rag.eval.arms import (
+        ArmsNotComparableError,
+        differing_queries,
+        experiment_arm,
+        refuse_unless_alike,
+    )
     from lattice_rag.eval.cost import TokenBudget
     from lattice_rag.eval.gate import BaselineError, load_baseline
-    from lattice_rag.eval.gold_set import GoldSetError, load_gold_set
-    from lattice_rag.eval.pinned_model import pinned_eval_model
+    from lattice_rag.eval.gold_set import GoldSetError, gold_set_sha256, load_gold_set
+    from lattice_rag.eval.hermetic import detect_kernel_class
+    from lattice_rag.eval.measurement import read_reports
+    from lattice_rag.eval.pinned_model import named_eval_model, pinned_eval_model
     from lattice_rag.eval.plan import RunPlan
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode, RecordKind
 
-    # Every answer comes from the baseline's Pinned Eval Model, whatever LLM_POOL says
+    if differs_from and samples < 2:
+        raise click.UsageError(
+            "--differs-from limits the Samples after the first: add --samples 2."
+        )
+
+    # Every answer comes from the baseline's Pinned Eval Model, whatever LLM_POOL says, or from
+    # the model an Experiment Arm names
     try:
-        pinned = pinned_eval_model(load_baseline(baseline), os.environ)
+        baseline_model = pinned_eval_model(load_baseline(baseline), os.environ)
+        pinned = named_eval_model(named_model, os.environ) if named_model else baseline_model
+        other_arm = read_reports(Path(differs_from)) if differs_from else []
     except (BaselineError, FileNotFoundError) as e:
         raise click.UsageError(str(e)) from e
+    except ValueError as e:
+        raise click.UsageError(f"--model: {e}") from e
+
+    if differs_from and not other_arm:
+        raise click.UsageError(f"{differs_from} holds no report.")
 
     if plan_only and replay == "only":
         raise click.UsageError("--replay only makes no calls, so there is nothing to --plan.")
@@ -273,6 +317,21 @@ def run_eval(
             raise click.UsageError(f"--output {output} is not a file that can be written.")
 
     keys = load_config(require_typesafe=False)
+    graph_mode = GraphContextMode(graph_context) if graph_context else None
+    arm_config = keys if graph_mode is None else replace(keys, graph_context_in_prompt=graph_mode)
+    arm = experiment_arm(
+        arm_config, pinned, model_named=named_model is not None, force_hops=force_hops
+    )
+    if other_arm:
+        try:
+            gold_set = gold_set_sha256(load_gold_set(dataset))
+            refuse_unless_alike(arm, detect_kernel_class(), gold_set, other_arm[0])
+        except (ArmsNotComparableError, GoldSetError, FileNotFoundError) as e:
+            raise click.UsageError(str(e)) from e
+
+    def differing(first_sample: EvalRunResponse) -> set[str]:
+        own = msgspec.structs.replace(first_sample, arm=arm)
+        return differing_queries(own, other_arm[0])
 
     try:
         access = open_recording(
@@ -290,8 +349,12 @@ def run_eval(
     budget = TokenBudget(token_cap, estimator)
 
     click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
-    click.echo(f"Pinned Eval Model: {pinned.label}\n")
-    graph_mode = GraphContextMode(graph_context) if graph_context else None
+    if named_model:
+        click.echo(
+            f"Model of this arm: {pinned.label} (the baseline pins {baseline_model.label})\n"
+        )
+    else:
+        click.echo(f"Pinned Eval Model: {pinned.label}\n")
     if force_hops is not None or graph_mode is not None:
         click.echo(
             f"Experiment arm: force_hops={force_hops or 'per-route'} "
@@ -332,22 +395,22 @@ def run_eval(
         )
 
         async def evaluate() -> list[EvalRunResponse]:
-            return await runner.run_samples(
+            reports = await runner.run_samples(
                 dataset_path=dataset,
                 baseline_path=baseline,
                 use_temp_db=True,
                 query_ids=query_ids,
                 slices=slices,
                 samples=samples,
+                further_queries=differing if other_arm else None,
             )
+            return [msgspec.structs.replace(r, arm=arm) for r in reports]
 
         try:
             if plan_only:
                 return await _plan(evaluate)
             reports = await access.evaluate(evaluate, click.echo)
             if output:
-                import msgspec
-
                 Path(output).write_bytes(
                     msgspec.json.encode(reports if samples > 1 else reports[0])
                 )
@@ -357,6 +420,10 @@ def run_eval(
                 if samples > 1:
                     click.echo(f"\nSample {resp.sample}")
                 _print_results(resp, pinned.label)
+            if len(reports) < samples:
+                click.echo(
+                    f"\nNo query differs from {differs_from}, so no further Sample was drawn"
+                )
             if budget.refused_call is not None:
                 needed = budget.refused_call
                 # Another refresh would open a new, empty recording
@@ -382,7 +449,7 @@ def run_eval(
     try:
         with tempfile.TemporaryDirectory() as scratch:
             reports = asyncio.run(_run(scratch))
-    except (GoldSetError, RunRefusedError, FileNotFoundError) as e:
+    except (GoldSetError, RunRefusedError, ArmsNotComparableError, FileNotFoundError) as e:
         if isinstance(e, FileNotFoundError) and Path(dataset).exists():
             raise
         raise click.UsageError(str(e)) from e

@@ -495,7 +495,7 @@ def test_only_the_eval_command_wires_a_recording():
         )
 
     assert users("eval.recording") == ["eval/access.py", "eval/measurement.py", "harness.py"]
-    assert users("eval.measurement") == ["cli.py"]
+    assert users("eval.measurement") == ["cli.py", "compare_command.py", "eval_command.py"]
     assert users("eval.access") == ["eval_command.py"]
 
 

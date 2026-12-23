@@ -34,6 +34,7 @@ from lattice_rag.eval.cost import TokenEstimator
 from lattice_rag.eval.current_query import current_query_id, current_sample
 from lattice_rag.eval.pinned_model import PinnedModel, current_watch
 from lattice_rag.eval.plan import RunPlan
+from lattice_rag.generation.prompt import build_messages
 from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.generation.resilient_synthesizer import PoolMember, ProviderOutcome
 from lattice_rag.token_usage import TokenUsage
@@ -139,6 +140,17 @@ def generation_key(provider: GenerationProvider, request: Mapping[str, Any], sam
             "sample": sample,
         }
     )
+
+
+def prompt_key(
+    query: str,
+    context_chunks: list[dict[str, Any]],
+    graph_context: dict[str, Any] | None,
+    max_tokens: int | None,
+) -> str:
+    """A hash of what any model would be sent for this query, whichever provider it goes to."""
+    messages = build_messages(query, context_chunks, graph_context)
+    return _hashed({"system": messages.system, "user": messages.user, "max_tokens": max_tokens})
 
 
 def _hashed(request: dict[str, Any]) -> str:
@@ -444,6 +456,8 @@ class RecordingGenerationClient:
         )
         sample = current_sample()
         key = generation_key(pinned.provider, request, sample)
+        if (watch := current_watch()) is not None:
+            watch.prompt_key = prompt_key(query, context_chunks, graph_context, max_tokens)
         plan = self._recording.plan
         if plan is not None and self._recording.lookup(key) is None:
             return plan.answer(request)
