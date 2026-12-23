@@ -119,7 +119,7 @@ lattice-rag/
 │       └── runner.py            # Ephemeral isolated database evaluation runner
 └── tests/
     ├── unit/                    # Hermetic unit tests (eval, storage, security, config, routing, generation, caching, ingestion, retrieval)
-    ├── hermetic/                # Real local models, no keys (Hermetic Tier canary, reranker)
+    ├── hermetic/                # Real local models, no keys (Hermetic Tier and Prompt Drift canaries, reranker)
     └── integration/             # Live E2E tests (LatticeDB + FastEmbed + Groq + TypeSafe + Phase 7 Benchmarks)
 ```
 
@@ -212,6 +212,9 @@ lattice-rag benchmark
 
 # Hermetic Tier: key-free retrieval gate (what PRs must pass)
 lattice-rag hermetic --dataset eval_dataset.json
+
+# Prompt Drift: which Gold Set queries a change affects, and roughly what answering them again costs (no keys)
+lattice-rag drift
 
 # Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and the pinned model's key for whatever its recording lacks)
 lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output run.json
