@@ -180,6 +180,7 @@ interface EvalQueryResult {
   savedUsage: TokenUsage | null;     // What a replayed answer cost when recorded; not in usageByModel
   generationKey: string | null;      // Eval Recording key of the generation request behind the answer; null whenever replayed is
   judgmentKey: string | null;        // Eval Recording key of the judge's request (context, answer, reference answer); null when not judged or without a recording
+  decisionKeys: string[];            // Eval Recording keys of the Route and Noul decisions behind the prompt; [] when it needed none or without a recording
   unverified: boolean;               // Unverified Answer: Jev could not route the query or check its Chunks
   changed: boolean | null;           // Whether anything sent for the query differs from what a version 3 baseline recorded; null when not compared
   differences: Record<string, number>;  // Per metric ("answer_correctness"): mean score minus the baseline's; exactly 0 when not changed

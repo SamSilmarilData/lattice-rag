@@ -15,7 +15,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 import structlog
@@ -83,6 +83,8 @@ class QueryWatch:
     generation_key: str | None = None
     # The key of the request that judged it
     judgment_key: str | None = None
+    # The keys of the Route and Noul decisions its prompt was built from, each once
+    decision_keys: list[str] = field(default_factory=list)
     # The tokens a replayed answer cost when it was recorded
     saved: TokenUsage | None = None
     # The first request this query needed that its Eval Recording lacks and may not make

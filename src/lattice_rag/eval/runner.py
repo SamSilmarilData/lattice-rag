@@ -366,6 +366,7 @@ class EvalRunner:
                     saved_usage=watch.saved,
                     generation_key=watch.generation_key,
                     judgment_key=watch.judgment_key,
+                    decision_keys=watch.decision_keys,
                 )
 
         async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult | None:

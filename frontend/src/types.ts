@@ -154,6 +154,9 @@ export interface EvalQueryResult {
   // Eval Recording key of the judge's request (context, answer and reference answer); null when
   // the query was not judged or the run had no recording
   judgmentKey?: string | null;
+  // Eval Recording keys of the Route and Noul decisions behind its prompt; empty when it needed
+  // none or the run had no recording
+  decisionKeys?: string[];
   // Unverified Answer: Jev could not route the query or check its Chunks
   unverified?: boolean;
   // Whether anything sent for this query differs from what a version 3 baseline recorded. null

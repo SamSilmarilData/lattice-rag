@@ -139,6 +139,9 @@ class QueryRequests(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omi
     # The judge's request of each Sample, as many as ``generation``. It holds the context, the
     # answer, the reference answer and the questions
     judgments: list[str]
+    # The Route and Noul decisions behind each Sample's prompt, as many lists as ``judgments``;
+    # an empty one where none was needed (pure small talk)
+    decisions: list[list[str]]
     # Metric -> this class's own score in each Sample. Only for a class added later, and only
     # where it sent something else than the measured class; ``None``: the measured scores hold
     scores: dict[str, list[float]] | None = None
@@ -225,10 +228,10 @@ def load_baseline(path: str | Path) -> Baseline:
             raise BaselineError(f"Invalid baseline {file}: version 3 needs {', '.join(missing)}")
     for kernel, sent in (baseline.sampled.requests if baseline.sampled else {}).items():
         for q, r in sent.items():
-            if not r.judgments or len(r.generation) != len(r.judgments):
+            if not r.judgments or {len(r.generation), len(r.decisions)} != {len(r.judgments)}:
                 raise BaselineError(
-                    f"Invalid baseline {file}: {q} on {kernel} needs one generation entry per "
-                    "judgment"
+                    f"Invalid baseline {file}: {q} on {kernel} needs one generation and one "
+                    "decisions entry per judgment"
                 )
     baseline.pinned_label()  # refuses a malformed one before a run pays for anything
     return baseline
