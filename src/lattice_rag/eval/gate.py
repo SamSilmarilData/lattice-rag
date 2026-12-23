@@ -19,7 +19,8 @@ every threshold the gate applies, so the gate's rules are visible in one place:
   "known_good": [str, ...],                          # Gold Set ids that cleared the floor in
                                                      # both Samples
   "sampled": {                                       # see SampledMeasurement
-     "recording": {"file": str, "sha256": str},
+     "recording": {"file": str, "sha256": str,
+                   "published": {"tag": str, "asset": str, "sha256": str}},  # once published
      "gold_set_version": str, "gold_set_sha256": str,
      "queries": {id: {metric: [float, float]}},      # one score per Sample
      "requests": {kernel_class: {id: {...}}},        # see QueryRequests
@@ -122,11 +123,21 @@ class Measurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     route_accuracy: float | None = None  # mean of route_accuracy_runs
 
 
-class RecordingRef(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """The Eval Recording a baseline was measured from."""
+class PublishedAsset(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """The GitHub release asset that holds a baseline's recording, compressed."""
+
+    tag: str
+    asset: str
+    sha256: str  # of the compressed file
+
+
+class RecordingRef(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
+    """The Eval Recording a baseline was measured from; once published, the trimmed copy that a
+    fetch gives back."""
 
     file: str  # its name, without the folder it was in
     sha256: str
+    published: PublishedAsset | None = None
 
 
 class QueryRequests(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):

@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import structlog
@@ -16,6 +17,39 @@ REDACT_PATTERN = re.compile(
     r"|token=[a-zA-Z0-9_.-]+|://[^:/@\s]*:[^@\s]+@"
     r"|(?<=api\.cloudflare\.com/client/v4)/accounts/[^/\s]+)"
 )
+
+# What a real secret looks like, by kind. REDACT_PATTERN errs towards masking, which costs a log
+# line some text; it would find "sk-" in "risk-free". These refuse a file, so they need the
+# length of a real key.
+_SECRET_SHAPES = {
+    "an sk- API key": re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"),
+    "a Groq API key": re.compile(r"gsk_[A-Za-z0-9]{20,}"),
+    "a Google API key": re.compile(r"AIza[A-Za-z0-9_-]{30,}"),
+    "a GitHub token": re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+    "a Hugging Face token": re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}"),
+    "an AWS access key": re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"),
+    "a JSON Web Token": re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\."),
+    "a private key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    "a bearer token": re.compile(r"(?i)\bbearer\s+[A-Za-z0-9_.~+/-]{16,}"),
+    "a key parameter": re.compile(r"(?i)\b(?:token|api_?key)=[A-Za-z0-9_.~+/-]{16,}"),
+    "a password in a URL": re.compile(r"://[^:/@\s]*:[^@/\s]+@"),
+}
+
+
+def secrets_in(text: str, *, known: Iterable[str], public: str = "") -> list[str]:
+    """The kinds of secret ``text`` seems to hold, without the secrets themselves.
+
+    Args:
+        known: Secret values, found wherever they appear.
+        public: Text that is already public: something shaped like a secret that it also
+            holds is an example, not a leak.
+    """
+    found = ["one of this machine's own credentials"] if any(k in text for k in known) else []
+    for kind, shape in _SECRET_SHAPES.items():
+        if any(m.group() not in public for m in shape.finditer(text)):
+            found.append(kind)
+    return found
+
 
 _ENV_KEY_PATTERN = re.compile(
     r"(TYPESAFE_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|CLOUDFLARE_API_TOKEN"

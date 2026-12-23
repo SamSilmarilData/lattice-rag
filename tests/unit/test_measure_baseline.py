@@ -575,7 +575,7 @@ def test_an_added_class_needs_the_measured_recording_with_entries_added(files):
     done = files.measure(_on_avx2(GOOD[0]), add=True)
 
     assert done.exit_code == 1
-    assert "does not start with the one the baseline was measured from" in done.output
+    assert "does not start with the baseline's (recording.jsonl)" in done.output
     assert files.baseline.read_text() == before
 
 

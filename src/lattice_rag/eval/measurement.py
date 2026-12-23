@@ -116,7 +116,7 @@ def measure_baseline(
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("measurement", None)
     data |= {
-        "version": BASELINE_VERSION,
+        "version": next_version(baseline),
         "updated_at": measured_at,
         "total_queries": len(queries),
         "pinned_model": baseline.pinned_model or model,
@@ -166,14 +166,31 @@ def add_kernel_class(
     recording = _recording_behind(recording_path, [report])
     requests = _added_requests(report, next(iter(sampled.requests.values())))
     if not _continues(recording_path, sampled.recording.sha256):
+        how = "" if sampled.recording.published is None else " (`lattice-rag fetch-recording`)"
         raise BaselineError(
-            f"The Eval Recording {recording_path} does not start with the one the baseline was "
-            f"measured from ({sampled.recording.file}). Make the run on a copy of that file."
+            f"The Eval Recording {recording_path} does not start with the baseline's "
+            f"({sampled.recording.file}). Make the run on a copy of that file{how}."
         )
     data = json.loads(path.read_text(encoding="utf-8"))
+    data["version"] = next_version(baseline)
     data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
     data["sampled"]["recording"] = msgspec.to_builtins(recording)
     return _write(path, data), kernel
+
+
+def next_version(baseline: Baseline) -> str:
+    """The version of the baseline that is about to replace ``baseline``.
+
+    A published recording's tag names its baseline's version, so what follows a published
+    baseline gets the next minor version. One that was never published is simply replaced.
+    """
+    sampled = baseline.sampled
+    if sampled is None:
+        return BASELINE_VERSION
+    if sampled.recording.published is None:
+        return baseline.version
+    major, minor = baseline.version.split("-")[0].split(".")[:2]
+    return f"{major}.{int(minor) + 1}.0"
 
 
 def _write(path: Path, data: dict[str, object]) -> Baseline:

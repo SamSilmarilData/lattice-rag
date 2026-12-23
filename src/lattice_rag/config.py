@@ -235,6 +235,23 @@ class AppConfig:
     # True when the app booted without TYPESAFE_API_KEY and runs in degraded hermetic mode
     using_mock_keys: bool = False
 
+    def credentials(self) -> list[str]:
+        """The secret values that are set, to check that none of them is about to be published.
+
+        Values under eight characters are left out: they are placeholders, and would be found in
+        ordinary text.
+        """
+        keys = (
+            self.typesafe_api_key,
+            self.groq_api_key,
+            self.gemini_api_key,
+            self.cloudflare_api_token,
+            self.admin_api_key,
+        )
+        # The account id is no key, but it identifies the account
+        values = [*(k.get_secret_value() for k in keys), self.cloudflare_account_id]
+        return [v for v in values if len(v) >= 8]
+
     def missing_credentials(self, provider: GenerationProvider) -> list[str]:
         """The unset environment variables a Model Pool provider needs to answer."""
         needed: dict[GenerationProvider, dict[str, object]] = {

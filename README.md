@@ -228,6 +228,10 @@ lattice-rag eval --query eval_07 --slice multihop --token-cap 20000
 # Re-measure the baseline and tolerance from two Samples (independent draws); recorded Samples are replayed
 lattice-rag eval --samples 2 --recording eval_recording-baseline.jsonl --output samples.json
 lattice-rag measure-baseline samples.json --recording eval_recording-baseline.jsonl
+
+# Publish the recording behind that baseline as a GitHub release asset, or fetch and verify it without credentials
+lattice-rag publish-recording --recording eval_recording-baseline.jsonl
+lattice-rag fetch-recording
 ```
 
 ---

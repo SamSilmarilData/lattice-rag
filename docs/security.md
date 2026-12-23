@@ -107,5 +107,6 @@ Secrets are loaded strictly into memory from `.env` via `python-dotenv` at proce
 
 ## 4. CI/CD Protection
 - **No Hardcoded Keys in CI:** Pull requests and automated eval workflows inject credentials via GitHub Actions Repository Secrets (`${{ secrets.TYPESAFE_API_KEY }}`).
+- **Published Eval Recordings:** `lattice-rag publish-recording` refuses to upload a recording that holds one of the machine's configured credentials, or anything shaped like a key, token or URL password (`security.secrets_in`) that the public Gold Set does not contain.
 - **Secret Scanning Test:** `tests/unit/test_security_audit.py::test_no_file_git_would_commit_holds_a_secret` scans every git-tracked file, and new files git does not ignore, for live key patterns as part of the unit suite that CI runs on every push and PR.
 - **Dependency Audit:** The PR gate's `lint` job runs `pip-audit` and fails on any advisory not listed, with its reason, in `.github/pip-audit-ignore.txt`; `audit.yml` runs it daily as well. `.github/dependabot.yml` proposes weekly updates.
