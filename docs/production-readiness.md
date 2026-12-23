@@ -292,7 +292,7 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
 
 - **unchanged**: the Pinned Eval Model would get the same request, so the recorded answer still applies;
 - **changed**: it would get another request, or none;
-- **unresolved**: the change asks Jev something the ledger does not hold, so the prompt is unknown (or the query's pipeline failed, which is said separately). Most retrieval changes show up here, because other candidate Chunks make another Noul request.
+- **unresolved**: the change asks Jev something the ledger does not hold, so the prompt is unknown (or the query's pipeline failed, or fell back because a Route or Noul decision could not be made, which is said separately). Most retrieval changes show up here, because other candidate Chunks make another Noul request.
 
 **Affected** is changed plus unresolved. Each affected query is listed with its Slice, Route and estimated generation tokens; for an unresolved one the Route and tokens assume the Expected Route and that Noul keeps every candidate. Queries without a prompt, such as greetings, are not counted.
 

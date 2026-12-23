@@ -7,6 +7,7 @@ which reads it.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,43 @@ def test_an_added_class_adds_the_decisions_only_it_asked_for(files):
     assert after.index(added) == 3  # after a's two and b's other Noul request
 
 
+def _locked(files: Files, _: pytest.MonkeyPatch) -> None:
+    files.baseline.chmod(0o444)
+
+
+def _failing(files: Files, monkeypatch: pytest.MonkeyPatch) -> None:
+    replace = os.replace
+
+    def fail_on_the_baseline(source: Any, target: Any) -> None:
+        if Path(target).name == files.baseline.name:
+            raise OSError("disk trouble")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", fail_on_the_baseline)
+
+
+@pytest.mark.parametrize("trouble", [_locked, _failing])
+@pytest.mark.parametrize("step", ["first", "again", "add"])
+def test_the_baseline_and_its_ledger_are_written_together_or_not_at_all(
+    files, monkeypatch, trouble, step
+):
+    if step != "first":
+        files.measure(*GOOD)
+        _write(files.ledger, *_lines(files.ledger), {**NOUL, "key": "v1:mark"})
+    before = files.baseline.read_text(), files.ledger.exists() and files.ledger.read_text()
+    trouble(files, monkeypatch)
+
+    added = (_on_avx2(GOOD[0], "b"),)
+    done = files.measure(*(added if step == "add" else GOOD), add=step == "add")
+
+    assert done.exit_code == 1
+    assert "nothing was changed" in done.output
+    after = files.baseline.read_text(), files.ledger.exists() and files.ledger.read_text()
+    assert after == before
+    expected = {files.baseline, files.recording, files.report, files.dataset}
+    assert set(files.baseline.parent.iterdir()) - {files.ledger} == expected
+
+
 @pytest.mark.parametrize("content", [None, "{"])
 def test_a_class_is_not_added_without_the_measured_classs_ledger(files, content):
     files.measure(*GOOD)
@@ -127,7 +165,7 @@ def test_a_ledger_reads_back_as_it_was_written(path, tmp_path):
     again = tmp_path / "again.jsonl"
 
     ledger = DecisionLedger.load(path)
-    ledger.write(again)
+    again.write_bytes(ledger.encoded())
 
     assert len(ledger) == 2
     entry = ledger.lookup("v1:bb")
@@ -149,13 +187,13 @@ def test_both_sides_of_a_merge_may_hold_the_same_line(path):
     [
         "<<<<<<< HEAD",
         "[]",
-        {**NOUL, "text": "A Chunk."},
-        {**NOUL, "kind": "judgment"},
-        {**NOUL, "kind": "route"},
-        {**ROUTE, "kind": "noul"},
-        {**NOUL, "answers": {}},
-        {**NOUL, "answers": {"relevant_0": 1.5}},
-        {**NOUL, "answers": {"relevant_0": "A Chunk."}},
+        {**NOUL, "key": "v1:cc", "text": "A Chunk."},
+        {**NOUL, "key": "v1:cc", "kind": "judgment"},
+        {**NOUL, "key": "v1:cc", "kind": "route"},
+        {**ROUTE, "key": "v1:cc", "kind": "noul"},
+        {**NOUL, "key": "v1:cc", "answers": {}},
+        {**NOUL, "key": "v1:cc", "answers": {"relevant_0": 1.5}},
+        {**NOUL, "key": "v1:cc", "answers": {"relevant_0": "A Chunk."}},
         {**NOUL, "answers": {"relevant_0": 0.1}},  # another answer to the first line's request
         {k: v for k, v in NOUL.items() if k != "key"},
     ],

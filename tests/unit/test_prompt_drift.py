@@ -169,6 +169,62 @@ def test_a_query_whose_prompt_cannot_be_built_is_unresolved(files, monkeypatch, 
     assert "Pipeline failed for: q_pulsar, q_transit, q_risotto, q_both" in result.output
 
 
+def _refuse(*_: Any, **__: Any) -> Any:
+    raise ValueError("no such question")
+
+
+@pytest.mark.parametrize("question", ["router.Choice", "guardrail.Noul"])
+def test_a_decision_that_cannot_be_made_is_unresolved(files, monkeypatch, question):
+    """The pipeline falls back to `hybrid` and to every candidate Chunk. That can be the
+    baseline's prompt, but it is no answer from Jev."""
+    monkeypatch.setattr(f"lattice_rag.routing.{question}", _refuse)
+
+    result = drift(files)
+
+    assert affected(result) == dict.fromkeys(GENERATED, "unresolved")
+    assert "Pipeline failed for: q_pulsar, q_transit, q_risotto, q_both" in result.output
+
+
+def _edit_ledger(files: Path, old: str, new: str, query: str = "") -> None:
+    path = files / "decision_ledger.jsonl"
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text("".join(x.replace(old, new) if query in x else x for x in lines))
+
+
+def test_a_recorded_answer_to_another_question_is_unresolved(files):
+    _edit_ledger(files, '"answers":{"route":', '"answers":{"rout":')
+
+    assert affected(drift(files)) == dict.fromkeys(GENERATED, "unresolved")
+
+
+def test_a_route_that_skips_the_guardrail_on_purpose_is_compared(files, monkeypatch):
+    _edit_ledger(files, '"choice":"hybrid"', '"choice":"massive_context"', "q_risotto")
+    assert affected(drift(files)) == {"q_risotto": "unresolved"}  # more candidates to check
+    monkeypatch.setattr("tests.drift_workflow.SETTINGS", ())
+    monkeypatch.setenv("GUARDRAIL_SKIP_MASSIVE_CONTEXT", "true")
+
+    assert affected(drift(files)) == {"q_risotto": "changed"}
+
+
+def test_a_query_no_model_answered_in_the_baseline_is_changed_when_one_would_now(files):
+    def forget_prompt(baseline: Any) -> None:
+        baseline["sampled"]["requests"]["arm"]["q_pulsar"]["generation"][0] = None
+
+    _edit_json(files / "baseline.json", forget_prompt)
+
+    assert affected(drift(files)) == {"q_pulsar": "changed"}
+
+
+def test_an_external_redis_is_not_asked(files, monkeypatch):
+    """Not even for the FAQ, which answers when generation fails; conftest.py checks."""
+    monkeypatch.setenv("REDIS_URL", "redis://redis.example.com:6379/0")
+    monkeypatch.setattr(
+        "lattice_rag.generation.groq_synthesizer.GroqSynthesizer.generation_request", _refuse
+    )
+
+    assert affected(drift(files)) == dict.fromkeys(GENERATED, "unresolved")
+
+
 def test_a_key_in_the_environment_is_not_used(files):
     """conftest.py fails the test if anything tries to connect."""
     assert affected(drift(files, broken_for="risotto", key="a-key")) == {"q_risotto": "unresolved"}
@@ -258,6 +314,7 @@ def _edit_json(path: Path, edit: Any) -> None:
     ("broken", "why"),
     [
         ("garbled ledger", "malformed at line 1"),
+        ("no such route", "malformed at line 2"),
         ("no ledger", "no Decision Ledger"),
         ("short ledger", "lacks 1 of the 8 decisions"),
         ("garbled baseline", "Invalid baseline"),
@@ -272,6 +329,8 @@ def test_a_malformed_ledger_or_baseline_is_an_error(files, monkeypatch, broken, 
     match broken:
         case "garbled ledger":
             ledger.write_text("<<<<<<< HEAD\n" + ledger.read_text())
+        case "no such route":
+            _edit_ledger(files, '"choice":"hybrid"', '"choice":"hybird"')
         case "no ledger":
             ledger.unlink()
         case "short ledger":

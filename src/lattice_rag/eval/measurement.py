@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import statistics
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,8 +133,7 @@ def measure_baseline(
         "sampled": msgspec.to_builtins(sampled),
     }
     data["gate_thresholds"]["max_regression_delta"] = summary.tolerance
-    _decisions(requests, recording_path).write(ledger_beside(path))
-    return _write(path, data)
+    return write_baseline(path, data, _decisions(requests, recording_path))
 
 
 def add_kernel_class(
@@ -177,12 +178,11 @@ def add_kernel_class(
             f"({sampled.recording.file}). Make the run on a copy of that file{how}."
         )
     ledger = DecisionLedger.load(ledger_beside(path)) | _decisions(requests, recording_path)
-    ledger.write(ledger_beside(path))
     data = json.loads(path.read_text(encoding="utf-8"))
     data["version"] = next_version(baseline)
     data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
     data["sampled"]["recording"] = msgspec.to_builtins(recording)
-    return _write(path, data), kernel
+    return write_baseline(path, data, ledger), kernel
 
 
 def _decisions(requests: Mapping[str, QueryRequests], recording_path: Path) -> DecisionLedger:
@@ -205,8 +205,48 @@ def next_version(baseline: Baseline) -> str:
     return f"{major}.{int(minor) + 1}.0"
 
 
-def _write(path: Path, data: dict[str, object]) -> Baseline:
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+def write_baseline(path: Path, data: dict[str, object], ledger: DecisionLedger) -> Baseline:
+    """Write the baseline file at ``path`` and the Decision Ledger beside it: both or neither.
+
+    They belong together, and a mismatch cannot always be seen: another recording can hold
+    other answers to the same requests.
+
+    Raises:
+        BaselineError: One of them cannot be written. Both are as they were.
+    """
+    target, ledger_file = path.resolve(), ledger_beside(path).resolve()
+    unchanged = "nothing was changed"
+    for file in (target, ledger_file):
+        if file.exists() and not os.access(file, os.W_OK):
+            raise BaselineError(f"{file} cannot be written; {unchanged}.")
+    staged: list[Path] = []
+
+    def stage(content: bytes, beside: Path) -> Path:
+        with tempfile.NamedTemporaryFile(dir=beside.parent, delete=False) as part:
+            staged.append(Path(part.name))
+            part.write(content)
+        # A temporary file is private to its owner; keep the mode of the file it replaces
+        staged[-1].chmod(beside.stat().st_mode if beside.exists() else 0o644)
+        return staged[-1]
+
+    try:
+        new_baseline = stage((json.dumps(data, indent=2) + "\n").encode(), target)
+        new_ledger = stage(ledger.encoded(), ledger_file)
+        old_ledger = stage(ledger_file.read_bytes(), ledger_file) if ledger_file.exists() else None
+        os.replace(new_ledger, ledger_file)
+        try:
+            os.replace(new_baseline, target)
+        except OSError:
+            if old_ledger is None:
+                ledger_file.unlink()
+            else:
+                os.replace(old_ledger, ledger_file)
+            raise
+    except OSError as e:
+        raise BaselineError(f"Cannot write {target} and its ledger ({e}); {unchanged}.") from e
+    finally:
+        for file in staged:
+            file.unlink(missing_ok=True)
     return load_baseline(path)
 
 

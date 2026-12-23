@@ -85,6 +85,7 @@ def run_drift(dataset: Path, baseline: Path, graph_context: str | None) -> None:
             pinned=pinned_eval_model(measured, os.environ),
             recording=recording,
             db_path=Path(scratch) / "drift.db",
+            embedded_redis=True,
         )
         try:
             await seed_corpus(h["store"], h["embed_svc"], EntityExtractor(), gold_set)

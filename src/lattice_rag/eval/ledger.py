@@ -18,13 +18,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Annotated, Final, Literal
+from typing import Annotated, Any, Final, Literal
 
 import msgspec
 
 from lattice_rag.eval.gate import Baseline, BaselineError, QueryRequests
 from lattice_rag.eval.recording import EvalRecording
-from lattice_rag.vocabulary import RecordKind
+from lattice_rag.vocabulary import RecordKind, Route
 
 LEDGER_FILE: Final = "decision_ledger.jsonl"
 
@@ -38,7 +38,7 @@ class LedgerError(BaselineError):
 class RouteAnswer(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """The Route Jev chose."""
 
-    choice: str
+    choice: Route
     confidence: Probability
     probabilities: dict[str, Probability]
 
@@ -149,22 +149,23 @@ class DecisionLedger:
         """Every decision, in the order of the file."""
         return sorted(self._entries.values(), key=lambda e: (e.query_id, e.kind, e.key))
 
-    def write(self, path: Path) -> None:
-        """Write the whole ledger to ``path``, replacing what was there."""
-        path.write_bytes(b"".join(msgspec.json.encode(e) + b"\n" for e in self.entries()))
+    def encoded(self) -> bytes:
+        """The content of the ledger's file."""
+        return b"".join(msgspec.json.encode(e) + b"\n" for e in self.entries())
 
 
 def _from_recording(query_id: str, key: str, recording: EvalRecording) -> LedgerEntry:
     entry = recording.lookup(key)
     if entry is None or entry.kind not in (RecordKind.ROUTE, RecordKind.NOUL):
         raise LedgerError(f"The Eval Recording {recording.path} holds no decision {key}")
-    # A Noul answer is one number; a Route answer is kept whole, without its type tag
-    answers = {
-        name: a["noul"] if entry.kind is RecordKind.NOUL else {k: a[k] for k in _ROUTE_FIELDS}
-        for name, a in entry.response.items()
-    }
+    answers = {name: _answer(entry.kind, a) for name, a in entry.response.items()}
     fields = {"query_id": query_id, "kind": entry.kind.value, "key": key, "answers": answers}
     return msgspec.convert(fields, LedgerEntry)
 
 
-_ROUTE_FIELDS: Final = RouteAnswer.__struct_fields__
+def _answer(kind: RecordKind, recorded: dict[str, Any]) -> float | dict[str, Any]:
+    """A recorded answer without its type tag. A Noul answer is one number."""
+    if kind is RecordKind.NOUL:
+        return float(recorded["noul"])
+    kept = {name: recorded[name] for name in RouteAnswer.__struct_fields__}
+    return kept | {"choice": recorded["choice"].strip().lower()}  # as the router reads it

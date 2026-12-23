@@ -34,6 +34,7 @@ from lattice_rag.vocabulary import GraphContextMode, RecordKind, Route, Slice
 
 if TYPE_CHECKING:
     from lattice_rag.orchestration.graph import RAGOrchestrator
+    from lattice_rag.orchestration.state import PipelineState
     from lattice_rag.retrieval.embeddings import EmbeddingService
     from lattice_rag.storage.db import LatticeStore
     from lattice_rag.storage.extract import EntityExtractor
@@ -49,7 +50,7 @@ class DriftStatus(StrEnum):
 
     UNCHANGED = "unchanged"
     CHANGED = "changed"
-    # It needs a decision the Decision Ledger lacks, or its pipeline failed
+    # It needs a decision the Decision Ledger lacks, or its pipeline failed or fell back
     UNRESOLVED = "unresolved"
 
 
@@ -194,17 +195,18 @@ async def _query_drift(
     """The query's drift; ``None`` when no model answered it in the baseline or would now."""
     before = plan.tokens
     route: Route | None = None
+    failed = True
     with working_on(q.id), pinned.watch() as watch:
         try:
             state = await orchestrator.run(q.query, use_cache=False)
-            route, failed = cast("Route", state.route), state.degraded
+            route = cast("Route", state.route)
+            failed = state.degraded or _fell_back(state, orchestrator)
         except Exception as e:
             logger.error(
                 "drift_query_failed",
                 **query_fingerprint(q.query),
                 error=sanitize_error_detail(str(e)),
             )
-            failed = True
     recorded = reference.prompts.get(q.id)
     asks_anew = q.id in plan.missing().get(RecordKind.GENERATION, ())
     if failed or q.id in plan.approximate_for:
@@ -216,6 +218,16 @@ async def _query_drift(
     else:
         status = DriftStatus.UNCHANGED
     return QueryDrift(q.id, q.slice, route, status, plan.tokens - before, failed)
+
+
+def _fell_back(state: PipelineState, orchestrator: RAGOrchestrator) -> bool:
+    """Whether a Route or Noul decision could not be made, so the pipeline went on with its
+    fallback: `hybrid`, or every candidate Chunk. That can lead to the baseline's prompt and is
+    still no answer from Jev. A Route configured to skip the guardrail did not fall back."""
+    if not state.route_verified:
+        return True
+    guardrails = orchestrator.retrieval.guardrails
+    return state.unverified and guardrails.for_route(cast("Route", state.route)) is not None
 
 
 def _decision(entry: LedgerEntry) -> Entry:
