@@ -22,6 +22,7 @@ from lattice_rag.api.dtos import (
     EvalQueryError,
     EvalQueryResult,
     EvalRunResponse,
+    ExperimentArm,
 )
 from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.arms import shipped_arm
@@ -580,6 +581,51 @@ def test_an_added_class_keeps_its_own_decisions_behind_the_same_prompt(files):
     )
 
 
+@pytest.mark.parametrize("same", ["generation_key", "judgment_key"])
+def test_an_added_class_that_sent_only_half_the_same_has_its_own_scores(files, same):
+    """The same prompt judged with other Chunks or another answer, or the other way round."""
+    files.measure(*GOOD)
+    asked = _on_avx2(GOOD[0], "b")
+    b = msgspec.structs.replace(asked.results[1], **{same: getattr(GOOD[0].results[1], same)})
+    asked = msgspec.structs.replace(asked, results=[asked.results[0], b, *asked.results[2:]])
+
+    assert files.measure(asked, add=True).exit_code == 0
+
+    measured = load_baseline(files.baseline).sampled
+    assert measured is not None
+    assert measured.requests["avx2"]["b"].scores == {
+        "faithfulness": [0.1],
+        "answer_correctness": [0.9],
+    }
+
+
+def test_a_class_added_to_a_published_baseline_raises_its_version(files):
+    """The version names the published recording's tag, which is taken."""
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    asset = {"tag": "eval-baseline-3.0.0", "asset": "a", "sha256": "0"}
+    data["sampled"]["recording"]["published"] = asset
+    files.baseline.write_text(json.dumps(data))
+
+    assert files.measure(_on_avx2(GOOD[0], "b"), add=True).exit_code == 0
+
+    after = load_baseline(files.baseline)
+    assert after.version == "3.1.0"
+    assert after.sampled is not None and after.sampled.recording.published is None
+
+
+def test_a_decision_key_that_names_another_kind_of_entry_is_refused(files):
+    a = GOOD[0].results[0]
+    odd = msgspec.structs.replace(a, decision_keys=[a.judgment_key])
+    first = msgspec.structs.replace(GOOD[0], results=[odd, *GOOD[0].results[1:]])
+    files.record([*GOOD])
+
+    done = files.measure(first, GOOD[1], record=False)
+
+    assert done.exit_code == 1
+    assert "holds no decision judged a/0" in done.output
+
+
 @pytest.mark.parametrize(
     ("report", "why"),
     [
@@ -587,6 +633,14 @@ def test_an_added_class_keeps_its_own_decisions_behind_the_same_prompt(files):
         (_on_avx2(GOOD[1]), "added from Sample 0"),
         (_on_avx2(sample(0, *FIRST[:3])), "the Gold Set is not the one it was measured on"),
         (_on_avx2(sample(0, *FIRST, partial=True)), "Sample 0 is partial"),
+        (
+            _on_avx2(sample(0, *FIRST, arm=ExperimentArm(MODEL, model_named=True))),
+            "Run it again without --model",
+        ),
+        (
+            _on_avx2(sample(0, *FIRST, answers_by_model={MODEL: 3, OTHER: 1})),
+            f"these came from {MODEL}, {OTHER}",
+        ),
         (
             _on_avx2(sample(0, *FIRST, pinned_model=OTHER, answers_by_model={})),
             f"and {OTHER} answered",
@@ -764,6 +818,17 @@ def test_a_baseline_that_lost_a_sample_of_a_request_is_refused(files, field):
     files.baseline.write_text(json.dumps(data))
 
     with pytest.raises(BaselineError, match="b on arm needs one generation and one decisions"):
+        load_baseline(files.baseline)
+
+
+def test_an_entry_without_any_sample_is_refused(files):
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    empty = {"generation": [], "judgments": [], "decisions": []}
+    data["sampled"]["requests"]["arm"]["b"] = empty
+    files.baseline.write_text(json.dumps(data))
+
+    with pytest.raises(BaselineError, match="b on arm needs one generation"):
         load_baseline(files.baseline)
 
 

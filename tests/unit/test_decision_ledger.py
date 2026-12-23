@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +145,21 @@ def test_the_baseline_and_its_ledger_are_written_together_or_not_at_all(
     assert after == before
     expected = {files.baseline, files.recording, files.report, files.dataset}
     assert set(files.baseline.parent.iterdir()) - {files.ledger} == expected
+
+
+def test_measuring_keeps_the_files_modes_and_the_links_to_them(files, tmp_path):
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    real = files.baseline.rename(kept / "baseline.json")
+    files.baseline.symlink_to(real)
+    real.chmod(0o640)
+
+    assert files.measure(*GOOD).exit_code == 0
+
+    assert files.baseline.is_symlink()
+    assert json.loads(real.read_text())["version"] == "3.0.0"
+    assert stat.S_IMODE(real.stat().st_mode) == 0o640
+    assert stat.S_IMODE(files.ledger.stat().st_mode) == 0o644
 
 
 @pytest.mark.parametrize("content", [None, "{"])

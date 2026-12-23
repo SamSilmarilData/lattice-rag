@@ -16,11 +16,12 @@ import pytest
 from click.testing import CliRunner
 
 from lattice_rag import cli
+from lattice_rag.api.dtos import EvalQueryError, EvalQueryResult
 from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.current_query import current_query_id, current_sample
-from lattice_rag.eval.gate import load_baseline
+from lattice_rag.eval.gate import comparability, load_baseline
 from lattice_rag.eval.runner import EvalRunner
-from lattice_rag.vocabulary import RecordKind
+from lattice_rag.vocabulary import GenerationProvider, RecordKind
 from tests.unit.arm_helpers import as_shipped
 from tests.unit.test_answer_replay import CHUNKS, LABEL, Run, write_files
 
@@ -451,6 +452,45 @@ async def test_an_added_class_is_compared_with_its_own_result(measured, monkeypa
     assert _by_id(better)["q2"].differences["faithfulness"] == 0.1
     # One Sample on each side: 0.2236 x sqrt(1 + 1) / 4
     assert better.metric_differences["faithfulness"].standard_error == 0.0791
+
+
+async def test_an_added_classs_own_score_at_the_floor_is_known_good(measured, monkeypatch):
+    _loose(measured)
+    _cpu(monkeypatch, "avx2")
+    await measured.add_class(await measured.gate("avx2", {"q2": {0: FLOOR}}, chunks=REWORDED))
+    edited = {**CHUNKS, "q2": "Fact 2, reworded twice."}
+
+    report = await measured.gate("edit", {"q2": dict.fromkeys(range(3), 0.1)}, chunks=edited)
+
+    assert (report.floor_failures, report.passed_gate) == (["q2"], False)
+
+
+async def test_a_metric_the_run_no_longer_judges_is_not_compared(measured, monkeypatch):
+    kept = ("faithfulness", "answer_correctness")
+    monkeypatch.setattr(runner_module, "metrics_for_slice", lambda _: kept)
+
+    report = await measured.gate(chunks=REWORDED)
+
+    assert set(report.metric_differences) == set(kept)
+    assert set(_by_id(report)["q1"].differences) == set(kept)
+
+
+async def test_an_offline_message_is_not_another_models_answer(measured):
+    """In an Eval Job the FAQ or offline message is served when no model answered."""
+    failed = EvalQueryResult(
+        query="q",
+        passed=False,
+        error=EvalQueryError.PROVIDER_DEGRADED,
+        provider=GenerationProvider.OFFLINE,
+    )
+    baseline = load_baseline(measured.files[1])
+    assert baseline.sampled is not None
+
+    found = comparability(
+        [failed], baseline, kernel_class="arm", gold_set=baseline.sampled.gold_set_sha256
+    )
+
+    assert found == "valid"
 
 
 async def test_another_gold_set_is_not_comparable(measured):

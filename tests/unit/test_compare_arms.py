@@ -957,9 +957,12 @@ def test_equal_arms_say_that_no_further_sample_was_drawn(offline):
         (["--model", "groq:a,groq:b"], "exactly one"),
         (["--differs-from", "base.json"], "add --samples 2"),
         (["--differs-from", "ds.json", "--samples", "2"], "not an `eval --output` report"),
+        (["--differs-from", "empty.json", "--samples", "2"], "holds no report"),
     ],
 )
 def test_bad_arm_options_are_usage_errors(offline, args, message):
+    (offline.folder / "empty.json").write_text("[]")
+
     assert message in offline.eval(*args, code=2)
     assert offline.runs == []
 

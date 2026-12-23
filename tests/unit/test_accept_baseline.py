@@ -96,6 +96,7 @@ async def test_only_the_affected_query_is_paid_for_and_replaced(work):
 
     assert done.exit_code == 0, done.output
     assert "Accepted 1 of 5 queries: q2" in done.output
+    assert "faithfulness         mean 0.7500 -> 0.7875" in done.output
     after = work.data()
     assert after["metrics"]["faithfulness"] == 0.7875
     sampled, was = after["sampled"], before["sampled"]
@@ -423,7 +424,11 @@ async def test_a_run_on_a_fresh_recording_is_refused(work, chunks):
     work.path = work.folder / "fresh.jsonl"
     reports = await work.gate_samples(2, "luck", LUCKY, chunks=chunks)
 
-    assert "does not start with the baseline's (recording.jsonl)" in work.refused(reports)
+    why = work.refused(reports)
+    assert "does not start with the baseline's (recording.jsonl)" in why
+    assert "fetch-recording" not in why
+    work.edit(lambda d: d["sampled"]["recording"].update(published=PUBLISHED))
+    assert "`lattice-rag fetch-recording`" in work.refused(reports)
 
 
 @pytest.mark.parametrize("chunks", [CHUNKS, REWORDED])
@@ -445,6 +450,41 @@ async def test_a_recording_with_other_decisions_for_a_kept_query_is_refused(work
     work.path.write_text("".join(x.replace("0.9", "0.8") if kept in x else x for x in lines))
 
     assert "does not start with the baseline's" in work.refused(reports)
+
+
+async def test_two_answers_to_a_request_the_run_did_not_use_do_not_matter(work):
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    lines = work.path.read_text().splitlines()
+    unused = {**json.loads(lines[-1]), "key": "v1:unused"}
+    other = {**unused, "response": {"answer": "Something else."}}
+    with work.path.open("a") as f:
+        f.writelines(json.dumps(line) + "\n" for line in (unused, other))
+
+    assert work.accept(reports).exit_code == 0
+
+
+async def test_a_new_decision_replaces_a_leftover_answer_to_the_same_request(work):
+    """As when a change is accepted, reverted after publishing, and made again: the recording no
+    longer holds the first answer, so Jev was asked again."""
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    noul = next(r for r in reports[0].results if r.query_id == "q2").decision_keys[1]
+    leftover = {"query_id": "q2", "kind": "noul", "key": noul, "answers": {"relevant_0": 0.1}}
+    with work.ledger.open("a") as f:
+        f.write(json.dumps(leftover) + "\n")
+
+    assert work.accept(reports).exit_code == 0
+
+    [line] = [x for x in map(json.loads, work.ledger.read_text().splitlines()) if x["key"] == noul]
+    assert line["answers"] == {"relevant_0": 0.9, "relevant_1": 0.9}
+
+
+async def test_a_ledger_that_lacks_a_kept_querys_decision_is_refused(work):
+    """Accepting must not write a baseline that `drift` then calls broken."""
+    reports = await work.gate_samples(2, "new", chunks=REWORDED)
+    lines = work.ledger.read_text().splitlines(keepends=True)
+    work.ledger.write_text("".join(x for x in lines if '"q3"' not in x))
+
+    assert "lacks 2 of the 8 decisions" in work.refused(reports)
 
 
 async def test_a_run_without_its_recording_is_refused(work):
@@ -498,6 +538,9 @@ async def test_other_kernel_classes_lose_only_the_affected_queries(work, monkeyp
     assert json.dumps(after["avx2"]) == json.dumps(before)
     assert "avx2 (4 of 5 queries left)" in done.output and "--add-kernel-class" in done.output
     assert "avx2" in work.data()["notes"][0]
+    sampled = load_baseline(work.baseline).sampled
+    assert sampled is not None
+    assert set(sampled.scores("avx2")) == {"q1", "q3", "q4", "hi"}
 
 
 async def test_a_partly_covered_class_gets_no_verdict_until_it_is_added_again(work, monkeypatch):
