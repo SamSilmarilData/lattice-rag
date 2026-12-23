@@ -153,6 +153,7 @@ class EvalRunner:
         slices: Collection[str] = (),
         *,
         samples: int = 1,
+        further_queries: Callable[[EvalRunResponse], Collection[str]] | None = None,
     ) -> list[EvalRunResponse]:
         """Run the golden benchmark dataset ``samples`` times and compare each Sample with the
         baseline on its own; one report per Sample, in order.
@@ -160,6 +161,8 @@ class EvalRunner:
         The corpus is seeded once. A pinned run that stops reaches no query of the later
         Samples, and their reports say so. ``query_ids`` and ``slices`` limit the run to the
         queries either names; its reports are ``partial`` and have no gate verdict.
+        ``further_queries`` limits the Samples after the first to the ids it picks from the first
+        one's report. Those reports are ``partial`` too, and picking none draws no more Samples.
 
         Raises:
             GoldSetError: The Gold Set is invalid or has no such query or Slice.
@@ -214,18 +217,26 @@ class EvalRunner:
 
             partial = bool(query_ids or slices)
             used = gold_set_sha256(gold_set)
-            return [
-                await self._draw(
-                    sample,
-                    queries_data,
-                    active_orchestrator,
-                    baseline,
-                    max_concurrency,
-                    partial,
-                    used,
+            reports: list[EvalRunResponse] = []
+            for sample in range(samples):
+                if sample == 1 and further_queries is not None:
+                    chosen = further_queries(reports[0])
+                    queries_data = [q for q in queries_data if q.id in chosen]
+                    partial = True
+                    if not queries_data:
+                        break
+                reports.append(
+                    await self._draw(
+                        sample,
+                        queries_data,
+                        active_orchestrator,
+                        baseline,
+                        max_concurrency,
+                        partial,
+                        used,
+                    )
                 )
-                for sample in range(samples)
-            ]
+            return reports
         finally:
             # Clean up ephemeral resources
             if temp_store is not None:
@@ -366,6 +377,7 @@ class EvalRunner:
                     saved_usage=watch.saved,
                     generation_key=watch.generation_key,
                     judgment_key=watch.judgment_key,
+                    prompt_key=watch.prompt_key,
                 )
 
         async def _evaluate(item: GoldQuery, watch: QueryWatch | None) -> EvalQueryResult | None:

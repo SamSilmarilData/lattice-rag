@@ -298,6 +298,11 @@ class EvalQueryResult(msgspec.Struct, rename="camel"):
     # The key of the judge's request, which holds the context, the answer and the reference
     # answer. None when the query was not judged or the run had no recording
     judgment_key: str | None = None
+    # A hash of the prompt behind the answer without the model it went to, so arms of two models
+    # can show that they asked the same. None whenever ``replayed`` is
+    prompt_key: str | None = None
+    # Whether the judge's Noul contradiction veto set ``faithfulness`` to zero
+    faithfulness_vetoed: bool = False
     # An Unverified Answer: Jev could not route the query or check its Chunks
     unverified: bool = False
     # Whether anything sent for this query differs from what the baseline recorded: its
@@ -382,6 +387,18 @@ class MetricDifference(msgspec.Struct, rename="camel"):
     changed: int
 
 
+class ExperimentArm(msgspec.Struct, rename="camel"):
+    """What a Live Tier run was configured with, so two runs can be compared as arms."""
+
+    # The model every answer came from (``provider:model``), and its Gemini thinking setting
+    model: str
+    thinking: str | None = None
+    # The run named its model itself (``--model``) instead of using the baseline's
+    model_named: bool = False
+    # Every other setting that can change a score, by its option or environment variable
+    settings: dict[str, str] = {}
+
+
 class EvalRunResponse(msgspec.Struct, rename="camel"):
     """Response DTO for an evaluation run.
 
@@ -432,9 +449,12 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     floor_rule: FloorRule = FloorRule.ANY_QUERY
     floor_failures: list[str] = []
     known_weak: list[str] = []
-    # The Pinned Eval Model (``provider:model``) every answer came from; None when the run
-    # used the production Model Pool (Eval Jobs over the HTTP API)
+    # The one model (``provider:model``) every answer came from: the Pinned Eval Model, or the
+    # one an Experiment Arm named. None when the run used the production Model Pool (Eval Jobs
+    # over the HTTP API)
     pinned_model: str | None = None
+    # The run's settings (``lattice-rag eval`` only)
+    arm: ExperimentArm | None = None
     # An incomplete run never passes the gate; ``not_reached`` holds the Gold Set ids it did
     # not answer, which are not in ``results`` or any mean
     completion: EvalCompletion = EvalCompletion.COMPLETE
