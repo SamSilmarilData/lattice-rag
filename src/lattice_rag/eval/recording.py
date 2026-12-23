@@ -18,7 +18,7 @@ Only ``lattice-rag eval`` wires a recording in; the server never does.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncGenerator, Iterator, Mapping
+from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -188,6 +188,13 @@ class EvalRecording:
         self._entries: dict[str, Entry] = {}
         self._file: IO[bytes] | None = None
         self._load()
+
+    @classmethod
+    def standing_in(cls, entries: Iterable[Entry]) -> EvalRecording:
+        """A recording of ``entries`` in memory: it makes no calls and writes no file."""
+        recording = cls(Path("(in memory)"), may_call=frozenset())
+        recording._entries = {e.key: e for e in entries}
+        return recording
 
     def _load(self) -> None:
         if not self.path.exists():

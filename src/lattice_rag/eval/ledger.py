@@ -22,7 +22,7 @@ from typing import Annotated, Final, Literal
 
 import msgspec
 
-from lattice_rag.eval.gate import BaselineError, QueryRequests
+from lattice_rag.eval.gate import Baseline, BaselineError, QueryRequests
 from lattice_rag.eval.recording import EvalRecording
 from lattice_rag.vocabulary import RecordKind
 
@@ -61,6 +61,32 @@ class LedgerEntry(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 def ledger_beside(baseline: Path) -> Path:
     """Where the Decision Ledger of the baseline file ``baseline`` is."""
     return baseline.with_name(LEDGER_FILE)
+
+
+def load_ledger_of(path: Path, baseline: Baseline) -> DecisionLedger:
+    """The ledger beside ``baseline``, which was read from ``path``. A version 2 baseline needs
+    none, but one that is there must be valid.
+
+    Raises:
+        LedgerError: It is missing or malformed, or lacks a decision the baseline's Sample 0
+            used on some Kernel Class.
+    """
+    beside = ledger_beside(path)
+    if baseline.sampled is None:
+        return DecisionLedger.load(beside) if beside.exists() else DecisionLedger()
+    ledger = DecisionLedger.load(beside)
+    needed = {
+        key
+        for sent in baseline.sampled.requests.values()
+        for query in sent.values()
+        for key in query.decisions[0]
+    }
+    if missing := sum(ledger.lookup(key) is None for key in needed):
+        raise LedgerError(
+            f"The Decision Ledger {beside} lacks {missing} of the {len(needed)} decisions behind "
+            f"{path.name}: restore both files from the same measurement."
+        )
+    return ledger
 
 
 class DecisionLedger:

@@ -166,7 +166,7 @@ def _default_retriever(store: LatticeStore, embedding_service: EmbeddingService)
     return RetrievalPipeline(store, embedding_service, router_guardrail=None)
 
 
-class _NoEntities:
+class NoEntities:
     """Extractor that finds nothing.
 
     The Hermetic Tier scores the final Chunks, which Stage 2 graph traversal does not
@@ -324,7 +324,7 @@ async def _seed(
     store: LatticeStore, embedding_service: EmbeddingService, gold_set: GoldSet
 ) -> _SeededCorpus:
     ingester = DocumentIngester(
-        store=store, embedding_service=embedding_service, extractor=_NoEntities()
+        store=store, embedding_service=embedding_service, extractor=NoEntities()
     )
     corpus = _SeededCorpus()
     for doc in gold_set.corpus:
