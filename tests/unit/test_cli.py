@@ -132,6 +132,7 @@ def test_importing_the_cli_loads_no_heavy_module():
     loaded = set(out.stdout.split())
     ours = {m for m in loaded if m.startswith("lattice_rag.")}
     assert ours == {
+        "lattice_rag.accept_command",
         "lattice_rag.cli",
         "lattice_rag.compare_command",
         "lattice_rag.drift_command",

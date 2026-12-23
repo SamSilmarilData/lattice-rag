@@ -372,7 +372,8 @@ class BaselineComparison(StrEnum):
     """Whether a run's scores can be compared with the baseline's."""
 
     VALID = "valid"
-    # Some answer came from another model than the baseline's
+    # Some answer came from another model than the baseline was measured with, or the baseline's
+    # ``pinned_model`` was edited since then
     OTHER_MODEL = "other_model"
     # The baseline has no requests recorded on this CPU's Kernel Class
     UNKNOWN_KERNEL_CLASS = "unknown_kernel_class"

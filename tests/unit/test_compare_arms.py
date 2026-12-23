@@ -93,6 +93,8 @@ def baseline(noise: float = 0.05, tolerance: float = 0.05, gold: GoldSet = GOLD)
                 "requests": {"arm": {}},
                 "noise": dict.fromkeys(metrics, noise),
                 "tolerance_rule": "",
+                "pinned_model": PINNED,
+                "routes": [],
             },
         },
         Baseline,
@@ -486,6 +488,12 @@ def test_a_query_that_failed_in_one_of_two_models_does_not_refuse_the_comparison
         "q4", 0, "on", faithfulness=None, prompt_key=None, error=EvalQueryError.NO_ANSWER_TEXT
     )
     assert only_row(compare_arms(first, second, baseline(), GOLD)).difference.queries == 9
+
+
+def test_the_noise_is_of_the_model_that_was_measured_not_of_one_pinned_since():
+    edited = msgspec.structs.replace(baseline(), pinned_model="groq:newer")
+
+    assert compare_arms(arm(0.8, "a"), arm(0.8, "b"), edited, GOLD).pinned_model == PINNED
 
 
 def test_a_models_own_thinking_setting_is_part_of_the_model():

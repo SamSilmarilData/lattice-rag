@@ -68,7 +68,9 @@ INCOMPLETE_REASONS: dict[EvalCompletion, str] = {
 PROVIDER_DOWN_AFTER = 3
 # Why a run cannot be compared with its baseline, in the words of its reports
 NOT_COMPARABLE_REASONS: dict[BaselineComparison, str] = {
-    BaselineComparison.OTHER_MODEL: "answers came from another model than the baseline's",
+    BaselineComparison.OTHER_MODEL: (
+        "the baseline was measured with another model (or thinking setting)"
+    ),
     BaselineComparison.UNKNOWN_KERNEL_CLASS: (
         "the baseline does not cover this CPU's Kernel Class (add it with "
         "`measure-baseline --add-kernel-class`)"

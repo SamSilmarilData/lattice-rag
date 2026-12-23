@@ -6,6 +6,7 @@ from typing import Any
 
 import click
 
+from lattice_rag.accept_command import accept_baseline, prune_ledger
 from lattice_rag.compare_command import compare_arms_command
 from lattice_rag.drift_command import run_drift
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, run_eval
@@ -417,6 +418,8 @@ main.add_command(run_drift)
 main.add_command(publish_recording)
 main.add_command(fetch_recording)
 main.add_command(compare_arms_command)
+main.add_command(accept_baseline)
+main.add_command(prune_ledger)
 
 
 @main.command(name="measure-baseline")

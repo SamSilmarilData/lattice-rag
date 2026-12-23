@@ -18,6 +18,7 @@ every threshold the gate applies, so the gate's rules are visible in one place:
                          "answer_relevance": float, "answer_correctness": float}},
   "known_good": [str, ...],                          # Gold Set ids that cleared the floor in
                                                      # both Samples
+  "notes": [str, ...],                               # one line per accepted change (#85)
   "sampled": {                                       # see SampledMeasurement
      "recording": {"file": str, "sha256": str,
                    "published": {"tag": str, "asset": str, "sha256": str}},  # once published
@@ -25,10 +26,12 @@ every threshold the gate applies, so the gate's rules are visible in one place:
      "queries": {id: {metric: [float, float]}},      # one score per Sample
      "requests": {kernel_class: {id: {...}}},        # see QueryRequests
      "noise": {metric: float}, "tolerance_rule": str,
+     "pinned_model": str, "routes": [str, ...],      # what it was measured with
      "route_accuracy_samples": [float, ...], "route_accuracy": float | null}}
 ```
 
-``lattice-rag measure-baseline`` writes all of it from two Samples (``eval/measurement.py``)
+``lattice-rag measure-baseline`` writes all of it from two Samples (``eval/measurement.py``),
+and ``accept-baseline`` replaces the results of the queries a deliberate change affected,
 except the floors and the per-query pass thresholds, which are policy and are set by hand.
 ``known_good`` lets the gate fail on new failures rather than on every hard query.
 
@@ -168,11 +171,23 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     queries: dict[str, dict[str, list[float]]]
     # Kernel Class -> Gold Set id -> what was sent for it. The first class is the measured one
     requests: dict[str, dict[str, QueryRequests]]
-    # Metric -> standard deviation of one query's score between Samples
+    # Metric -> standard deviation of one query's score between Samples, at the last full measure
     noise: dict[str, float]
     tolerance_rule: str
+    # The baseline's ``pinned_model`` and the Route set of the time. The first can be edited
+    # and the second is code; once either differs, only a full re-measure gives a baseline
+    pinned_model: str
+    routes: list[str]
     route_accuracy_samples: list[float] = []  # advisory: never part of the tolerance
     route_accuracy: float | None = None
+
+    def measured_label(self) -> str:
+        """The model it was measured with, as reports name it (``provider:model``).
+
+        Raises:
+            BaselineError: ``pinned_model`` is malformed.
+        """
+        return _model_label(self.pinned_model)
 
     def prompts(self, kernel_class: str) -> dict[str, str]:
         """The generation request key of each query a model answered in Sample 0 on
@@ -184,6 +199,13 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
         """Each query's scores per metric and Sample, as they are on ``kernel_class``."""
         sent = self.requests[kernel_class]
         return {q: sent[q].scores or measured for q, measured in self.queries.items() if q in sent}
+
+
+def _model_label(spec: str) -> str:
+    try:
+        return parse_model_spec(spec).label
+    except ValueError as e:
+        raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
 
 
 class Baseline(msgspec.Struct, frozen=True):
@@ -202,6 +224,8 @@ class Baseline(msgspec.Struct, frozen=True):
     # The Pinned Eval Model every Live Tier answer comes from, as an LLM_POOL member
     # (``provider:model[@thinking]``). None: the default Model Pool's first member.
     pinned_model: str | None = None
+    # Which changes were accepted since the last full measure, and why if the gate failed
+    notes: list[str] = []
 
     def pinned_label(self) -> str | None:
         """The Pinned Eval Model as reports name it (``provider:model``), if there is one.
@@ -209,12 +233,7 @@ class Baseline(msgspec.Struct, frozen=True):
         Raises:
             BaselineError: ``pinned_model`` is malformed.
         """
-        if self.pinned_model is None:
-            return None
-        try:
-            return parse_model_spec(self.pinned_model).label
-        except ValueError as e:
-            raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
+        return None if self.pinned_model is None else _model_label(self.pinned_model)
 
 
 def load_baseline(path: str | Path) -> Baseline:
@@ -288,13 +307,17 @@ def comparability(
     """Whether the baseline's scores say anything about ``results``.
 
     ``gold_set`` is the content hash of the Gold Set the run used. A version 2 baseline records
-    neither that nor a Kernel Class, so only its model is checked.
+    neither that nor a Kernel Class, so only its model is checked. A version 3 baseline whose
+    ``pinned_model`` was edited since it was measured covers no run: its scores are still the old
+    model's.
     """
+    sampled = baseline.sampled
+    if sampled is not None and baseline.pinned_model != sampled.pinned_model:
+        return BaselineComparison.OTHER_MODEL
     pinned = baseline.pinned_label()
     answered = {answered_by(r.provider, r.model) for r in results if r.error not in NOT_ANSWERS}
     if pinned is not None and answered - {pinned, None}:
         return BaselineComparison.OTHER_MODEL
-    sampled = baseline.sampled
     if sampled is not None and gold_set != sampled.gold_set_sha256:
         return BaselineComparison.OTHER_GOLD_SET
     if sampled is not None and kernel_class not in sampled.requests:

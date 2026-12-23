@@ -11,7 +11,8 @@ merge conflicts resolve by keeping both sides:
 ```
 
 ``key`` is the request's Eval Recording key, a hash of everything sent. The file never holds
-the query or a Chunk's text. Only tooling writes it: ``lattice-rag measure-baseline``.
+the query or a Chunk's text. Only tooling writes it: ``lattice-rag measure-baseline``,
+``accept-baseline`` and ``prune-ledger``.
 """
 
 from __future__ import annotations
@@ -64,8 +65,11 @@ def ledger_beside(baseline: Path) -> Path:
 
 
 def load_ledger_of(path: Path, baseline: Baseline) -> DecisionLedger:
-    """The ledger beside ``baseline``, which was read from ``path``. A version 2 baseline needs
-    none, but one that is there must be valid.
+    """The decisions that ``baseline``, which was read from ``path``, uses on some Kernel Class:
+    its Sample 0's. The ledger beside it may hold more, left by a change that replaced them,
+    until ``lattice-rag prune-ledger`` removes them; leaving them out here means that Prompt
+    Drift is the same before and after. A version 2 baseline needs no ledger, but one that is
+    there must be valid.
 
     Raises:
         LedgerError: It is missing or malformed, or lacks a decision the baseline's Sample 0
@@ -86,7 +90,7 @@ def load_ledger_of(path: Path, baseline: Baseline) -> DecisionLedger:
             f"The Decision Ledger {beside} lacks {missing} of the {len(needed)} decisions behind "
             f"{path.name}: restore both files from the same measurement."
         )
-    return ledger
+    return DecisionLedger(e for e in ledger.entries() if e.key in needed)
 
 
 class DecisionLedger:

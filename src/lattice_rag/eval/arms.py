@@ -205,8 +205,7 @@ def compare_arms(
             baseline or ``gold_set`` is not the one the arms need.
     """
     sampled = baseline.sampled
-    pinned = baseline.pinned_label()
-    if sampled is None or pinned is None:
+    if sampled is None:
         raise ArmsNotComparableError(
             "The noise comes from a version 3 baseline, and this one is version "
             f"{baseline.version}: measure one with `lattice-rag measure-baseline` first."
@@ -251,7 +250,7 @@ def compare_arms(
         samples=(len(first), len(second)),
         rows=rows,
         tolerance=tolerance,
-        pinned_model=pinned,
+        pinned_model=sampled.measured_label(),
         vetoed=(_draws(first, "faithfulness_vetoed"), _draws(second, "faithfulness_vetoed")),
         unverified=(_draws(first, "unverified"), _draws(second, "unverified")),
         failed=(_draws(first, "error"), _draws(second, "error")),

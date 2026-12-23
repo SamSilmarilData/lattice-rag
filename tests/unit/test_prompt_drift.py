@@ -230,6 +230,25 @@ def test_a_key_in_the_environment_is_not_used(files):
     assert affected(drift(files, broken_for="risotto", key="a-key")) == {"q_risotto": "unresolved"}
 
 
+def test_an_accepted_change_is_no_drift_and_pruning_changes_no_result(files, monkeypatch):
+    """Also not for the code from before the change, whose decision is still in the ledger until
+    then: a leftover must not answer for it."""
+    monkeypatch.setattr("lattice_rag.eval.runner.detect_kernel_class", lambda: "arm")
+    assert affected(drift(files, broken_for="risotto")) == {"q_risotto": "unresolved"}
+
+    accepted = drift_workflow.accept(files, models("risotto"), "--reason", "made-up scores")
+
+    assert "Accepted 1 of 5 queries: q_risotto" in accepted.output
+    before = [drift(files, broken_for=code).output for code in ("risotto", None)]
+    args = ["prune-ledger", "--baseline", str(files / "baseline.json")]
+    pruned = CliRunner().invoke(cli.main, args)
+    assert "Removed 1 of 9 decisions" in pruned.output
+    after = [drift(files, broken_for=code) for code in ("risotto", None)]
+    assert affected(after[0]) == {}
+    assert affected(after[1]) == {"q_risotto": "unresolved"}
+    assert [r.output for r in after] == before
+
+
 # --- Unknown --------------------------------------------------------------------------------
 
 
