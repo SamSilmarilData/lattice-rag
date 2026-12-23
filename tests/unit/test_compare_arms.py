@@ -777,7 +777,11 @@ def test_a_run_without_the_baselines_answers_is_warned_before_it_pays(offline, p
     (offline.folder / "r.jsonl").unlink()
     offline.eval("--query", "q1")  # one answer, drawn again
 
-    text = offline.eval("--query", "q1", "--query", "q2")
+    two = ("--query", "q1", "--query", "q2")
+    replayed = offline.eval("--replay", "only", *two)
+    (offline.folder / "r.jsonl").unlink()
+    offline.eval("--query", "q1")
+    text = offline.eval(*two)
     (offline.folder / "r.jsonl").unlink()
     planned = offline.eval("--plan", "--samples", "2")
 
@@ -785,8 +789,14 @@ def test_a_run_without_the_baselines_answers_is_warned_before_it_pays(offline, p
     warning = "lacks 1 of the 2 answers"
     assert text.index(warning) < text.index("Evaluation Results")
     how = "`lattice-rag fetch-recording`" if published else "a copy of r.jsonl"
-    assert how in text and how in planned
-    assert len(offline.runs) == runs + 4
+    assert all(how in said for said in (text, planned, replayed))
+    assert "This run asks for them again" in text
+    assert "This run would ask for them again" in planned
+    # It makes no calls, so it cannot ask
+    assert warning in replayed
+    assert "This run makes no calls: a query that needs one of them stays unresolved" in replayed
+    assert "again" not in replayed[replayed.index("Warning") :].split("===")[0]
+    assert len(offline.runs) == runs + 6
 
 
 def test_no_warning_where_the_baselines_answers_do_not_apply(offline):

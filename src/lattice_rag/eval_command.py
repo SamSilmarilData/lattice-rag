@@ -401,7 +401,13 @@ def run_eval(
             return
         chosen = [q.id for q in select_queries(load_gold_set(dataset), query_ids, slices)]
         warning = missing_answers_warning(
-            eval_recording, compared_with, detect_kernel_class(), chosen, samples
+            eval_recording,
+            compared_with,
+            detect_kernel_class(),
+            chosen,
+            samples,
+            mode=ReplayMode(replay),
+            planning=plan_only,
         )
         if warning is not None:
             click.echo(f"{warning}\n")

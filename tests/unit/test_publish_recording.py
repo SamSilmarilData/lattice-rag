@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
 from collections import Counter
@@ -218,7 +219,13 @@ async def test_a_version_2_baseline_has_nothing_to_publish_or_fetch(work, tmp_pa
 
 async def test_a_recording_that_was_added_to_can_still_be_published(work, tmp_path):
     """The confirming Sample was drawn on the measured file itself instead of on a copy. The
-    message gives the command that gets that file back."""
+    message gives the command that gets that file back, into a file of its own: an earlier copy
+    can hold Samples paid for since."""
+    folder = tmp_path / "my runs $HOME; x"
+    folder.mkdir()
+    work.recording = work.recording.rename(folder / work.recording.name)
+    earlier = folder / "working.measured.jsonl"
+    earlier.write_text("paid for\n")
     measured = work.recording.read_bytes()
     more = Run(work.recording, "confirm")
     await more.evaluate_samples((work.dataset, work.baseline), 4)
@@ -232,9 +239,10 @@ async def test_a_recording_that_was_added_to_can_still_be_published(work, tmp_pa
     assert work.baseline.read_bytes() == before
     [command] = [line for line in done.output.splitlines() if line.strip().startswith("head ")]
     subprocess.run(command, shell=True, check=True, cwd=tmp_path)
-    [copy] = [Path(w) for w in command.split() if w.endswith(".measured.jsonl")]
+    assert earlier.read_text() == "paid for\n"
+    [copy] = set(folder.iterdir()) - {earlier, work.recording}
     assert copy.read_bytes() == measured
-    assert f"--recording {copy}" in done.output
+    assert f"--recording {shlex.quote(str(copy))}" in done.output
     assert work.publish(copy).exit_code == 0
 
 

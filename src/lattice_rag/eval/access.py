@@ -131,6 +131,9 @@ def missing_answers_warning(
     kernel_class: str | None,
     query_ids: Iterable[str],
     samples: int,
+    *,
+    mode: ReplayMode,
+    planning: bool,
 ) -> str | None:
     """What to tell the user when the recording lacks answers the baseline was measured from:
     the run would pay for them, and score new draws of queries that did not change.
@@ -153,10 +156,17 @@ def missing_answers_warning(
         if ref.published is None
         else "a copy of what `lattice-rag fetch-recording` downloads"
     )
+    if mode is ReplayMode.ONLY:
+        effect = "This run makes no calls: a query that needs one of them stays unresolved."
+    else:
+        asks = "would ask" if planning else "asks"
+        effect = (
+            f"This run {asks} for them again, so queries that did not change can score otherwise. "
+            "For fresh answers, ignore this."
+        )
     return (
         f"Warning: {recording.path} lacks {missing} of the {len(keys)} answers the baseline was "
-        "measured from. This run asks for them again, so queries that did not change can score "
-        f"otherwise. To replay them, run on {how}. For fresh answers, ignore this."
+        f"measured from. {effect} To replay them, run on {how}."
     )
 
 
