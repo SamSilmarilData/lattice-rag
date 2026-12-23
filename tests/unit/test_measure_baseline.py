@@ -55,6 +55,7 @@ def result(qid: str, sample: int, faithfulness: float | None, correctness: float
         model="m",
         generation_key=f"{qid}/{sample}",
         judgment_key=f"judged {qid}/{sample}",
+        decision_keys=[f"route {qid}/{sample}", f"noul {qid}/{sample}"],
     )
 
 
@@ -94,7 +95,9 @@ class Files:
             "latency_ms": 1.0,
         }  # fmt: skip
         results = [r for report in reports for r in report.results]
-        keys = [key for r in results for key in (r.generation_key, r.judgment_key)]
+        keys = [
+            key for r in results for key in (r.generation_key, r.judgment_key, *r.decision_keys)
+        ]
         with self.recording.open("a") as f:
             f.writelines(json.dumps({**entry, "key": key}) + "\n" for key in keys if key)
 
@@ -175,7 +178,9 @@ def test_a_baseline_says_what_it_measured(files):
     assert measured.prompts("arm") == {"a": "a/0", "b": "b/0", "c": "c/0", "d": "d/0"}
     # What tells later whether the query's context or judge request changed: one key per Sample
     assert measured.requests["arm"]["b"] == QueryRequests(
-        generation=["b/0", "b/1"], judgments=["judged b/0", "judged b/1"]
+        generation=["b/0", "b/1"],
+        judgments=["judged b/0", "judged b/1"],
+        decisions=[["route b/0", "noul b/0"], ["route b/1", "noul b/1"]],
     )
     assert measured.gold_set_version == "3.0.0"
     assert measured.gold_set_sha256 == files.gold_set_hash()
@@ -279,7 +284,7 @@ def test_a_query_no_model_answered_has_scores_but_no_prompt(files):
     assert measured.queries["hi"] == {"answer_correctness": [1.0, 1.0]}
     assert "hi" not in measured.prompts("arm")
     assert measured.requests["arm"]["hi"] == QueryRequests(
-        generation=[None, None], judgments=["judged hi", "judged hi"]
+        generation=[None, None], judgments=["judged hi", "judged hi"], decisions=[[], []]
     )
 
 
@@ -310,6 +315,11 @@ def _failed(report: EvalRunResponse) -> EvalRunResponse:
 
 def _without_keys(report: EvalRunResponse, *names: str) -> EvalRunResponse:
     bare = [msgspec.structs.replace(r, **dict.fromkeys(names)) for r in report.results]
+    return msgspec.structs.replace(report, results=bare)
+
+
+def _without_decisions(report: EvalRunResponse) -> EvalRunResponse:
+    bare = [msgspec.structs.replace(r, decision_keys=[]) for r in report.results]
     return msgspec.structs.replace(report, results=bare)
 
 
@@ -358,6 +368,10 @@ OTHER = "groq:other"
             [GOOD[0], _without_keys(GOOD[1], "judgment_key")],
             "Sample 1 names no recorded request for a, b",
         ),
+        (
+            [GOOD[0], _without_decisions(GOOD[1])],
+            "Sample 1 names no recorded request for a, b",
+        ),
     ],
 )
 def test_measuring_refuses_anything_but_two_whole_samples_of_one_model(files, reports, why):
@@ -386,7 +400,7 @@ def test_measuring_refuses_a_recording_without_the_answers_of_both_samples(files
     done = files.measure(*GOOD, record=False)
 
     assert done.exit_code == 1
-    assert "lacks 8 of the 16 answers and judgments" in done.output
+    assert "lacks 16 of the 32 answers, decisions and judgments" in done.output
 
 
 @pytest.mark.parametrize("content", ["{oops", '{"a": 1}', "[1]"])
@@ -475,6 +489,7 @@ def _on_avx2(report: EvalRunResponse, *changed: str) -> EvalRunResponse:
             r,
             generation_key=f"{r.query_id}/0/avx2",
             judgment_key=f"judged {r.query_id}/0/avx2",
+            decision_keys=[f"route {r.query_id}/0", f"noul {r.query_id}/0/avx2"],
             faithfulness=0.1,
         )
         if r.query_id in changed
@@ -498,6 +513,7 @@ def test_a_kernel_class_is_added_without_measuring_again(files):
     assert requests["avx2"]["b"] == {
         "generation": ["b/0/avx2"],
         "judgments": ["judged b/0/avx2"],
+        "decisions": [["route b/0", "noul b/0/avx2"]],
         "scores": {"faithfulness": [0.1], "answer_correctness": [0.9]},
     }
     assert "Kernel Class avx2 added" in done.output
@@ -509,6 +525,24 @@ def test_a_kernel_class_is_added_without_measuring_again(files):
     del after["sampled"]["requests"]["avx2"]
     after["sampled"]["recording"] = before["sampled"]["recording"]
     assert after == before
+
+
+def test_an_added_class_keeps_its_own_decisions_behind_the_same_prompt(files):
+    """Its reranker offered Noul other candidates, and Noul kept the same Chunks."""
+    files.measure(*GOOD)
+    asked = _on_avx2(GOOD[0])
+    b = msgspec.structs.replace(asked.results[1], decision_keys=["route b/0", "noul b/0/avx2"])
+    asked = msgspec.structs.replace(asked, results=[asked.results[0], b, *asked.results[2:]])
+
+    assert files.measure(asked, add=True).exit_code == 0
+
+    measured = load_baseline(files.baseline).sampled
+    assert measured is not None
+    assert measured.requests["avx2"]["b"] == QueryRequests(
+        generation=["b/0", "b/1"],
+        judgments=["judged b/0", "judged b/1"],
+        decisions=[["route b/0", "noul b/0/avx2"], ["route b/1", "noul b/1"]],
+    )
 
 
 @pytest.mark.parametrize(
@@ -541,7 +575,7 @@ def test_an_added_class_needs_the_measured_recording_with_entries_added(files):
     done = files.measure(_on_avx2(GOOD[0]), add=True)
 
     assert done.exit_code == 1
-    assert "does not start with the one the baseline was measured from" in done.output
+    assert "does not start with the baseline's (recording.jsonl)" in done.output
     assert files.baseline.read_text() == before
 
 
@@ -551,7 +585,7 @@ def test_an_added_class_needs_its_own_answers_recorded(files):
     done = files.measure(_on_avx2(GOOD[0], "b"), add=True, record=False)
 
     assert done.exit_code == 1
-    assert "lacks 2 of the 8 answers and judgments" in done.output
+    assert "lacks 3 of the 16 answers, decisions and judgments" in done.output
 
 
 def test_a_third_class_continues_the_second_ones_recording(files):
@@ -650,7 +684,7 @@ async def test_a_recording_with_other_answers_to_the_same_requests_is_refused(tm
     wrong = CliRunner().invoke(cli.main, [*args, str(old)])
 
     assert wrong.exit_code == 1
-    assert "lacks 6 of the 12 answers and judgments" in wrong.output
+    assert "lacks 6 of the 24 answers, decisions and judgments" in wrong.output
     assert baseline.read_text() == before
     assert CliRunner().invoke(cli.main, [*args, str(fresh)]).exit_code == 0
 
@@ -677,13 +711,14 @@ def test_a_version_3_baseline_without_its_evidence_is_refused(files, field):
         load_baseline(files.baseline)
 
 
-def test_a_baseline_that_lost_a_sample_of_a_request_is_refused(files):
+@pytest.mark.parametrize("field", ["generation", "decisions"])
+def test_a_baseline_that_lost_a_sample_of_a_request_is_refused(files, field):
     files.measure(*GOOD)
     data = json.loads(files.baseline.read_text())
-    del data["sampled"]["requests"]["arm"]["b"]["generation"][0]
+    del data["sampled"]["requests"]["arm"]["b"][field][0]
     files.baseline.write_text(json.dumps(data))
 
-    with pytest.raises(BaselineError, match="b on arm needs one generation entry per judgment"):
+    with pytest.raises(BaselineError, match="b on arm needs one generation and one decisions"):
         load_baseline(files.baseline)
 
 

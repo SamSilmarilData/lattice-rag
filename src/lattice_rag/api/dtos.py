@@ -298,6 +298,9 @@ class EvalQueryResult(msgspec.Struct, rename="camel"):
     # The key of the judge's request, which holds the context, the answer and the reference
     # answer. None when the query was not judged or the run had no recording
     judgment_key: str | None = None
+    # The keys of the Route and Noul decisions its prompt was built from, in the order they were
+    # needed. Empty when it needed none (pure small talk) or the run had no recording
+    decision_keys: list[str] = []
     # A hash of the prompt behind the answer without the model it went to, so arms of two models
     # can show that they asked the same. None whenever ``replayed`` is
     prompt_key: str | None = None

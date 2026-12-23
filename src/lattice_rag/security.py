@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import structlog
@@ -16,6 +17,53 @@ REDACT_PATTERN = re.compile(
     r"|token=[a-zA-Z0-9_.-]+|://[^:/@\s]*:[^@\s]+@"
     r"|(?<=api\.cloudflare\.com/client/v4)/accounts/[^/\s]+)"
 )
+
+# What a real secret looks like, by kind. REDACT_PATTERN errs towards masking, which costs a log
+# line some text; it would find "sk-" in "risk-free". These refuse a file, so they need the
+# length of a real key. TypeSafe keys and older Cloudflare tokens have no shape of their own:
+# only a name in front of them, or the machine's own configuration, gives them away.
+SECRET_SHAPES = {
+    "an sk- API key": re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"),
+    "a Groq API key": re.compile(r"gsk_[A-Za-z0-9]{20,}"),
+    "a Google API key": re.compile(
+        r"AIza[A-Za-z0-9_-]{30,}|(?<![A-Za-z0-9])AQ\.[A-Za-z0-9_-]{20,}"
+    ),
+    "a Cloudflare token": re.compile(r"(?<![A-Za-z0-9])cf(?:ut|at|k)_[A-Za-z0-9_-]{20,}"),
+    "a GitHub token": re.compile(r"(?:gh[pousr]|github_pat)_[A-Za-z0-9_.-]{20,}"),
+    "a Hugging Face token": re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}"),
+    "an AWS access key": re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"),
+    "a JSON Web Token": re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\."),
+    "a private key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    "a bearer token": re.compile(r"(?i)\bbearer\s+[A-Za-z0-9_.~+/-]{16,}"),
+    "a password for basic authentication": re.compile(
+        r"(?i)authorization[\"']?\s*[:=]\s*[\"']?basic\s+[A-Za-z0-9+/]{8,}"
+    ),
+    "a password in a URL": re.compile(r"://[^:/@\s]*:[^@/\s]+@"),
+    # Any prefix (GROQ_API_KEY, x-api-key), then a long value with a digit or of letters alone:
+    # code such as ``api_key=config.typesafe_api_key`` is neither
+    "a value named as a secret": re.compile(
+        r"(?i)(?:api[_-]?key|token|secret|password|account[_-]?id)[\"'`*]*\s*[:=]\s*[\"'`*]*"
+        r"(?=[A-Za-z0-9_.~+/-]*\d|[A-Za-z]{20,}(?![\w(]|\.\w))"
+        r"(?P<value>[A-Za-z0-9_.~+/-]{15,}[A-Za-z0-9_~+/-])"
+    ),
+}
+
+
+def secrets_in(text: str, *, known: Iterable[str], public: str = "") -> list[str]:
+    """The kinds of secret ``text`` seems to hold, without the secrets themselves.
+
+    Args:
+        known: Secret values, found wherever they appear.
+        public: Text that is already public: something shaped like a secret that it also
+            holds is an example, not a leak, whatever name it is given.
+    """
+    found = ["one of this machine's own credentials"] if any(k in text for k in known) else []
+    for kind, shape in SECRET_SHAPES.items():
+        part = "value" if "value" in shape.groupindex else 0
+        if any(m[part] not in public for m in shape.finditer(text)):
+            found.append(kind)
+    return found
+
 
 _ENV_KEY_PATTERN = re.compile(
     r"(TYPESAFE_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|CLOUDFLARE_API_TOKEN"

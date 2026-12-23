@@ -154,6 +154,9 @@ export interface EvalQueryResult {
   // Eval Recording key of the judge's request (context, answer and reference answer); null when
   // the query was not judged or the run had no recording
   judgmentKey?: string | null;
+  // Eval Recording keys of the Route and Noul decisions behind its prompt; empty when it needed
+  // none or the run had no recording
+  decisionKeys?: string[];
   // Hash of the prompt behind the answer, without the model it went to; null whenever replayed is
   promptKey?: string | null;
   // Whether the judge's Noul contradiction veto set faithfulness to zero

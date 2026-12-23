@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from lattice_rag.vocabulary import RecordKind
@@ -160,6 +161,29 @@ async def test_a_result_names_the_judgment_behind_its_scores(path, tmp_path):
     assert other.results[0].generation_key == fresh.results[0].generation_key
     assert other.results[0].judgment_key != fresh.results[0].judgment_key
     assert fresh.gold_set_sha256 == other.gold_set_sha256 is not None
+
+
+async def test_a_result_names_the_decisions_behind_its_prompt(path, tmp_path):
+    """The Route, then the Noul decisions; pure small talk needs neither."""
+    files = write_files(tmp_path, 1, greeting=True)
+    [fresh] = await Run(path, "first").evaluate_samples(files, 1)
+    [replayed] = await Run(path, "second").evaluate_samples(files, 1)
+
+    kinds = {e["key"]: e["kind"] for e in _entries(path)}
+    asked, greeting = fresh.results
+    assert [kinds[key] for key in asked.decision_keys] == ["route", "noul"]
+    assert greeting.decision_keys == []
+    assert [r.decision_keys for r in replayed.results] == [asked.decision_keys, []]
+
+
+async def test_a_retried_query_names_each_decision_once(path, tmp_path):
+    run = Run(path, "first", httpx.Response(500))
+
+    [report] = await run.evaluate_samples(write_files(tmp_path, 1), 1)
+
+    [result] = report.results
+    assert len(run.groq.bodies) == 2
+    assert len(result.decision_keys) == len(set(result.decision_keys)) == 2
 
 
 async def test_a_query_without_a_judgment_names_none(path, tmp_path):

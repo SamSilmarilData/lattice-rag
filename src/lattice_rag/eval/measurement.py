@@ -116,7 +116,7 @@ def measure_baseline(
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("measurement", None)
     data |= {
-        "version": BASELINE_VERSION,
+        "version": next_version(baseline),
         "updated_at": measured_at,
         "total_queries": len(queries),
         "pinned_model": baseline.pinned_model or model,
@@ -166,14 +166,31 @@ def add_kernel_class(
     recording = _recording_behind(recording_path, [report])
     requests = _added_requests(report, next(iter(sampled.requests.values())))
     if not _continues(recording_path, sampled.recording.sha256):
+        how = "" if sampled.recording.published is None else " (`lattice-rag fetch-recording`)"
         raise BaselineError(
-            f"The Eval Recording {recording_path} does not start with the one the baseline was "
-            f"measured from ({sampled.recording.file}). Make the run on a copy of that file."
+            f"The Eval Recording {recording_path} does not start with the baseline's "
+            f"({sampled.recording.file}). Make the run on a copy of that file{how}."
         )
     data = json.loads(path.read_text(encoding="utf-8"))
+    data["version"] = next_version(baseline)
     data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
     data["sampled"]["recording"] = msgspec.to_builtins(recording)
     return _write(path, data), kernel
+
+
+def next_version(baseline: Baseline) -> str:
+    """The version of the baseline that is about to replace ``baseline``.
+
+    A published recording's tag names its baseline's version, so what follows a published
+    baseline gets the next minor version. One that was never published is simply replaced.
+    """
+    sampled = baseline.sampled
+    if sampled is None:
+        return BASELINE_VERSION
+    if sampled.recording.published is None:
+        return baseline.version
+    major, minor = baseline.version.split("-")[0].split(".")[:2]
+    return f"{major}.{int(minor) + 1}.0"
 
 
 def _write(path: Path, data: dict[str, object]) -> Baseline:
@@ -275,10 +292,13 @@ def _requests(reports: Sequence[EvalRunResponse]) -> dict[str, QueryRequests]:
     sent: dict[str, QueryRequests] = {}
     for report in reports:
         for r in report.results:
-            query = sent.setdefault(r.query_id or "", QueryRequests(generation=[], judgments=[]))
+            query = sent.setdefault(
+                r.query_id or "", QueryRequests(generation=[], judgments=[], decisions=[])
+            )
             if r.judgment_key is not None:
                 query.generation.append(r.generation_key)
                 query.judgments.append(r.judgment_key)
+                query.decisions.append(r.decision_keys)
     return sent
 
 
@@ -286,13 +306,16 @@ def _added_requests(
     report: EvalRunResponse, measured: Mapping[str, QueryRequests]
 ) -> dict[str, QueryRequests]:
     """What an added class sent in Sample 0. Where it sent what the measured class did, the same
-    Samples stand behind it; elsewhere its own scores do."""
+    Samples stand behind it; elsewhere its own scores do. Its Sample 0 decisions are always its
+    own: Noul can keep the same Chunks of other candidates."""
     added = _requests([report])
     for r in report.results:
         q = r.query_id or ""
         own, first = added[q], measured.get(q)
         if first and (own.generation, own.judgments) == (first.generation[:1], first.judgments[:1]):
-            added[q] = first
+            added[q] = msgspec.structs.replace(
+                first, decisions=[*own.decisions, *first.decisions[1:]]
+            )
         else:
             scores = {m: [s] for m, s in judged_scores(r).items()}
             added[q] = msgspec.structs.replace(own, scores=scores)
@@ -321,14 +344,21 @@ def _recording_behind(path: Path, reports: Sequence[EvalRunResponse]) -> Recordi
         unnamed = [
             r.query_id or ""
             for r in report.results
-            if r.judgment_key is None or (r.model is not None and r.generation_key is None)
+            if r.judgment_key is None
+            # A model answers only once Jev has chosen the Route
+            or (r.model is not None and (r.generation_key is None or not r.decision_keys))
         ]
         if unnamed:
             raise BaselineError(
                 f"Sample {report.sample} names no recorded request for {', '.join(unnamed)}: it "
                 "was made without an Eval Recording, or before reports named them."
             )
-        keys += [k for r in report.results for k in (r.generation_key, r.judgment_key) if k]
+        keys += [
+            k
+            for r in report.results
+            for k in (r.generation_key, r.judgment_key, *r.decision_keys)
+            if k
+        ]
     try:
         recording = EvalRecording(path, may_call=frozenset())
     except ValueError as e:
@@ -336,7 +366,7 @@ def _recording_behind(path: Path, reports: Sequence[EvalRunResponse]) -> Recordi
     missing = sum(recording.lookup(key) is None for key in keys)
     if missing:
         raise BaselineError(
-            f"The Eval Recording {path} lacks {missing} of the {len(keys)} answers and "
-            "judgments this baseline needs: name the run's own file with --recording."
+            f"The Eval Recording {path} lacks {missing} of the {len(keys)} answers, "
+            "decisions and judgments this baseline needs: name the run's own file with --recording."
         )
     return RecordingRef(file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())

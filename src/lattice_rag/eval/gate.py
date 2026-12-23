@@ -19,7 +19,8 @@ every threshold the gate applies, so the gate's rules are visible in one place:
   "known_good": [str, ...],                          # Gold Set ids that cleared the floor in
                                                      # both Samples
   "sampled": {                                       # see SampledMeasurement
-     "recording": {"file": str, "sha256": str},
+     "recording": {"file": str, "sha256": str,
+                   "published": {"tag": str, "asset": str, "sha256": str}},  # once published
      "gold_set_version": str, "gold_set_sha256": str,
      "queries": {id: {metric: [float, float]}},      # one score per Sample
      "requests": {kernel_class: {id: {...}}},        # see QueryRequests
@@ -122,11 +123,21 @@ class Measurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     route_accuracy: float | None = None  # mean of route_accuracy_runs
 
 
-class RecordingRef(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """The Eval Recording a baseline was measured from."""
+class PublishedAsset(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """The GitHub release asset that holds a baseline's recording, compressed."""
+
+    tag: str
+    asset: str
+    sha256: str  # of the compressed file
+
+
+class RecordingRef(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
+    """The Eval Recording a baseline was measured from; once published, the trimmed copy that a
+    fetch gives back."""
 
     file: str  # its name, without the folder it was in
     sha256: str
+    published: PublishedAsset | None = None
 
 
 class QueryRequests(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
@@ -139,6 +150,9 @@ class QueryRequests(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omi
     # The judge's request of each Sample, as many as ``generation``. It holds the context, the
     # answer, the reference answer and the questions
     judgments: list[str]
+    # The Route and Noul decisions behind each Sample's prompt, as many lists as ``judgments``;
+    # an empty one where none was needed (pure small talk)
+    decisions: list[list[str]]
     # Metric -> this class's own score in each Sample. Only for a class added later, and only
     # where it sent something else than the measured class; ``None``: the measured scores hold
     scores: dict[str, list[float]] | None = None
@@ -225,10 +239,10 @@ def load_baseline(path: str | Path) -> Baseline:
             raise BaselineError(f"Invalid baseline {file}: version 3 needs {', '.join(missing)}")
     for kernel, sent in (baseline.sampled.requests if baseline.sampled else {}).items():
         for q, r in sent.items():
-            if not r.judgments or len(r.generation) != len(r.judgments):
+            if not r.judgments or {len(r.generation), len(r.decisions)} != {len(r.judgments)}:
                 raise BaselineError(
-                    f"Invalid baseline {file}: {q} on {kernel} needs one generation entry per "
-                    "judgment"
+                    f"Invalid baseline {file}: {q} on {kernel} needs one generation and one "
+                    "decisions entry per judgment"
                 )
     baseline.pinned_label()  # refuses a malformed one before a run pays for anything
     return baseline

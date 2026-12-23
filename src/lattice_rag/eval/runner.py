@@ -377,6 +377,7 @@ class EvalRunner:
                     saved_usage=watch.saved,
                     generation_key=watch.generation_key,
                     judgment_key=watch.judgment_key,
+                    decision_keys=watch.decision_keys,
                     prompt_key=watch.prompt_key,
                 )
 
