@@ -92,3 +92,4 @@ def fetch_recording(baseline: Path, output: Path | None) -> None:
         raise click.ClickException(str(e)) from e
     click.echo(f"{path}: {'fetched and verified' if downloaded else 'already here, verified'}")
     click.echo(f"Replay it: lattice-rag eval --samples 2 --replay only --recording {path}")
+    click.echo("(without --samples 2 on a Kernel Class added later: that has one Sample)")

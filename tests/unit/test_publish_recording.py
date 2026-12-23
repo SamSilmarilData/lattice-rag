@@ -9,6 +9,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
+import stat
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,7 @@ from lattice_rag.eval import publishing
 from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.gate import load_baseline
 from lattice_rag.eval.gold_set import gold_set_sha256, load_gold_set
-from lattice_rag.security import secrets_in
+from lattice_rag.security import SECRET_SHAPES, secrets_in
 from tests.unit.github_fake import TOKEN, FakeGitHub
 from tests.unit.test_answer_replay import CHUNKS, Run, _calls, _outcome, write_files
 
@@ -36,13 +38,13 @@ TAG = "eval-baseline-3.0.0"
 class Workspace:
     """A checkout with a version 3 baseline measured from a recording, and a fake GitHub."""
 
-    def __init__(self, folder: Path) -> None:
-        self.folder = folder
+    def __init__(self, folder: Path, patch: pytest.MonkeyPatch) -> None:
         self.github = FakeGitHub()
         self.recording = folder / "working.jsonl"
         self.dataset, self.baseline = write_files(folder, greeting=True)
         self.report = folder / "run.json"
         self.reports: list[Any] = []
+        self.patch = patch
 
     async def record(self) -> None:
         # A working recording also holds what the baseline does not need: requests of older
@@ -80,9 +82,10 @@ class Workspace:
 async def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(runner_module, "detect_kernel_class", lambda: "arm")
-    work = Workspace(tmp_path)
+    work = Workspace(tmp_path, monkeypatch)
     monkeypatch.setattr(publishing, "http_client", work.github.client)
     monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     await work.record()
     measured = work.measure(work.reports, work.recording)
     assert measured.exit_code == 0, measured.output
@@ -216,39 +219,123 @@ async def test_a_version_2_baseline_has_nothing_to_publish_or_fetch(work, tmp_pa
 ANSWER = "older on q1"
 
 
-@pytest.mark.parametrize(
-    ("secret", "kind"),
-    [
-        ("gsk_" + "Ab1" * 12, "a Groq API key"),
-        # In the file this one follows the letter n of an escaped line break
-        ("\\nsk-" + "Ab1" * 12, "an sk- API key"),
-        ("AIza" + "Ab1" * 12, "a Google API key"),
-        ("ghp_" + "Ab1" * 12, "a GitHub token"),
-        ("Authorization: Bearer " + "Ab1" * 12, "a bearer token"),
-        ("redis://default:hunter22@cache.internal", "a password in a URL"),
-    ],
-)
+RANDOM = "Ab1" * 12
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzYW0ifQ.c2ln"
+NAMED = "a value named as a secret"
+# What a recording could hold, and what the refusal calls it
+SECRETS = [
+    # In the file this one follows the letter n of an escaped line break
+    ("\\nsk-" + RANDOM, "an sk- API key"),
+    ("gsk_" + RANDOM, "a Groq API key"),
+    ("AIza" + RANDOM, "a Google API key"),
+    ("AQ." + RANDOM, "a Google API key"),
+    ("cfut_" + RANDOM, "a Cloudflare token"),
+    ("cfat_" + RANDOM, "a Cloudflare token"),
+    ("cfk_" + RANDOM, "a Cloudflare token"),
+    ("ghp_" + RANDOM, "a GitHub token"),
+    ("github_pat_" + RANDOM, "a GitHub token"),
+    ("hf_" + RANDOM, "a Hugging Face token"),
+    ("AKIA" + "ABCD2345" * 2, "an AWS access key"),
+    (JWT, "a JSON Web Token"),
+    ("-----BEGIN RSA PRIVATE" + " KEY-----", "a private key"),
+    ("Bearer " + RANDOM, "a bearer token"),
+    ("Authorization: Basic c2FtOmh1bnRlcjI=", "a password for basic authentication"),
+    ("redis://default:hunter22@cache.internal", "a password in a URL"),
+    ("GROQ_API_KEY=" + RANDOM, NAMED),
+    ("TYPESAFE_API_KEY=" + "abcdef" * 6, NAMED),
+    ("x-api-key: " + RANDOM, NAMED),
+    ('{\\"api_key\\": \\"' + RANDOM + '\\"}', NAMED),
+    ("?token=" + RANDOM, NAMED),
+    ("CLOUDFLARE_ACCOUNT_ID=" + "0a1b2c3d" * 4, NAMED),
+]
+
+
+def test_every_shape_of_secret_is_tried_below():
+    assert {kind for _, kind in SECRETS} == set(SECRET_SHAPES)
+
+
+@pytest.mark.parametrize(("secret", "kind"), SECRETS)
 async def test_a_recording_that_holds_a_secret_is_not_published(work, secret, kind):
     _tamper(work, ANSWER, secret)
 
     done = work.publish()
 
     _refused(work, done, f"generation of q1, response: {kind}")
-    assert secret.removeprefix("\\n") not in done.output
+    assert RANDOM not in done.output and "hunter22" not in done.output
     assert work.github.requests == []
 
 
-@pytest.mark.parametrize("name", ["TYPESAFE_API_KEY", "CLOUDFLARE_ACCOUNT_ID", "GH_TOKEN"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This is risk-free-and-task-based-work-for-everyone.",
+        "Basic responsibilities: password: required, api_key=config.typesafe_api_key.get_value()",
+        "Authorization: Basic is not used; token: Optional[str]",
+    ],
+)
+async def test_ordinary_text_about_secrets_is_published(work, text):
+    _tamper(work, ANSWER, text)
+
+    done = work.publish()
+
+    assert done.exit_code == 0, done.output
+
+
+async def test_a_name_and_its_value_are_read_together(work):
+    """A key whose shape is unknown, in a structure and not in one text."""
+    _tamper(work, '"response":{"answer":', f'"response":{{"x-api-key":"{RANDOM}","answer":')
+
+    _refused(work, work.publish(), f"generation of q1, response: {NAMED}")
+
+
+async def test_a_secret_in_the_query_id_is_not_shown(work):
+    secret = "gsk_" + RANDOM
+    _tamper(work, '"query_id":"q1"', f'"query_id":"{secret}"')
+
+    done = work.publish()
+
+    _refused(work, done, "of an unknown query, query_id: a Groq API key")
+    assert secret not in done.output
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TYPESAFE_API_KEY", "plain-looking"),
+        ("GROQ_API_KEY", "plain-looking"),
+        ("GEMINI_API_KEY", "plain-looking"),
+        ("CLOUDFLARE_API_TOKEN", "plain-looking"),
+        ("CLOUDFLARE_ACCOUNT_ID", "plain-looking"),
+        ("ADMIN_API_KEY", "plain-looking"),
+        ("REDIS_URL", "redis://default:plain-looking@cache.internal:6379"),
+        # GH_TOKEN is the one used to publish
+        ("GITHUB_TOKEN", "plain-looking"),
+    ],
+)
 async def test_this_machines_own_credentials_are_found_whatever_they_look_like(
-    work, monkeypatch, name
+    work, monkeypatch, name, value
 ):
-    monkeypatch.setenv(name, "plain-looking")
+    monkeypatch.setenv(name, value)
     _tamper(work, ANSWER, "so plain-looking a word")
 
     done = work.publish()
 
     _refused(work, done, "generation of q1, response: one of this machine's own credentials")
     assert "plain-looking" not in done.output
+
+
+async def test_the_token_it_publishes_with_is_searched_for(work):
+    _tamper(work, ANSWER, f"so {TOKEN} a word")
+
+    _refused(work, work.publish(), "one of this machine's own credentials")
+
+
+@pytest.mark.parametrize("written", ["plain/looking", "plain%2Flooking"])
+async def test_a_redis_password_is_found_quoted_or_not(work, monkeypatch, written):
+    monkeypatch.setenv("REDIS_URL", "redis://:plain%2Flooking@cache.internal")
+    _tamper(work, ANSWER, f"so {written} a word")
+
+    _refused(work, work.publish(), "one of this machine's own credentials")
 
 
 async def test_a_placeholder_credential_is_not_searched_for(work, monkeypatch):
@@ -260,7 +347,7 @@ async def test_a_placeholder_credential_is_not_searched_for(work, monkeypatch):
 
 async def test_a_secret_used_as_a_name_is_found_and_not_shown(work):
     secret = "gsk_" + "Ab1" * 12
-    _tamper(work, '"response":{"answer":"older on q1', f'"response":{{"{secret}":"","answer":"')
+    _tamper(work, '"response":{"answer":"older on q1', f'"response":{{"{secret}":1,"answer":"')
 
     done = work.publish()
 
@@ -363,7 +450,6 @@ async def test_measuring_again_after_publishing_makes_a_version_of_its_own(work)
     [
         ("POST", "uploads.github.com", "GitHub answered 502"),
         ("PATCH", "api.github.com", "GitHub answered 502"),
-        ("POST", "api.github.com", "GitHub answered 502"),
     ],
 )
 async def test_a_failed_publish_leaves_no_release_behind(work, method, host, why):
@@ -441,6 +527,118 @@ async def test_the_github_clis_token_is_the_fallback(work, tmp_path, monkeypatch
         assert "set GH_TOKEN or run `gh auth login`" in done.output
 
 
+def _after_publishing(work: Workspace, action: Any) -> None:
+    """Do ``action`` just after the release went public, before the command goes on."""
+    answer = work.github.__call__
+
+    def then(request: httpx.Request) -> httpx.Response:
+        response = answer(request)
+        if request.method == "PATCH":
+            action()
+        return response
+
+    def client() -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(then), follow_redirects=True)
+
+    work.patch.setattr(publishing, "http_client", client)
+
+
+def _reference_to_paste(output: str) -> Any:
+    return json.loads(output[output.index("{") : output.rindex("}") + 1])
+
+
+async def test_a_baseline_changed_during_the_upload_is_kept(work):
+    changed = work.baseline.read_text().replace('"3.0.0"', '"3.0.1"', 1)
+    _after_publishing(work, lambda: work.baseline.write_text(changed))
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert f"{TAG} is public" in done.output
+    assert work.baseline.read_text() == changed
+    [asset] = work.github.published()[0]["assets"]
+    assert _reference_to_paste(done.output)["published"]["asset"] == asset["name"]
+
+
+async def test_a_baseline_that_cannot_be_written_stays_whole(work):
+    before = work.baseline.read_text()
+
+    def full(*_: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    _after_publishing(work, lambda: work.patch.setattr(os, "replace", full))
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert f"{TAG} is public" in done.output
+    assert "No space left on device" in done.output
+    assert work.baseline.read_text() == before
+    # Pasting what it printed completes the publish
+    data = json.loads(before)
+    data["sampled"]["recording"] = _reference_to_paste(done.output)
+    work.baseline.write_text(json.dumps(data))
+    assert work.fetch().exit_code == 0
+
+
+async def test_publishing_keeps_the_baselines_file_mode(work):
+    work.baseline.chmod(0o644)
+
+    assert work.publish().exit_code == 0
+
+    assert stat.S_IMODE(work.baseline.stat().st_mode) == 0o644
+
+
+def _timeout() -> httpx.Response:
+    raise httpx.ReadTimeout("timed out")
+
+
+def _interrupt() -> httpx.Response:
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (_timeout, "timed out"),
+        (_interrupt, "KeyboardInterrupt"),
+        (lambda: httpx.Response(502, text="Bad gateway"), "GitHub answered 502"),
+        (lambda: httpx.Response(201, text="<html>"), "no JSON"),
+    ],
+)
+async def test_a_draft_whose_creation_got_no_answer_is_mentioned(work, answer, why):
+    """GitHub may have made it. It has no id here, and another publisher's draft can have the
+    same tag, so it is not deleted."""
+
+    def lose_answer(request: httpx.Request) -> httpx.Response | None:
+        if (request.method, request.url.host) != ("POST", "api.github.com"):
+            return None
+        body = json.loads(request.content)
+        work.github.releases[1] = {"id": 1, "assets": [], **body}
+        return answer()  # type: ignore[no-any-return]
+
+    work.github.intercept = lose_answer
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert why in done.output
+    assert f"a draft of {TAG} may exist" in " ".join(done.output.split())
+    assert list(work.github.releases) == [1]
+
+
+async def test_an_upload_answered_without_json_is_cleaned_up(work):
+    work.github.intercept = lambda r: (
+        httpx.Response(201, text="<html>") if r.url.host == "uploads.github.com" else None
+    )
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert "no JSON" in done.output
+    assert work.github.releases == {}
+
+
 # --- Fetching -------------------------------------------------------------------------------
 
 
@@ -467,6 +665,49 @@ async def test_a_file_that_is_not_the_recording_is_never_replaced(work, tmp_path
     assert done.exit_code == 1
     assert "is not the baseline's recording" in done.output
     assert target.read_text() == "my own work\n"
+
+
+async def test_a_file_that_appears_during_the_download_is_kept(work, tmp_path):
+    work.publish()
+    target = tmp_path / work.ref.file
+
+    def appear(request: httpx.Request) -> None:
+        if request.url.host == "cdn.example":
+            target.write_text("my own work\n")
+
+    work.github.intercept = appear
+
+    done = work.fetch()
+
+    assert done.exit_code == 1
+    assert "File exists" in done.output
+    assert target.read_text() == "my own work\n"
+
+
+async def test_a_folder_with_the_recordings_name_is_no_recording(work, tmp_path):
+    work.publish()
+    (tmp_path / work.ref.file).mkdir()
+
+    done = work.fetch()
+
+    assert done.exit_code == 1
+    assert "is not the baseline's recording" in done.output
+
+
+async def test_a_damaged_archive_the_baseline_names_is_an_error(work):
+    work.publish()
+    [key] = work.github.files
+    content = work.github.files[key]
+    damaged = content[:10] + b"\xff" * 20 + content[30:]
+    work.github.files[key] = damaged
+    text = work.baseline.read_text()
+    digest = hashlib.sha256(damaged).hexdigest()
+    work.baseline.write_text(text.replace(work.ref.published.sha256, digest))
+
+    done = work.fetch()
+
+    assert done.exit_code == 1
+    assert "is not a compressed recording" in done.output
 
 
 def _missing(work: Workspace) -> None:

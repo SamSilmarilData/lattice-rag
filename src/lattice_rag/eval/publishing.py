@@ -16,8 +16,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+import zlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +51,10 @@ _PAGE = 100
 
 class PublishError(ValueError):
     """The recording may not be published, or GitHub refused it."""
+
+
+class _UnclearError(PublishError):
+    """GitHub gave no usable answer, so it may or may not have done what was asked."""
 
 
 class FetchError(ValueError):
@@ -149,20 +155,20 @@ def publish_recording(
 
     Raises:
         PublishError: See :func:`prepare_recording`; or the baseline's tag is taken, or GitHub
-            failed. The baseline file is left as it was, and so is any other release.
+            failed. The baseline file is left as it was, and so is any other release. When the
+            release did become public, the message says so and holds the reference to add.
         BaselineError: The baseline cannot be read.
     """
     baseline = load_baseline(baseline_path)
+    before = baseline_path.read_bytes()
     prepared = prepare_recording(
-        baseline, recording_path, gold_set, [*credentials, token.get_secret_value()]
+        baseline, recording_path, gold_set, [*credentials, token.get_secret_value(), *_env_tokens()]
     )
     if not os.access(baseline_path, os.W_OK):
         raise PublishError(f"{baseline_path} cannot be written.")
     with http_client() as client:
         _Releases(client, token).publish(prepared, _notes(baseline, prepared))
-    data = json.loads(baseline_path.read_text(encoding="utf-8"))
-    data["sampled"]["recording"] = msgspec.to_builtins(prepared.reference)
-    baseline_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _store(baseline_path, before, prepared)
     return prepared
 
 
@@ -188,7 +194,7 @@ def fetch_recording(baseline_path: Path, target: Path | None = None) -> tuple[Pa
         raise FetchError(f"The recording reference in {baseline_path} is malformed.")
     target = target or Path(ref.file)
     if target.exists():
-        if _sha256(target.read_bytes()) != ref.sha256:
+        if not target.is_file() or _sha256(target.read_bytes()) != ref.sha256:
             raise FetchError(
                 f"{target} exists and is not the baseline's recording, or has changed since. Move "
                 "it away or name another file with --output."
@@ -203,13 +209,40 @@ def fetch_recording(baseline_path: Path, target: Path | None = None) -> tuple[Pa
     return target, True
 
 
+def _store(baseline_path: Path, before: bytes, prepared: PreparedRecording) -> None:
+    """Name the published recording in the baseline, which held ``before`` when it was prepared.
+
+    Raises:
+        PublishError: The baseline has changed since, or cannot be written. It is left as it is.
+    """
+    reference = msgspec.to_builtins(prepared.reference)
+    try:
+        if baseline_path.read_bytes() != before:
+            raise OSError("it was changed during the upload")
+        data = json.loads(before)
+        data["sampled"]["recording"] = reference
+        text = json.dumps(data, indent=2) + "\n"
+        # The file itself, not a link to it
+        _write_whole(baseline_path.resolve(), text.encode(), replace=True)
+    except OSError as e:
+        raise PublishError(
+            f"{prepared.published.tag} is public, but {baseline_path} does not name it: "
+            f"{e.strerror or e}. If the baseline is still the one this recording belongs to, "
+            f'set its "sampled.recording" to:\n{json.dumps(reference, indent=2)}'
+        ) from e
+
+
+def _env_tokens() -> list[str]:
+    return [token for name in ("GH_TOKEN", "GITHUB_TOKEN") if (token := os.environ.get(name))]
+
+
 def github_token() -> SecretStr:
     """The token to publish with: ``GH_TOKEN``, ``GITHUB_TOKEN``, or the GitHub CLI's own.
 
     Raises:
         PublishError: There is none.
     """
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    token = next(iter(_env_tokens()), "")
     if not token:
         try:
             said = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
@@ -228,16 +261,23 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _write_whole(target: Path, data: bytes) -> None:
-    """Write ``target`` so that it never exists half written."""
+def _write_whole(target: Path, data: bytes, *, replace: bool = False) -> None:
+    """Write ``target`` so that it never exists half written.
+
+    Raises:
+        OSError: It cannot be written, or exists and is not to be replaced.
+    """
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as part:
         try:
             part.write(data)
             part.close()
-            os.replace(part.name, target)
-        except BaseException:
+            if replace:
+                shutil.copymode(target, part.name)
+                os.replace(part.name, target)
+            else:
+                os.link(part.name, target)  # refuses a file that is there, unlike a rename
+        finally:
             Path(part.name).unlink(missing_ok=True)
-            raise
 
 
 def _sampled(baseline: Baseline, error: type[ValueError]) -> SampledMeasurement:
@@ -266,15 +306,20 @@ def _refuse_secrets(
     """Refuse entries that hold one of ``credentials`` or something shaped like a secret.
 
     The Gold Set is public and part of every prompt, so a secret-shaped example quoted from it
-    is no leak; one of ``credentials`` always is.
+    is no leak; one of ``credentials`` always is. Credentials under eight characters are not
+    looked for: they are placeholders, and ordinary text holds them.
+
+    The message quotes nothing from the recording but the ids of Gold Set queries.
     """
-    known = [c for c in credentials if c]
+    known = [c for c in credentials if len(c) >= 8]
+    ids = {q.id for q in gold_set.queries}
     public = "\n".join(text for _, text in _texts(msgspec.to_builtins(gold_set)))
     found: list[str] = []
     for entry in entries:
+        query = entry.query_id if entry.query_id in ids else "an unknown query"
         for where, text in _texts(msgspec.to_builtins(entry)):
             kinds = secrets_in(text, known=known, public=public)
-            found += [f"{entry.kind} of {entry.query_id}, {where}: {kind}" for kind in kinds]
+            found += [f"{entry.kind} of {query}, {where}: {kind}" for kind in kinds]
     if found:
         raise PublishError(
             "Nothing was published: the recording seems to hold secrets.\n  "
@@ -283,13 +328,16 @@ def _refuse_secrets(
 
 
 def _texts(value: Any, field: str = "") -> Iterator[tuple[str, str]]:
-    """Every string in ``value``, names included, with the top-level field it is in. Not the
-    whole path: a name further in can itself be the secret."""
+    """Every string in ``value`` with the top-level field it is in: names too, and each value
+    also behind its name, as a setting is written. Not the whole path: a name further in can
+    itself be the secret."""
     if isinstance(value, str):
         yield field, value
     elif isinstance(value, dict):
         for name, inner in value.items():
             yield field or name, name
+            if isinstance(inner, str):
+                yield field or name, f"{name}: {inner}"
             yield from _texts(inner, field or name)
     elif isinstance(value, list):
         for inner in value:
@@ -317,11 +365,16 @@ def _verified(content: bytes, ref: RecordingRef, published: PublishedAsset) -> b
         )
     try:
         lines = gzip.decompress(content)
-    except (OSError, EOFError) as e:
+    except (OSError, EOFError, zlib.error) as e:
         raise FetchError(f"{published.asset} is not a compressed recording.") from e
     if _sha256(lines) != ref.sha256:
         raise FetchError(f"{published.asset} does not hold the recording the baseline names.")
     return lines
+
+
+def _named(error: BaseException) -> str:
+    """What went wrong; an interruption has no text of its own."""
+    return str(error) or type(error).__name__
 
 
 class _Releases:
@@ -341,17 +394,24 @@ class _Releases:
         self._refuse_taken(tag)
         flags = {"prerelease": True, "make_latest": "false"}
         body = {"tag_name": tag, "name": f"Recording of {tag}", "body": notes}
-        release = self._call("POST", "/releases", json={**body, **flags, "draft": True}).json()
+        try:
+            release = self._json("POST", "/releases", json={**body, **flags, "draft": True})
+        except (_UnclearError, KeyboardInterrupt) as e:
+            # Not looked up by its tag and deleted: that could be another publisher's draft
+            raise PublishError(
+                f"{_named(e)}. Nothing is public, but a draft of {tag} may exist: look for it "
+                f"under https://github.com/{REPOSITORY}/releases and delete it if it is yours."
+            ) from e
         number = release["id"]
         try:
-            uploaded = self._call(
+            uploaded = self._json(
                 "POST",
                 f"/releases/{number}/assets",
                 host="uploads",
                 params={"name": prepared.published.asset},
                 content=prepared.content,
                 headers={"Content-Type": "application/gzip"},
-            ).json()
+            )
             if uploaded.get("digest") not in (None, f"sha256:{prepared.published.sha256}"):
                 raise PublishError("GitHub stored another file than the one sent.")
             self._call("PATCH", f"/releases/{number}", json={**flags, "draft": False})
@@ -365,7 +425,7 @@ class _Releases:
         page = 1
         while not taken:
             listed = {"per_page": _PAGE, "page": page}
-            releases = self._call("GET", "/releases", params=listed).json()
+            releases = self._json("GET", "/releases", params=listed)
             taken = any(r["tag_name"] == tag for r in releases)
             if len(releases) < _PAGE:
                 break
@@ -379,16 +439,23 @@ class _Releases:
     def _clean_up(self, number: int, tag: str, cause: BaseException) -> None:
         """Delete the release this call made, unless it went public after all."""
         try:
-            if self._call("GET", f"/releases/{number}").json()["draft"]:
+            if self._json("GET", f"/releases/{number}")["draft"]:
                 self._call("DELETE", f"/releases/{number}", expected=(204,))
                 return
         except PublishError:
             pass  # Reported below: nobody knows what state it is in
         raise PublishError(
-            f"Publishing {tag} failed halfway ({cause or type(cause).__name__}), and its release "
+            f"Publishing {tag} failed halfway ({_named(cause)}), and its release "
             f"(id {number}) may still be there. Look at it on GitHub and delete it before trying "
             "again."
         ) from cause
+
+    def _json(self, method: str, path: str, **request: Any) -> Any:
+        response = self._call(method, path, **request)
+        try:
+            return response.json()
+        except ValueError as e:
+            raise _UnclearError(f"GitHub's answer to {method} {path} is no JSON") from e
 
     def _call(
         self,
@@ -411,10 +478,9 @@ class _Releases:
             response = self._client.request(method, url, headers=sent, **request)
         except httpx.HTTPError as e:
             detail = sanitize_error_detail(str(e))
-            raise PublishError(f"GitHub could not be reached: {detail}") from e
+            raise _UnclearError(f"GitHub could not be reached: {detail}") from e
         if response.status_code not in expected:
             detail = sanitize_error_detail(response.text[:300])
-            raise PublishError(
-                f"GitHub answered {response.status_code} to {method} {path}: {detail}"
-            )
+            error = _UnclearError if response.status_code >= 500 else PublishError
+            raise error(f"GitHub answered {response.status_code} to {method} {path}: {detail}")
         return response
