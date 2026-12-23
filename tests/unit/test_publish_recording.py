@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -213,6 +214,39 @@ async def test_a_version_2_baseline_has_nothing_to_publish_or_fetch(work, tmp_pa
         assert done.exit_code == 1
         assert "only a version 3 baseline has an Eval Recording" in done.output
     assert work.github.requests == []
+
+
+async def test_a_recording_that_was_added_to_can_still_be_published(work, tmp_path):
+    """The confirming Sample was drawn on the measured file itself instead of on a copy. The
+    message gives the command that gets that file back."""
+    measured = work.recording.read_bytes()
+    more = Run(work.recording, "confirm")
+    await more.evaluate_samples((work.dataset, work.baseline), 4)
+    assert work.recording.read_bytes().startswith(measured)
+    before = work.baseline.read_bytes()
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert work.github.requests == []
+    assert work.baseline.read_bytes() == before
+    [command] = [line for line in done.output.splitlines() if line.strip().startswith("head ")]
+    subprocess.run(command, shell=True, check=True, cwd=tmp_path)
+    [copy] = [Path(w) for w in command.split() if w.endswith(".measured.jsonl")]
+    assert copy.read_bytes() == measured
+    assert f"--recording {copy}" in done.output
+    assert work.publish(copy).exit_code == 0
+
+
+async def test_a_recording_that_is_another_one_has_no_such_way_back(work):
+    _tamper(work, ANSWER, "another answer")
+    work.recording.write_bytes(work.recording.read_bytes().replace(b"another answer", b"edited"))
+
+    done = work.publish()
+
+    assert done.exit_code == 1
+    assert "is not the Eval Recording the baseline was measured from" in done.output
+    assert "head -n" not in done.output
 
 
 # --- Secrets --------------------------------------------------------------------------------

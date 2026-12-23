@@ -189,6 +189,7 @@ export type BaselineComparison =
   | 'valid'
   | 'other_model'
   | 'unknown_kernel_class'
+  | 'partial_kernel_class'
   | 'other_gold_set';
 
 // How one metric's mean differs from the baseline's; unchanged queries count as exactly 0

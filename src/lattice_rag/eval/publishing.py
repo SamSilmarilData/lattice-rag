@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -36,7 +37,7 @@ from lattice_rag.eval.gate import (
     load_baseline,
 )
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
-from lattice_rag.eval.recording import Entry, EvalRecording
+from lattice_rag.eval.recording import Entry, EvalRecording, lines_of
 from lattice_rag.security import SecretStr, sanitize_error_detail, secrets_in
 
 REPOSITORY: Final = "SamSilmarilData/lattice-rag"
@@ -113,6 +114,15 @@ def prepare_recording(
     if gold_set_sha256(gold_set) != sampled.gold_set_sha256:
         raise PublishError("This is not the Gold Set the baseline was measured on.")
     if _sha256(recording_path.read_bytes()) != sampled.recording.sha256:
+        if (measured := lines_of(recording_path, sampled.recording.sha256)) is not None:
+            copy = recording_path.with_suffix(".measured.jsonl")
+            raise PublishError(
+                f"{recording_path} was added to since the baseline was measured from it. Its first "
+                f"{measured} lines are what was measured. Copy them out:\n"
+                f"  {shlex.join(['head', '-n', str(measured), str(recording_path)])} > "
+                f"{shlex.quote(str(copy))}\n"
+                f"and publish that file, with --recording {shlex.quote(str(copy))}"
+            )
         raise PublishError(
             f"{recording_path} is not the Eval Recording the baseline was measured from "
             f"({sampled.recording.file}, SHA-256 {sampled.recording.sha256}), or has changed since."

@@ -473,26 +473,110 @@ async def test_known_good_is_decided_again_for_the_affected_queries_only(work):
     assert "Known-Good no longer: q2" in done.output
 
 
-async def test_other_kernel_classes_are_dropped_and_read_as_unknown(work, monkeypatch):
-    """What they send for the affected queries is not known any more."""
+RANKED: Any = {**CHUNKS, "q3": "Ranked otherwise."}
+
+
+async def _with_avx2(work: Accepting, monkeypatch: pytest.MonkeyPatch, **options: Any) -> None:
+    """Cover avx2 too, which sends another prompt for q3. Leaves the CPU at arm."""
     _cpu(monkeypatch, "avx2")
-    await work.add_class(await work.gate("avx2", chunks={**CHUNKS, "q3": "Ranked otherwise."}))
+    await work.add_class(await work.gate("avx2", chunks=RANKED, **options))
     _cpu(monkeypatch, "arm")
+
+
+async def test_other_kernel_classes_lose_only_the_affected_queries(work, monkeypatch):
+    """What they send for q2 is not known any more; what they sent for the others stays true."""
+    await _with_avx2(work, monkeypatch, scores={"q3": {0: 0.6}})
+    before = work.data()["sampled"]["requests"]["avx2"]
+    assert before["q3"]["scores"]["faithfulness"] == [0.6]
 
     done = work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
 
     assert done.exit_code == 0, done.output
-    assert list(work.data()["sampled"]["requests"]) == ["arm"]
-    assert "avx2" in done.output and "--add-kernel-class" in done.output
+    after = work.data()["sampled"]["requests"]
+    assert list(after) == ["arm", "avx2"]
+    del before["q2"]
+    assert json.dumps(after["avx2"]) == json.dumps(before)
+    assert "avx2 (4 of 5 queries left)" in done.output and "--add-kernel-class" in done.output
     assert "avx2" in work.data()["notes"][0]
+
+
+async def test_a_partly_covered_class_gets_no_verdict_until_it_is_added_again(work, monkeypatch):
+    await _with_avx2(work, monkeypatch)
+    work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
     _cpu(monkeypatch, "avx2")
     both = {**REWORDED, "q3": "Ranked otherwise."}
+
+    # q2 falls below the floor, which would redraw it in a comparable run
+    low = await work.gate("low", {"q2": {0: 0.1}}, chunks={**both, "q2": "Reworded again."})
     report = await work.gate("later", chunks=both, may_call=frozenset())
-    assert (report.comparison, report.passed_gate) == ("unknown_kernel_class", None)
-    assert [r.changed for r in report.results] == [None] * 5
+
+    for r in (low, report):
+        assert (r.comparison, r.passed_gate) == ("partial_kernel_class", None)
+        assert ([q.changed for q in r.results], r.redraws) == ([None] * 5, [])
     # Its own answers are still in the recording, so covering it again is free here
     await work.add_class(report)
     assert (await work.gate("last", chunks=both, may_call=frozenset())).passed_gate is True
+
+
+async def test_adding_a_partly_covered_class_again_replaces_all_of_it(work, monkeypatch):
+    """A kept entry can hold a score that today's scoring code would not give: accepting looks at
+    the measured class only. It must not get into a verdict."""
+    await _with_avx2(work, monkeypatch, scores={"q3": {0: 0.6}})
+    work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
+    _cpu(monkeypatch, "avx2")
+    both = {**REWORDED, "q3": "Ranked otherwise."}
+    report = await work.gate("later", chunks=both, may_call=frozenset())
+    q3 = next(r for r in report.results if r.query_id == "q3")
+    q3.faithfulness = 0.75
+
+    await work.add_class(report)
+
+    entry = work.data()["sampled"]["requests"]["avx2"]["q3"]
+    assert entry["scores"]["faithfulness"] == [0.75]
+
+
+async def test_a_class_with_nothing_left_is_removed(work, monkeypatch):
+    """So it reads as unknown, not as a class whose every query drifted."""
+    from lattice_rag.eval import triage_gate
+
+    await _with_avx2(work, monkeypatch)
+    edited = triage_gate._METRIC_QUESTIONS["answer_correctness"].model_copy(
+        update={"instructions": "Rate the `answer`."}
+    )
+    questions = {**triage_gate._METRIC_QUESTIONS, "answer_correctness": edited}
+    monkeypatch.setattr(triage_gate, "_METRIC_QUESTIONS", questions)
+
+    done = work.accept(await work.gate_samples(2, "new"))
+
+    assert "Accepted 5 of 5 queries" in done.output
+    assert list(work.data()["sampled"]["requests"]) == ["arm"]
+    assert "avx2 (0 of 5 queries left)" in done.output
+
+
+async def test_a_partly_covered_class_is_published_and_pruned_with_the_baseline(work, monkeypatch):
+    await _with_avx2(work, monkeypatch)
+    work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
+    own = set(work.data()["sampled"]["requests"]["avx2"]["q3"]["decisions"][0])
+
+    assert "Removed 1 of 10 decisions" in work.prune().output  # q2's replaced one
+
+    assert own <= work.ledger_keys()
+    ready = prepare_recording(
+        load_baseline(work.baseline), work.path, load_gold_set(work.files[0]), []
+    )
+    # arm's 33, and avx2's own Noul decision, answer and judgment for q3
+    assert ready.entries == 36
+
+
+async def test_a_third_class_is_not_said_to_differ_where_another_has_no_entry(work, monkeypatch):
+    await _with_avx2(work, monkeypatch)
+    work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
+    _cpu(monkeypatch, "avx512_vnni")
+
+    output = await work.add_class(await work.gate("vnni", chunks=REWORDED))
+
+    assert "0 differ from arm: -" in output
+    assert "1 differ from avx2: q3" in output
 
 
 @pytest.mark.parametrize("covered", [True, False])
@@ -519,27 +603,21 @@ async def test_measuring_again_starts_without_notes(work):
 
 
 async def test_pruning_removes_only_what_no_covered_class_uses_and_lists_it(work, monkeypatch):
-    _cpu(monkeypatch, "avx2")
-    await work.add_class(await work.gate("avx2", chunks={**CHUNKS, "q3": "Ranked otherwise."}))
-    _cpu(monkeypatch, "arm")
-    # While avx2 is covered, what only it uses stays
+    await _with_avx2(work, monkeypatch)
     assert "nothing to remove" in work.prune().output
-    was = work.data()["sampled"]["requests"]
+    was = work.data()["sampled"]["requests"]["arm"]["q2"]["decisions"][0]
     work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
     before, full = work.baseline.read_bytes(), work.ledger_keys()
-    replaced = set(was["arm"]["q2"]["decisions"][0]) - set(
-        work.data()["sampled"]["requests"]["arm"]["q2"]["decisions"][0]
-    )
-    dropped = set(was["avx2"]["q3"]["decisions"][0]) - set(was["arm"]["q3"]["decisions"][0])
-    assert (len(replaced), len(dropped)) == (1, 1)  # each one Noul request
+    now = work.data()["sampled"]["requests"]["arm"]["q2"]["decisions"][0]
+    replaced = set(was) - set(now)
+    assert len(replaced) == 1  # the Noul request; the Route is asked for in the same words
 
     done = work.prune()
 
     assert done.exit_code == 0, done.output
-    assert full - work.ledger_keys() == replaced | dropped
+    assert full - work.ledger_keys() == replaced
     listed = {line.split()[-1] for line in done.output.splitlines() if "v1:" in line}
-    assert listed == replaced | dropped
-    assert "Removed 2 of 10 decisions" in done.output
+    assert listed == replaced
     assert work.baseline.read_bytes() == before
     assert "nothing to remove" in work.prune().output
 

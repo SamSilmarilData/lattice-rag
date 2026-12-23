@@ -76,7 +76,7 @@ class Measured:
         run.jev[RecordKind.ROUTE].reply = route
         self._write(await run.evaluate_samples(self.files, 2))
 
-    def _write(self, report: Any, *options: str) -> None:
+    def _write(self, report: Any, *options: str) -> str:
         run = self.folder / "run.json"
         reports = report if isinstance(report, list) else [report]
         run.write_bytes(msgspec.json.encode(as_shipped(reports, self.files[1])))
@@ -84,9 +84,10 @@ class Measured:
         args += ["--recording", str(self.path), *options]
         done = CliRunner().invoke(cli.main, ["measure-baseline", str(run), *args])
         assert done.exit_code == 0, done.output
+        return done.output
 
-    async def add_class(self, report: Any) -> None:
-        self._write(report, "--add-kernel-class")
+    async def add_class(self, report: Any) -> str:
+        return self._write(report, "--add-kernel-class")
 
     async def gate(self, name: str = "second", scores: Scores | None = None, **options: Any) -> Any:
         [report] = await self.gate_samples(1, name, scores, **options)

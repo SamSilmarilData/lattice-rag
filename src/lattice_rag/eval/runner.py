@@ -75,6 +75,10 @@ NOT_COMPARABLE_REASONS: dict[BaselineComparison, str] = {
         "the baseline does not cover this CPU's Kernel Class (add it with "
         "`measure-baseline --add-kernel-class`)"
     ),
+    BaselineComparison.PARTIAL_KERNEL_CLASS: (
+        "the baseline lacks results on this CPU's Kernel Class for the queries an accepted change "
+        "affected (add the class again with `measure-baseline --add-kernel-class`)"
+    ),
     BaselineComparison.OTHER_GOLD_SET: "the baseline was measured on another Gold Set",
 }
 # How many changed queries a report names

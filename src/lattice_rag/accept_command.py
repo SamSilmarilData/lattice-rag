@@ -53,8 +53,9 @@ def accept_baseline(
     partial or incomplete run, and one that fails the gate unless you give a reason. Another
     pinned model, Gold Set or Route set needs a full re-measure.
 
-    The noise and tolerance stay. Other Kernel Classes are dropped, as their results for the
-    affected queries are out of date. Commit the baseline and its Decision Ledger together.
+    The noise and tolerance stay. Other Kernel Classes lose their results for the affected
+    queries, and get no verdict until they are added again. Commit the baseline and its Decision
+    Ledger together.
     """
     from datetime import UTC, datetime
 
@@ -84,10 +85,12 @@ def accept_baseline(
     ):
         if ids:
             click.echo(f"{label}: {', '.join(ids)}")
-    if done.dropped_classes:
-        click.echo(
-            f"Kernel Classes dropped, unknown until added again: {', '.join(done.dropped_classes)}"
-        )
+    if done.other_classes:
+        left = [
+            f"{k} ({n} of {len(sampled.queries)} queries left)"
+            for k, n in done.other_classes.items()
+        ]
+        click.echo(f"Kernel Classes without a verdict until added again: {', '.join(left)}")
         click.echo(
             f"  Run on each with a copy of {recording}, then `lattice-rag measure-baseline "
             "--add-kernel-class`, before you publish that recording"

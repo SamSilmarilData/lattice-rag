@@ -762,6 +762,43 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, small_gold_sets: No
     return made
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_a_run_without_the_baselines_answers_is_warned_before_it_pays(offline, published):
+    offline.eval("--samples", "2", "--output", "samples.json")
+    offline("measure-baseline", "samples.json")
+    if published:
+        data = json.loads(offline.baseline.read_text())
+        asset = {"tag": "t", "asset": "a", "sha256": "0"}
+        data["sampled"]["recording"]["published"] = asset
+        offline.baseline.write_text(json.dumps(data))
+    runs = len(offline.runs)
+    assert "Warning" not in offline.eval("--output", "same.json")
+    (offline.folder / "r.jsonl").unlink()
+    offline.eval("--query", "q1")  # one answer, drawn again
+
+    text = offline.eval("--query", "q1", "--query", "q2")
+    (offline.folder / "r.jsonl").unlink()
+    planned = offline.eval("--plan", "--samples", "2")
+
+    assert "r.jsonl lacks 6 of the 6 answers" in planned
+    warning = "lacks 1 of the 2 answers"
+    assert text.index(warning) < text.index("Evaluation Results")
+    how = "`lattice-rag fetch-recording`" if published else "a copy of r.jsonl"
+    assert how in text and how in planned
+    assert len(offline.runs) == runs + 4
+
+
+def test_no_warning_where_the_baselines_answers_do_not_apply(offline):
+    offline.eval("--samples", "2", "--output", "samples.json")
+    offline("measure-baseline", "samples.json")
+
+    fresh = offline.eval("--replay", "refresh")
+    other = offline.eval("--model", "groq:other-model", code=3)
+    further = offline.eval("--samples", "3")
+
+    assert "Warning" not in fresh + other + further
+
+
 SHIPPED = "made with settings other than the shipped defaults"
 
 

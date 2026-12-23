@@ -268,7 +268,12 @@ def run_eval(
     from lattice_rag.api.dtos import EvalCompletion
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
-    from lattice_rag.eval.access import ReplayMode, RunRefusedError, open_recording
+    from lattice_rag.eval.access import (
+        ReplayMode,
+        RunRefusedError,
+        missing_answers_warning,
+        open_recording,
+    )
     from lattice_rag.eval.arms import (
         ArmsNotComparableError,
         differing_queries,
@@ -277,7 +282,12 @@ def run_eval(
     )
     from lattice_rag.eval.cost import TokenBudget
     from lattice_rag.eval.gate import BaselineError, load_baseline
-    from lattice_rag.eval.gold_set import GoldSetError, gold_set_sha256, load_gold_set
+    from lattice_rag.eval.gold_set import (
+        GoldSetError,
+        gold_set_sha256,
+        load_gold_set,
+        select_queries,
+    )
     from lattice_rag.eval.hermetic import detect_kernel_class
     from lattice_rag.eval.measurement import read_reports
     from lattice_rag.eval.pinned_model import named_eval_model, pinned_eval_model
@@ -293,7 +303,8 @@ def run_eval(
     # Every answer comes from the baseline's Pinned Eval Model, whatever LLM_POOL says, or from
     # the model an Experiment Arm names
     try:
-        baseline_model = pinned_eval_model(load_baseline(baseline), os.environ)
+        compared_with = load_baseline(baseline)
+        baseline_model = pinned_eval_model(compared_with, os.environ)
         pinned = (
             baseline_model if named_model is None else named_eval_model(named_model, os.environ)
         )
@@ -373,6 +384,17 @@ def run_eval(
             click.echo(line)
         return planned
 
+    def _warn_of_missing_answers() -> None:
+        # A refresh or another model's arm is meant to draw its own
+        if compared_with.sampled is None or replay == "refresh" or named_model is not None:
+            return
+        chosen = [q.id for q in select_queries(load_gold_set(dataset), query_ids, slices)]
+        warning = missing_answers_warning(
+            eval_recording, compared_with, detect_kernel_class(), chosen, samples
+        )
+        if warning is not None:
+            click.echo(f"{warning}\n")
+
     async def _run(scratch: str) -> list[EvalRunResponse]:
         # The run seeds its own database, so the harness gets an empty one: the served one
         # may be locked by a server or another eval
@@ -449,6 +471,7 @@ def run_eval(
         click.echo(f"If this run stops early, resume it with --recording {eval_recording.path}")
     click.echo("")
     try:
+        _warn_of_missing_answers()
         with tempfile.TemporaryDirectory() as scratch:
             reports = asyncio.run(_run(scratch))
     except (GoldSetError, RunRefusedError, ArmsNotComparableError, FileNotFoundError) as e:
