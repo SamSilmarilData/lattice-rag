@@ -19,11 +19,11 @@ from typing import Final
 import msgspec
 
 from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
-from lattice_rag.config import parse_model_spec
 from lattice_rag.eval.gate import (
     METRICS,
     Baseline,
     BaselineError,
+    QueryRequests,
     RecordingRef,
     SampledMeasurement,
     judged_scores,
@@ -92,8 +92,8 @@ def measure_baseline(
             "This run used another Gold Set than the one given here: a different --dataset, or "
             "the file was edited since."
         )
-    prompts = _prompts(reports[0])
     recording = _recording_behind(recording_path, reports)
+    requests = _requests(reports)
 
     queries = {
         q: {m: [scores[q][m] for scores in judged] for m in first[q]}
@@ -106,7 +106,7 @@ def measure_baseline(
         gold_set_version=gold_set.version,
         gold_set_sha256=used,
         queries=queries,
-        prompts={kernel: prompts},
+        requests={kernel: requests},
         noise=summary.noise,
         tolerance_rule=TOLERANCE_RULE,
         route_accuracy_samples=accuracies,
@@ -135,9 +135,11 @@ def measure_baseline(
 def add_kernel_class(
     path: Path, reports: Sequence[EvalRunResponse], recording_path: Path
 ) -> tuple[Baseline, str]:
-    """Add the prompt hashes of the Kernel Class ``reports`` ran on to a version 3 baseline.
+    """Add what the Kernel Class ``reports`` ran on sent to a version 3 baseline.
 
-    Scores, noise and tolerance stay as measured. The recording reference moves to
+    The measured scores, noise and tolerance stay. A query for which this class sent something
+    else than the measured class keeps its own Sample 0 scores beside its requests, so later runs
+    on this class are never compared with another class's result. The recording reference moves to
     ``recording_path``, which must be the measured recording with only new entries added.
 
     Returns:
@@ -157,19 +159,19 @@ def add_kernel_class(
     _refuse_unless_whole(report)
     _pinned_label(baseline, [report])
     kernel = _kernel_class([report])
-    if kernel in sampled.prompts:
+    if kernel in sampled.requests:
         raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
     if report.gold_set_sha256 != sampled.gold_set_sha256:
         raise BaselineError("This run used another Gold Set than the baseline.")
-    prompts = _prompts(report)
     recording = _recording_behind(recording_path, [report])
+    requests = _added_requests(report, next(iter(sampled.requests.values())))
     if not _continues(recording_path, sampled.recording.sha256):
         raise BaselineError(
             f"The Eval Recording {recording_path} does not start with the one the baseline was "
             f"measured from ({sampled.recording.file}). Make the run on a copy of that file."
         )
     data = json.loads(path.read_text(encoding="utf-8"))
-    data["sampled"]["prompts"][kernel] = prompts
+    data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
     data["sampled"]["recording"] = msgspec.to_builtins(recording)
     return _write(path, data), kernel
 
@@ -245,13 +247,9 @@ def _pinned_label(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> str
             "A baseline needs every answer from one Pinned Eval Model; these came from "
             f"{', '.join(sorted(answered)) or 'none'}."
         )
-    if baseline.pinned_model is not None:
-        try:
-            expected = parse_model_spec(baseline.pinned_model).label
-        except ValueError as e:
-            raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
-        if expected != model:
-            raise BaselineError(f"The baseline pins {expected}, but {model} answered.")
+    expected = baseline.pinned_label()
+    if expected is not None and expected != model:
+        raise BaselineError(f"The baseline pins {expected}, but {model} answered.")
     return model
 
 
@@ -266,9 +264,34 @@ def _kernel_class(reports: Sequence[EvalRunResponse]) -> str:
     return kernel
 
 
-def _prompts(report: EvalRunResponse) -> dict[str, str]:
-    """Each generated query's request key; a query no model answered (chitchat) has none."""
-    return {r.query_id or "": r.generation_key for r in report.results if r.generation_key}
+def _requests(reports: Sequence[EvalRunResponse]) -> dict[str, QueryRequests]:
+    """What each query sent, one entry per report. ``reports`` name every judgment
+    (:func:`_recording_behind`)."""
+    sent: dict[str, QueryRequests] = {}
+    for report in reports:
+        for r in report.results:
+            query = sent.setdefault(r.query_id or "", QueryRequests(generation=[], judgments=[]))
+            if r.judgment_key is not None:
+                query.generation.append(r.generation_key)
+                query.judgments.append(r.judgment_key)
+    return sent
+
+
+def _added_requests(
+    report: EvalRunResponse, measured: Mapping[str, QueryRequests]
+) -> dict[str, QueryRequests]:
+    """What an added class sent in Sample 0. Where it sent what the measured class did, the same
+    Samples stand behind it; elsewhere its own scores do."""
+    added = _requests([report])
+    for r in report.results:
+        q = r.query_id or ""
+        own, first = added[q], measured.get(q)
+        if first and (own.generation, own.judgments) == (first.generation[:1], first.judgments[:1]):
+            added[q] = first
+        else:
+            scores = {m: [s] for m, s in judged_scores(r).items()}
+            added[q] = msgspec.structs.replace(own, scores=scores)
+    return added
 
 
 def _continues(path: Path, sha256: str) -> bool:

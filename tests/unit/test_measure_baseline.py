@@ -24,7 +24,7 @@ from lattice_rag.api.dtos import (
     EvalRunResponse,
 )
 from lattice_rag.eval import runner as runner_module
-from lattice_rag.eval.gate import BaselineError, load_baseline
+from lattice_rag.eval.gate import BaselineError, QueryRequests, load_baseline
 from lattice_rag.eval.gold_set import gold_set_sha256, load_gold_set
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
 from lattice_rag.vocabulary import GenerationProvider
@@ -171,7 +171,12 @@ def test_a_baseline_says_what_it_measured(files):
     assert measured is not None
     assert measured.queries["a"] == {"faithfulness": [0.9, 0.7], "answer_correctness": [0.9, 0.9]}
     assert measured.noise == {"faithfulness": 0.0707, "answer_correctness": 0.0}
-    assert measured.prompts == {"arm": {"a": "a/0", "b": "b/0", "c": "c/0", "d": "d/0"}}
+    assert list(measured.requests) == ["arm"]
+    assert measured.prompts("arm") == {"a": "a/0", "b": "b/0", "c": "c/0", "d": "d/0"}
+    # What tells later whether the query's context or judge request changed: one key per Sample
+    assert measured.requests["arm"]["b"] == QueryRequests(
+        generation=["b/0", "b/1"], judgments=["judged b/0", "judged b/1"]
+    )
     assert measured.gold_set_version == "3.0.0"
     assert measured.gold_set_sha256 == files.gold_set_hash()
     assert measured.recording.file == "recording.jsonl"
@@ -272,7 +277,10 @@ def test_a_query_no_model_answered_has_scores_but_no_prompt(files):
     measured = load_baseline(files.baseline).sampled
     assert measured is not None
     assert measured.queries["hi"] == {"answer_correctness": [1.0, 1.0]}
-    assert "hi" not in measured.prompts["arm"]
+    assert "hi" not in measured.prompts("arm")
+    assert measured.requests["arm"]["hi"] == QueryRequests(
+        generation=[None, None], judgments=["judged hi", "judged hi"]
+    )
 
 
 def test_a_baseline_without_a_pinned_model_gets_the_one_that_answered(files):
@@ -463,7 +471,12 @@ def test_the_working_recording_is_the_default(files, monkeypatch):
 def _on_avx2(report: EvalRunResponse, *changed: str) -> EvalRunResponse:
     """The run on another CPU, whose reranker changed the prompts of ``changed``."""
     results = [
-        msgspec.structs.replace(r, generation_key=f"{r.query_id}/0/avx2", faithfulness=0.1)
+        msgspec.structs.replace(
+            r,
+            generation_key=f"{r.query_id}/0/avx2",
+            judgment_key=f"judged {r.query_id}/0/avx2",
+            faithfulness=0.1,
+        )
         if r.query_id in changed
         else r
         for r in report.results
@@ -479,16 +492,21 @@ def test_a_kernel_class_is_added_without_measuring_again(files):
 
     assert done.exit_code == 0, done.output
     after = json.loads(files.baseline.read_text())
-    assert after["sampled"]["prompts"]["avx2"] == {
-        "a": "a/0", "b": "b/0/avx2", "c": "c/0", "d": "d/0",
-    }  # fmt: skip
+    requests = after["sampled"]["requests"]
+    # The same request as on arm has the same Samples behind it; b's own answer was judged here
+    assert {q: requests["avx2"][q] for q in "acd"} == {q: requests["arm"][q] for q in "acd"}
+    assert requests["avx2"]["b"] == {
+        "generation": ["b/0/avx2"],
+        "judgments": ["judged b/0/avx2"],
+        "scores": {"faithfulness": [0.1], "answer_correctness": [0.9]},
+    }
     assert "Kernel Class avx2 added" in done.output
     assert "1 differ from arm: b" in done.output
     assert "differ from avx2" not in done.output
     digest = hashlib.sha256(files.recording.read_bytes()).hexdigest()
     assert after["sampled"]["recording"]["sha256"] == digest
     # Everything measured stays
-    del after["sampled"]["prompts"]["avx2"]
+    del after["sampled"]["requests"]["avx2"]
     after["sampled"]["recording"] = before["sampled"]["recording"]
     assert after == before
 
@@ -533,7 +551,7 @@ def test_an_added_class_needs_its_own_answers_recorded(files):
     done = files.measure(_on_avx2(GOOD[0], "b"), add=True, record=False)
 
     assert done.exit_code == 1
-    assert "lacks 1 of the 8 answers and judgments" in done.output
+    assert "lacks 2 of the 8 answers and judgments" in done.output
 
 
 def test_a_third_class_continues_the_second_ones_recording(files):
@@ -545,7 +563,7 @@ def test_a_third_class_continues_the_second_ones_recording(files):
 
     measured = load_baseline(files.baseline).sampled
     assert measured is not None
-    assert list(measured.prompts) == ["arm", "avx2", "avx512_vnni"]
+    assert list(measured.requests) == ["arm", "avx2", "avx512_vnni"]
 
 
 @pytest.mark.parametrize("gold", [["a", "b", "c", "d", "e"], ["a", "b", "c"], None])
@@ -608,8 +626,8 @@ async def test_kernel_classes_share_the_answers_to_identical_requests(tmp_path, 
     measured = load_baseline(baseline)
     assert measured.pinned_model == LABEL
     assert measured.sampled is not None
-    prompts = measured.sampled.prompts
-    assert {q for q in prompts["avx2"] if prompts["avx2"][q] != prompts["avx512_vnni"][q]} == {"q2"}
+    vnni, avx2 = (measured.sampled.prompts(k) for k in ("avx512_vnni", "avx2"))
+    assert {q for q in avx2 if avx2[q] != vnni[q]} == {"q2"}
     # A version 3 baseline gates a run: replaying its own Sample passes
     monkeypatch.setattr(runner_module, "detect_kernel_class", lambda: "avx512_vnni")
     replayed = await Run(path, "fourth", may_call=frozenset()).evaluate((dataset, baseline))
@@ -656,6 +674,27 @@ def test_a_version_3_baseline_without_its_evidence_is_refused(files, field):
     files.baseline.write_text(json.dumps(data))
 
     with pytest.raises(BaselineError, match=f"version 3 needs {field}"):
+        load_baseline(files.baseline)
+
+
+def test_a_baseline_that_lost_a_sample_of_a_request_is_refused(files):
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    del data["sampled"]["requests"]["arm"]["b"]["generation"][0]
+    files.baseline.write_text(json.dumps(data))
+
+    with pytest.raises(BaselineError, match="b on arm needs one generation entry per judgment"):
+        load_baseline(files.baseline)
+
+
+@pytest.mark.parametrize("version", ["2.0.0", "3.0.0"])
+def test_a_malformed_pinned_model_is_refused_on_loading(files, version):
+    """So an Eval Job fails before it pays for any answer."""
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    files.baseline.write_text(json.dumps({**data, "version": version, "pinned_model": "nonsense"}))
+
+    with pytest.raises(BaselineError, match="Invalid pinned_model"):
         load_baseline(files.baseline)
 
 

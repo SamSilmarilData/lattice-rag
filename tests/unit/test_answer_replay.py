@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 from lattice_rag.eval.cost import TokenBudget
+from lattice_rag.eval.current_query import current_sample
 from lattice_rag.eval.pinned_model import PinnedModel
 from lattice_rag.eval.recording import EvalRecording, RecordKind
 from lattice_rag.eval.runner import EvalRunner
@@ -46,7 +47,8 @@ PASS = {
 
 
 class FakeGroq:
-    """Groq's HTTP API: answers name the query and ``name``, so two runs never answer alike.
+    """Groq's HTTP API: answers name the query, ``name`` and any further Sample, so no two
+    runs or Samples answer alike.
 
     ``script`` holds, per call, changes to the response body, or a whole response to send
     instead; calls past its end answer normally. ``headers`` go with every answer.
@@ -70,7 +72,8 @@ class FakeGroq:
         step = self.script.pop(0) if self.script else {}
         if isinstance(step, httpx.Response):
             return step
-        text = step.get("text", f"{self.name} on {self.questions[-1]} [Chunk 1].")
+        drawn = f"{self.name}, sample {sample}," if (sample := current_sample()) else self.name
+        text = step.get("text", f"{drawn} on {self.questions[-1]} [Chunk 1].")
         body = {
             "id": "c1",
             "object": "chat.completion",

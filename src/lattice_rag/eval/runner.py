@@ -3,31 +3,34 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import tempfile
-from collections import Counter
 from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import msgspec
 import structlog
 
 from lattice_rag.api.dtos import (
+    BaselineComparison,
     EvalCompletion,
     EvalQueryError,
     EvalQueryResult,
     EvalRunResponse,
     FloorRule,
-    Misroute,
     UnresolvedRequest,
 )
 from lattice_rag.eval.current_query import working_on
 from lattice_rag.eval.gate import (
-    METRICS,
+    NOT_ANSWERS,
     Baseline,
-    judged_scores,
+    apply_gate,
+    comparability,
     load_baseline,
     metrics_for_slice,
+    model_mix,
+    queries_to_redraw,
 )
 from lattice_rag.eval.gate import format_metric as _fmt
 from lattice_rag.eval.gold_set import (
@@ -63,8 +66,28 @@ INCOMPLETE_REASONS: dict[EvalCompletion, str] = {
 }
 # A pinned run stops as PROVIDER_DOWN after this many provider_degraded queries in a row
 PROVIDER_DOWN_AFTER = 3
-# Failures that leave a pinned run's query without an answer from the pinned model
-_NOT_ANSWERS = frozenset({EvalQueryError.PROVIDER_DEGRADED, EvalQueryError.NO_ANSWER_TEXT})
+# Why a run cannot be compared with its baseline, in the words of its reports
+NOT_COMPARABLE_REASONS: dict[BaselineComparison, str] = {
+    BaselineComparison.OTHER_MODEL: "answers came from another model than the baseline's",
+    BaselineComparison.UNKNOWN_KERNEL_CLASS: (
+        "the baseline does not cover this CPU's Kernel Class (add it with "
+        "`measure-baseline --add-kernel-class`)"
+    ),
+    BaselineComparison.OTHER_GOLD_SET: "the baseline was measured on another Gold Set",
+}
+# How many changed queries a report names
+CHANGED_SHOWN = 10
+# Further Samples a Known-Good Query gets before it can fail the gate, on the median of all
+REDRAWS = 2
+
+
+@dataclass(frozen=True)
+class _Drawn:
+    """One Sample of some queries."""
+
+    # Each query's result; None when the pinned run stopped or lacked a request before it
+    outcomes: list[tuple[GoldQuery, EvalQueryResult | None]]
+    unresolved: list[UnresolvedRequest]
 
 
 class EvalRunner:
@@ -190,16 +213,19 @@ class EvalRunner:
                 )
 
             partial = bool(query_ids or slices)
-            reports = [
+            used = gold_set_sha256(gold_set)
+            return [
                 await self._draw(
-                    sample, queries_data, active_orchestrator, baseline, max_concurrency, partial
+                    sample,
+                    queries_data,
+                    active_orchestrator,
+                    baseline,
+                    max_concurrency,
+                    partial,
+                    used,
                 )
                 for sample in range(samples)
             ]
-            if self.pinned is None:
-                return reports
-            used = gold_set_sha256(gold_set)
-            return [msgspec.structs.replace(r, gold_set_sha256=used) for r in reports]
         finally:
             # Clean up ephemeral resources
             if temp_store is not None:
@@ -218,8 +244,78 @@ class EvalRunner:
         baseline: Baseline,
         max_concurrency: int,
         partial: bool,
+        gold_set: str,
     ) -> EvalRunResponse:
-        """Run the queries as Sample ``sample`` and gate the results."""
+        """Run the queries as Sample ``sample``, redraw the Known-Good Queries that need it and
+        gate the results. ``gold_set`` is the content hash of the whole Gold Set."""
+        pinned = self.pinned
+        logger.info("running_eval_suite", total_queries=len(queries_data))
+        drawn = await self._answer(sample, queries_data, orchestrator, baseline, max_concurrency)
+        reached = [(item, r) for item, r in drawn.outcomes if r is not None]
+        not_reached = [item.id for item, r in drawn.outcomes if r is None]
+        results = [r for _, r in reached]
+        kernel_class = detect_kernel_class()
+
+        # Eval Jobs (no pinned model) draw once: they have no token cap for a redraw to respect
+        redraws: list[EvalQueryResult] = []
+        pending: list[str] = []
+        unresolved = drawn.unresolved
+        if (
+            pinned is not None
+            and not partial
+            and not not_reached
+            and comparability(results, baseline, kernel_class=kernel_class, gold_set=gold_set)
+            is BaselineComparison.VALID
+        ):
+            again = set(queries_to_redraw(results, baseline, kernel_class))
+            items = [q for q in queries_data if q.id in again]
+            for further in range(sample + 1, sample + 1 + REDRAWS if items else 0):
+                more = await self._answer(further, items, orchestrator, baseline, max_concurrency)
+                redraws += [r for _, r in more.outcomes if r is not None]
+                pending += [item.id for item, r in more.outcomes if r is None]
+                unresolved = unresolved + more.unresolved
+
+        report = apply_gate(
+            [item for item, _ in reached],
+            results,
+            baseline,
+            partial=partial,
+            kernel_class=kernel_class,
+            gold_set=gold_set,
+            redraws=redraws,
+        )
+        if pinned is None:
+            return report
+        # A stop after the last query (three degraded at the end) missed nothing
+        completion = EvalCompletion.COMPLETE
+        if not_reached or pending:
+            completion = pinned.stopped_for or EvalCompletion.UNRESOLVED
+        passed = report.passed_gate
+        return msgspec.structs.replace(
+            report,
+            # Only answers: a blank one or the FAQ/offline fallback is no model's answer
+            answers_by_model=model_mix(
+                [r for r in [*results, *redraws] if r.error not in NOT_ANSWERS]
+            ),
+            pinned_model=pinned.member.label,
+            completion=completion,
+            not_reached=not_reached,
+            unresolved=unresolved,
+            redraws_pending=list(dict.fromkeys(pending)),
+            sample=sample,
+            # Stays None for a run without a verdict
+            passed_gate=passed and completion is EvalCompletion.COMPLETE,
+        )
+
+    async def _answer(
+        self,
+        sample: int,
+        queries_data: list[GoldQuery],
+        orchestrator: RAGOrchestrator,
+        baseline: Baseline,
+        max_concurrency: int,
+    ) -> _Drawn:
+        """Answer and judge the queries as Sample ``sample``."""
         pinned = self.pinned
         pass_thresholds = baseline.gate_thresholds.pass_thresholds
         # For suites with >5 queries, enforce concurrency 1 and inter-query pacing
@@ -389,34 +485,12 @@ class EvalRunner:
             with working_on(item.id, sample):
                 return await _eval_single(item, idx)
 
-        logger.info("running_eval_suite", total_queries=len(queries_data))
-        eval_tasks = [_eval_labelled(q, idx) for idx, q in enumerate(queries_data)]
-        outcomes = list(zip(queries_data, await asyncio.gather(*eval_tasks), strict=True))
-        reached = [(item, r) for item, r in outcomes if r is not None]
-        not_reached = [item.id for item, r in outcomes if r is None]
-        results = [msgspec.structs.replace(r, query_id=item.id) for item, r in reached]
-
-        report = _apply_gate([item for item, _ in reached], results, baseline, partial=partial)
-        if pinned is None:
-            return report
-        # A stop after the last query (three degraded at the end) missed nothing
-        stopped = pinned.stopped_for
-        completion = EvalCompletion.COMPLETE
-        if not_reached:
-            completion = stopped or EvalCompletion.UNRESOLVED
-        return msgspec.structs.replace(
-            report,
-            # Only answers: a blank one or the FAQ/offline fallback is no model's answer
-            answers_by_model=model_mix([r for r in results if r.error not in _NOT_ANSWERS]),
-            pinned_model=pinned.member.label,
-            completion=completion,
-            not_reached=not_reached,
-            unresolved=unresolved,
-            sample=sample,
-            kernel_class=detect_kernel_class(),
-            # Stays None for a partial run
-            passed_gate=report.passed_gate and completion is EvalCompletion.COMPLETE,
-        )
+        tasks = [_eval_labelled(q, idx) for idx, q in enumerate(queries_data)]
+        outcomes = [
+            (item, None if r is None else msgspec.structs.replace(r, query_id=item.id))
+            for item, r in zip(queries_data, await asyncio.gather(*tasks), strict=True)
+        ]
+        return _Drawn(outcomes, unresolved)
 
     @staticmethod
     def format_markdown_report(report: EvalRunResponse) -> str:
@@ -426,6 +500,9 @@ class EvalRunner:
         if report.partial:
             status_badge = "PARTIAL"
             gate_status = "NOT DECIDED (partial run)"
+        elif report.passed_gate is None:
+            status_badge = "⚠️ NOT COMPARABLE"
+            gate_status = "NOT DECIDED (not comparable with the baseline)"
         if report.completion != EvalCompletion.COMPLETE:
             status_badge = "⚠️ INCOMPLETE"
             gate_status = "NOT DECIDED (incomplete run)"
@@ -444,6 +521,7 @@ class EvalRunner:
             *_model_mix_lines(report),
             *_token_lines(report),
             *_regression_lines(report),
+            *_comparison_lines(report),
             *_floor_lines(report),
             f"- **Gate Status**: {gate_status}",
             "",
@@ -477,133 +555,6 @@ class EvalRunner:
         return out
 
 
-def _apply_gate(
-    queries: list[GoldQuery],
-    results: list[EvalQueryResult],
-    baseline: Baseline,
-    *,
-    partial: bool = False,
-) -> EvalRunResponse:
-    """Apply the baseline file's gate rules to per-query results.
-
-    The gate fails when any query failed (pipeline or judge error, or still degraded
-    after its retry), when a mean drops more than ``max_regression_delta`` below its
-    baseline, or when a query below ``min_query_floor`` (any judged metric) is a
-    Known-Good Query. Below-floor queries outside ``known_good`` are reported as
-    Known-Weak and do not fail. A baseline without ``known_good`` applies the legacy
-    rule: any query below the floor fails. A metric without a baseline mean is
-    reported but not regression-checked. Route Accuracy is reported alongside and never
-    gates (ADR-0002). ``results[i]`` is the result of ``queries[i]``. A ``partial`` run is not
-    comparable with the baseline, so it gets no verdict and no regression delta.
-    """
-    rules = baseline.gate_thresholds
-    judged = [r for r in results if r.error is None]
-    failed = len(results) - len(judged)
-
-    means: dict[str, float | None] = {}
-    for metric in METRICS:
-        values = [v for r in judged if (v := judged_scores(r).get(metric)) is not None]
-        means[metric] = round(sum(values) / len(values), 4) if values else None
-
-    deltas = {
-        m: round(mean - baseline.metrics[m], 4)
-        for m, mean in means.items()
-        if mean is not None and m in baseline.metrics
-    }
-    regression_passed = all(d >= -rules.max_regression_delta for d in deltas.values())
-    below_floor = [
-        r for r in judged if any(s < rules.min_query_floor for s in judged_scores(r).values())
-    ]
-    if baseline.known_good is None:
-        floor_rule = FloorRule.ANY_QUERY
-        floor_failures = [_label(r) for r in below_floor]
-        known_weak: list[str] = []
-    else:
-        floor_rule = FloorRule.KNOWN_GOOD
-        known_good = set(baseline.known_good)
-        floor_failures = [_label(r) for r in below_floor if r.query_id in known_good]
-        known_weak = [_label(r) for r in below_floor if r.query_id not in known_good]
-    floor_passed = not floor_failures
-    passed_gate = None if partial else failed == 0 and regression_passed and floor_passed
-    min_delta = None if partial else min(deltas.values(), default=0.0)
-
-    logger.info(
-        "eval_suite_completed",
-        total_queries=len(results),
-        failed_queries=failed,
-        **{f"mean_{m}": v for m, v in means.items()},
-        **{f"delta_{m}": d for m, d in deltas.items()},
-        passed_gate=passed_gate,
-        floor_rule=floor_rule,
-        floor_failures=len(floor_failures),
-        known_weak=len(known_weak),
-    )
-
-    usage_by_model = merge_usage(r.usage_by_model for r in results)
-    return EvalRunResponse(
-        total_queries=len(results),
-        passed_gate=passed_gate,
-        partial=partial,
-        regression_delta=min_delta,
-        mean_faithfulness=means["faithfulness"],
-        mean_context_precision=means["context_precision"],
-        mean_answer_relevance=means["answer_relevance"],
-        mean_answer_correctness=means["answer_correctness"],
-        failed_queries=failed,
-        results=results,
-        route_accuracy_floor=rules.route_accuracy_floor,
-        **_route_accuracy(queries, results),
-        **_graph_recall(queries, results),
-        answers_by_model=model_mix(results),
-        usage_by_model=usage_by_model,
-        total_usage=total_usage(usage_by_model) or _nothing_spent(results),
-        saved_usage=saved_usage(results),
-        floor_rule=floor_rule,
-        floor_failures=floor_failures,
-        known_weak=known_weak,
-    )
-
-
-def _label(result: EvalQueryResult) -> str:
-    """A result's Gold Set id; the query text only for results recorded without one."""
-    return result.query_id or result.query
-
-
-def _route_accuracy(queries: list[GoldQuery], results: list[EvalQueryResult]) -> dict[str, Any]:
-    """Route Accuracy fields over the scored queries.
-
-    A query is scored when it is outside the chitchat Slice (routed deterministically, never
-    by Jev), its pipeline ran, and Jev chose the Route. Pipeline errors and unverified
-    fallback routes are counted instead, so an outage cannot read as accurate routing.
-    """
-    routed = [(q, r) for q, r in zip(queries, results, strict=True) if q.slice != "chitchat"]
-    errored = sum(r.chosen_route is None for _, r in routed)
-    ran = [(q, r) for q, r in routed if r.chosen_route is not None]
-    scored = [(q, r) for q, r in ran if r.route_verified]
-
-    by_slice: dict[str, list[bool]] = {}
-    for q, r in scored:
-        by_slice.setdefault(q.slice, []).append(r.chosen_route == q.expected_route)
-    hits = sum(ok for oks in by_slice.values() for ok in oks)
-    return {
-        "route_accuracy": round(hits / len(scored), 4) if scored else None,
-        "route_accuracy_by_slice": {s: round(sum(o) / len(o), 4) for s, o in by_slice.items()},
-        "route_accuracy_scored": len(scored),
-        "route_accuracy_unverified": len(ran) - len(scored),
-        "route_accuracy_errored": errored,
-        "misroutes": [
-            Misroute(
-                query_id=q.id,
-                slice=q.slice,
-                chosen_route=r.chosen_route,
-                expected_route=q.expected_route,
-            )
-            for q, r in scored
-            if r.chosen_route is not None and r.chosen_route != q.expected_route
-        ],
-    }
-
-
 def graph_recall_of(expected: list[str], graph_context: object) -> float | None:
     """Share of ``expected`` entity names among the graph context's Entity names.
 
@@ -622,47 +573,11 @@ def graph_recall_of(expected: list[str], graph_context: object) -> float | None:
     return round(len(wanted & surfaced) / len(wanted), 4)
 
 
-def _graph_recall(queries: list[GoldQuery], results: list[EvalQueryResult]) -> dict[str, Any]:
-    """Graph Recall fields: per-query means, overall and per Slice. Advisory, never gates."""
-    by_slice: dict[str, list[float]] = {}
-    for q, r in zip(queries, results, strict=True):
-        if r.graph_recall is not None:
-            by_slice.setdefault(q.slice, []).append(r.graph_recall)
-    scored = [v for vs in by_slice.values() for v in vs]
-    return {
-        "graph_recall": round(sum(scored) / len(scored), 4) if scored else None,
-        "graph_recall_by_slice": {s: round(sum(v) / len(v), 4) for s, v in by_slice.items()},
-        "graph_recall_scored": len(scored),
-    }
-
-
-def model_mix(results: list[EvalQueryResult]) -> dict[str, int]:
-    """Answers per model (see :func:`lattice_rag.vocabulary.answered_by`), most answers first."""
-    counts = Counter(who for r in results if (who := answered_by(r.provider, r.model)) is not None)
-    return dict(counts.most_common())
-
-
-def saved_usage(results: list[EvalQueryResult]) -> TokenUsage | None:
-    """The tokens replayed answers cost when recorded; ``None`` when nothing was replayed or
-    no replayed answer had reported usage."""
-    saved = [r.saved_usage for r in results if r.saved_usage is not None]
-    return sum(saved, TokenUsage()) if saved else None
-
-
-def _nothing_spent(results: list[EvalQueryResult]) -> TokenUsage | None:
-    """Zero tokens when every query was replayed or needed no model (chitchat); ``None``, for
-    unknown, when a call may have been made that reported no usage."""
-    if any(r.replayed for r in results) and all(
-        r.replayed or (r.error is None and r.model is None) for r in results
-    ):
-        return TokenUsage(prompt=0, completion=0, total=0)
-    return None
-
-
 def replay_summary(report: EvalRunResponse) -> str | None:
     """How many answers were replayed and the tokens that saved; ``None`` when the run
     answered nothing through an Eval Recording."""
-    replayed = [r.replayed for r in report.results if r.replayed is not None]
+    drawn = [*report.results, *report.redraws]
+    replayed = [r.replayed for r in drawn if r.replayed is not None]
     if not replayed:
         return None
     saved = _format_total(report.saved_usage, "n/a" if any(replayed) else "0")
@@ -680,12 +595,23 @@ def _pinned_lines(report: EvalRunResponse) -> list[str]:
     lines = [f"- **Pinned Eval Model**: {report.pinned_model}"]
     if report.completion != EvalCompletion.COMPLETE:
         lines.append(
-            f"- **Incomplete** ({INCOMPLETE_REASONS[report.completion]}): "
-            f"{_plural(len(report.not_reached), 'query', 'queries')} not reached: "
-            f"{', '.join(report.not_reached)}"
+            f"- **Incomplete** ({INCOMPLETE_REASONS[report.completion]}): {missing_summary(report)}"
         )
         lines += [f"  - {line}" for line in unresolved_lines(report)]
     return lines
+
+
+def missing_summary(report: EvalRunResponse) -> str:
+    """The queries an incomplete run never answered, or did not finish redrawing."""
+    missing = [
+        (report.not_reached, "query", "queries", "not reached"),
+        (report.redraws_pending, "redraw", "redraws", "not finished"),
+    ]
+    return "; ".join(
+        f"{_plural(len(ids), one, many)} {what}: {', '.join(ids)}"
+        for ids, one, many, what in missing
+        if ids
+    )
 
 
 def unresolved_lines(report: EvalRunResponse) -> list[str]:
@@ -722,7 +648,7 @@ def token_summary(report: EvalRunResponse) -> tuple[str, list[str]]:
         not r.replayed
         and r.model is not None
         and answered_by(r.provider, r.model) not in r.usage_by_model
-        for r in report.results
+        for r in [*report.results, *report.redraws]
     )
     note = f" ({_plural(unreported, 'answer')} reported no usage)" if unreported else ""
     per_model = []
@@ -766,6 +692,41 @@ def _regression_lines(report: EvalRunResponse) -> list[str]:
     return [f"- **Regression Delta**: {report.regression_delta:+.4f}"]
 
 
+def difference_lines(report: EvalRunResponse) -> list[str]:
+    """Each metric's mean difference from a version 3 baseline, and the queries behind it."""
+    lines = [
+        f"{metric}: {d.mean:+.4f} ± {d.standard_error:.4f} "
+        f"({d.changed} of {_plural(d.queries, 'query', 'queries')} changed)"
+        for metric, d in report.metric_differences.items()
+    ]
+    drops = [
+        (min(r.differences.values()), r.query_id)
+        for r in report.results
+        if r.changed and r.differences
+    ]
+    if lines and drops:
+        named = [f"{q} ({drop:+.4f})" for drop, q in sorted(drops, key=lambda d: d[0])]
+        more = len(named) - CHANGED_SHOWN
+        lines.append(
+            f"changed, largest drop first: {', '.join(named[:CHANGED_SHOWN])}"
+            f"{f' and {more} more' if more > 0 else ''}"
+        )
+    return lines
+
+
+def _comparison_lines(report: EvalRunResponse) -> list[str]:
+    if report.comparison is not BaselineComparison.VALID:
+        reason = NOT_COMPARABLE_REASONS[report.comparison]
+        return [f"- **The baseline comparison is not valid**: {reason}"]
+    lines = difference_lines(report)
+    if not lines:
+        return []
+    return [
+        "- **Difference from the baseline** (mean ± standard error):",
+        *(f"  - {line}" for line in lines),
+    ]
+
+
 def _floor_lines(report: EvalRunResponse) -> list[str]:
     if report.floor_rule == FloorRule.KNOWN_GOOD:
         rule = "Known-Good Queries only (others below it are Known-Weak, reported)"
@@ -773,9 +734,16 @@ def _floor_lines(report: EvalRunResponse) -> list[str]:
         rule = "any query (baseline has no known_good)"
     lines = [f"- **Query Floor Rule**: {rule}"]
     if report.floor_failures:
-        # A partial run fails nothing
-        failing = "below the floor" if report.partial else "below the floor, failing"
+        # Only a complete run that is compared with the baseline fails on them
+        decided = report.passed_gate is not None and report.completion is EvalCompletion.COMPLETE
+        failing = "below the floor, failing" if decided else "below the floor"
         lines.append(f"  - {failing}: {', '.join(report.floor_failures)}")
+    if report.redraws:
+        redrawn = dict.fromkeys(r.query_id or r.query for r in report.redraws)
+        lines.append(
+            "  - redrawn twice, judged on the median of three Samples: "
+            f"{', '.join(q for q in redrawn if q not in report.redraws_pending) or 'none finished'}"
+        )
     if report.known_weak:
         lines.append(f"  - Known-Weak, not failing: {', '.join(report.known_weak)}")
     return lines

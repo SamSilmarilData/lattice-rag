@@ -156,6 +156,29 @@ export interface EvalQueryResult {
   judgmentKey?: string | null;
   // Unverified Answer: Jev could not route the query or check its Chunks
   unverified?: boolean;
+  // Whether anything sent for this query differs from what a version 3 baseline recorded. null
+  // when the run is not compared query by query, or the query was not judged
+  changed?: boolean | null;
+  // Per judged metric (snake_case name), the query's mean score minus the baseline's; exactly 0
+  // when not changed, empty when changed is null
+  differences?: Record<string, number>;
+  // Samples behind the differences and the floor: 3 for a redrawn query
+  sampleCount?: number;
+}
+
+// Whether a run's scores can be compared with the baseline's
+export type BaselineComparison =
+  | 'valid'
+  | 'other_model'
+  | 'unknown_kernel_class'
+  | 'other_gold_set';
+
+// How one metric's mean differs from the baseline's; unchanged queries count as exactly 0
+export interface MetricDifference {
+  mean: number;
+  standardError: number;
+  queries: number;
+  changed: number;
 }
 
 // A query whose chosen Route differs from its Expected Route
@@ -174,8 +197,10 @@ export interface Misroute {
 // expected entities whose pipeline ran). Unjudged and advisory: it never fails the gate.
 export interface EvalRunResponse {
   totalQueries: number;
-  // Both null for a partial run, which has no gate verdict (never for Eval Jobs)
+  // null without a verdict: a partial run (never for Eval Jobs), or one that a version 3
+  // baseline cannot be compared with (see comparison) and in which no query failed
   passedGate: boolean | null;
+  // The largest drop of any metric's mean, or the smallest rise; null when not compared
   regressionDelta: number | null;
   meanFaithfulness: number | null;
   meanContextPrecision: number | null;
@@ -224,10 +249,20 @@ export interface EvalRunResponse {
   unresolved: UnresolvedRequest[];
   // Which Sample this report is of; always 0 for Eval Jobs
   sample: number;
-  // The Kernel Class the prompts were built on; null when unknown or for Eval Jobs
+  // The Kernel Class the prompts were built on; null when unknown
   kernelClass: string | null;
-  // Hash of the Gold Set's content; null for Eval Jobs
+  // Hash of the Gold Set's content
   goldSetSha256: string | null;
+  // With a version 2 baseline only the model is checked, and the verdict does not depend on it
+  comparison: BaselineComparison;
+  // Version 3 baselines: each metric's mean difference from the baseline, by snake_case name.
+  // Empty when the comparison is not valid
+  metricDifferences: Record<string, MetricDifference>;
+  // Further Samples of the changed Known-Good Queries that fell below the floor; always empty
+  // for Eval Jobs
+  redraws: EvalQueryResult[];
+  // Known-Good Queries whose redraws the run could not finish; always empty for Eval Jobs
+  redrawsPending: string[];
 }
 
 export type EvalCompletion =

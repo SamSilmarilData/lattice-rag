@@ -21,9 +21,9 @@ if TYPE_CHECKING:
 
     from lattice_rag.api.dtos import EvalRunResponse
 
-# `lattice-rag eval` exit code for a run that did not reach every query. 1 is a failed gate,
-# and Click's 2 any refusal to start
-EXIT_INCOMPLETE = 3
+# `lattice-rag eval` exit code for a run whose gate was not decided: it did not finish, or its
+# baseline does not cover it. 1 is a failed gate, and Click's 2 any refusal to start
+EXIT_NOT_DECIDED = 3
 # Its exit code for an unexpected exception, which Python would report as 1: a failed gate
 EXIT_CRASHED = 4
 # The working Eval Recording of `lattice-rag eval`; gitignored
@@ -52,11 +52,14 @@ def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, Non
 
 def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     """Print one Sample's scores per query, its means and tokens, and whether the gate passed."""
-    from lattice_rag.api.dtos import EvalCompletion
+    from lattice_rag.api.dtos import BaselineComparison, EvalCompletion
     from lattice_rag.eval.gate import format_metric
     from lattice_rag.eval.runner import (
         INCOMPLETE_REASONS,
+        NOT_COMPARABLE_REASONS,
         answer_origin,
+        difference_lines,
+        missing_summary,
         replay_summary,
         token_summary,
         unresolved_lines,
@@ -87,6 +90,16 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     click.echo(f"Mean Answer Correctness: {format_metric(resp.mean_answer_correctness)}")
     if resp.regression_delta is not None:
         click.echo(f"Max Regression Delta:    {resp.regression_delta:+.4f}")
+    if resp.comparison != BaselineComparison.VALID:
+        click.echo(
+            f"The baseline comparison is not valid: {NOT_COMPARABLE_REASONS[resp.comparison]}"
+        )
+    elif differences := difference_lines(resp):
+        click.echo("Difference from the baseline (mean ± standard error):")
+        for line in differences:
+            click.echo(f"  {line}")
+    if resp.floor_failures:
+        click.echo(f"Below the query floor: {', '.join(resp.floor_failures)}")
     tokens, tokens_per_model = token_summary(resp)
     click.echo(f"Tokens: {tokens}")
     for line in tokens_per_model:
@@ -96,13 +109,14 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
 
     if resp.completion != EvalCompletion.COMPLETE:
         click.echo(
-            f"\n✗ INCOMPLETE ({pinned}: {INCOMPLETE_REASONS[resp.completion]}): "
-            f"{len(resp.not_reached)} queries not reached: {', '.join(resp.not_reached)}"
+            f"\n✗ INCOMPLETE ({pinned}: {INCOMPLETE_REASONS[resp.completion]}): {missing_summary(resp)}"
         )
         for line in unresolved_lines(resp):
             click.echo(f"  {line}")
     elif resp.partial:
         click.echo("\nPARTIAL RUN: only the chosen queries ran, so there is no gate verdict")
+    elif resp.passed_gate is None:
+        click.echo("\nGATE NOT DECIDED: this run cannot be compared with the baseline")
     elif resp.passed_gate:
         click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")
     else:
@@ -219,7 +233,8 @@ def run_eval(
                   --no-fail-on-regression), or a partial run or a plan finished
                 1 the gate failed
                 2 the run was refused: a bad option, file or missing key
-                3 the run is incomplete, so the gate was not decided
+                3 the gate was not decided: the run is incomplete, or the baseline
+                  does not cover it (another Kernel Class or Gold Set)
                 4 the run crashed
     """
     import asyncio
@@ -375,8 +390,10 @@ def run_eval(
         eval_recording.close()
     if plan_only:
         # A query that failed is missing from the plan
-        sys.exit(EXIT_INCOMPLETE if any(r.failed_queries for r in reports) else 0)
+        sys.exit(EXIT_NOT_DECIDED if any(r.failed_queries for r in reports) else 0)
     if any(r.completion != EvalCompletion.COMPLETE for r in reports):
-        sys.exit(EXIT_INCOMPLETE)
+        sys.exit(EXIT_NOT_DECIDED)
     if fail_on_regression and any(r.passed_gate is False for r in reports):
         sys.exit(1)
+    if any(r.passed_gate is None and not r.partial for r in reports):
+        sys.exit(EXIT_NOT_DECIDED)

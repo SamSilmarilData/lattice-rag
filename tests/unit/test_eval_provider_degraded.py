@@ -120,7 +120,7 @@ async def test_healthy_retry_is_judged_normally(files):
     assert res.error is None
     assert (res.provider, res.model) == ("groq", "openai/gpt-oss-120b")
     # The production Model Pool, as in an Eval Job: nothing a baseline could be measured from
-    assert (resp.pinned_model, resp.kernel_class, resp.gold_set_sha256) == (None, None, None)
+    assert resp.pinned_model is None
 
 
 async def test_healthy_first_answer_is_not_retried_and_records_provider(files):
