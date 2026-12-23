@@ -133,11 +133,12 @@ class QueryRequests(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omi
     """What one Kernel Class's Samples sent for one query, by Eval Recording key: a later run
     that sent the same did not change the query."""
 
-    # The generation request of each Sample, in order; empty when no model answers (chitchat)
-    generation: list[str] = []
-    # The judge's request of each Sample. It holds the context, the answer, the reference
-    # answer and the questions
-    judgments: list[str] = []
+    # The generation request of each Sample, in order; None where no model answered (chitchat,
+    # which Jev can choose in one Sample and not in the next)
+    generation: list[str | None]
+    # The judge's request of each Sample, as many as ``generation``. It holds the context, the
+    # answer, the reference answer and the questions
+    judgments: list[str]
     # Metric -> this class's own score in each Sample. Only for a class added later, and only
     # where it sent something else than the measured class; ``None``: the measured scores hold
     scores: dict[str, list[float]] | None = None
@@ -160,9 +161,10 @@ class SampledMeasurement(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     route_accuracy: float | None = None
 
     def prompts(self, kernel_class: str) -> dict[str, str]:
-        """Each generated query's Sample 0 request key on ``kernel_class``."""
+        """The generation request key of each query a model answered in Sample 0 on
+        ``kernel_class``."""
         sent = self.requests[kernel_class]
-        return {q: r.generation[0] for q, r in sent.items() if r.generation}
+        return {q: key for q, r in sent.items() if (key := r.generation[0]) is not None}
 
     def scores(self, kernel_class: str) -> dict[str, dict[str, list[float]]]:
         """Each query's scores per metric and Sample, as they are on ``kernel_class``."""
@@ -221,6 +223,14 @@ def load_baseline(path: str | Path) -> Baseline:
         missing = [name for name in needed if getattr(baseline, name) is None]
         if missing:
             raise BaselineError(f"Invalid baseline {file}: version 3 needs {', '.join(missing)}")
+    for kernel, sent in (baseline.sampled.requests if baseline.sampled else {}).items():
+        for q, r in sent.items():
+            if not r.judgments or len(r.generation) != len(r.judgments):
+                raise BaselineError(
+                    f"Invalid baseline {file}: {q} on {kernel} needs one generation entry per "
+                    "judgment"
+                )
+    baseline.pinned_label()  # refuses a malformed one before a run pays for anything
     return baseline
 
 
@@ -286,9 +296,6 @@ def is_changed(result: EvalQueryResult, recorded: QueryRequests | None) -> bool:
     """
     if recorded is None or result.judgment_key is None:
         return True
-    if result.generation_key is None:
-        # Unless no model answers it, an answer of unknown origin is a new one
-        return bool(recorded.generation) or result.judgment_key not in recorded.judgments
     sent = (result.generation_key, result.judgment_key)
     return sent not in zip(recorded.generation, recorded.judgments, strict=True)
 

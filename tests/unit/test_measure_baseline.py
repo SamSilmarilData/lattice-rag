@@ -279,7 +279,7 @@ def test_a_query_no_model_answered_has_scores_but_no_prompt(files):
     assert measured.queries["hi"] == {"answer_correctness": [1.0, 1.0]}
     assert "hi" not in measured.prompts("arm")
     assert measured.requests["arm"]["hi"] == QueryRequests(
-        generation=[], judgments=["judged hi", "judged hi"]
+        generation=[None, None], judgments=["judged hi", "judged hi"]
     )
 
 
@@ -674,6 +674,27 @@ def test_a_version_3_baseline_without_its_evidence_is_refused(files, field):
     files.baseline.write_text(json.dumps(data))
 
     with pytest.raises(BaselineError, match=f"version 3 needs {field}"):
+        load_baseline(files.baseline)
+
+
+def test_a_baseline_that_lost_a_sample_of_a_request_is_refused(files):
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    del data["sampled"]["requests"]["arm"]["b"]["generation"][0]
+    files.baseline.write_text(json.dumps(data))
+
+    with pytest.raises(BaselineError, match="b on arm needs one generation entry per judgment"):
+        load_baseline(files.baseline)
+
+
+@pytest.mark.parametrize("version", ["2.0.0", "3.0.0"])
+def test_a_malformed_pinned_model_is_refused_on_loading(files, version):
+    """So an Eval Job fails before it pays for any answer."""
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    files.baseline.write_text(json.dumps({**data, "version": version, "pinned_model": "nonsense"}))
+
+    with pytest.raises(BaselineError, match="Invalid pinned_model"):
         load_baseline(files.baseline)
 
 

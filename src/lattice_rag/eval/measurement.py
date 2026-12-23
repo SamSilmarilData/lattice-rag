@@ -92,8 +92,8 @@ def measure_baseline(
             "This run used another Gold Set than the one given here: a different --dataset, or "
             "the file was edited since."
         )
-    requests = _requests(reports)
     recording = _recording_behind(recording_path, reports)
+    requests = _requests(reports)
 
     queries = {
         q: {m: [scores[q][m] for scores in judged] for m in first[q]}
@@ -163,8 +163,8 @@ def add_kernel_class(
         raise BaselineError(f"The baseline already covers Kernel Class {kernel}.")
     if report.gold_set_sha256 != sampled.gold_set_sha256:
         raise BaselineError("This run used another Gold Set than the baseline.")
-    requests = _added_requests(report, next(iter(sampled.requests.values())))
     recording = _recording_behind(recording_path, [report])
+    requests = _added_requests(report, next(iter(sampled.requests.values())))
     if not _continues(recording_path, sampled.recording.sha256):
         raise BaselineError(
             f"The Eval Recording {recording_path} does not start with the one the baseline was "
@@ -265,15 +265,14 @@ def _kernel_class(reports: Sequence[EvalRunResponse]) -> str:
 
 
 def _requests(reports: Sequence[EvalRunResponse]) -> dict[str, QueryRequests]:
-    """What each query sent, one key per report; a query no model answered (chitchat) has no
-    generation request."""
+    """What each query sent, one entry per report. ``reports`` name every judgment
+    (:func:`_recording_behind`)."""
     sent: dict[str, QueryRequests] = {}
     for report in reports:
         for r in report.results:
             query = sent.setdefault(r.query_id or "", QueryRequests(generation=[], judgments=[]))
-            if r.generation_key:
+            if r.judgment_key is not None:
                 query.generation.append(r.generation_key)
-            if r.judgment_key:
                 query.judgments.append(r.judgment_key)
     return sent
 

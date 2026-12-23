@@ -63,9 +63,17 @@ class Measured:
         change(data)
         self.files[1].write_text(json.dumps(data))
 
-    async def measure(self, scores: Scores) -> None:
-        drawn = await scored_run(self.path, "first", scores).evaluate_samples(self.files, 2)
-        self._write(drawn)
+    async def measure(self, scores: Scores, chitchat_in: int | None = None) -> None:
+        """Measure two Samples. Jev takes q2 for chitchat in Sample ``chitchat_in``."""
+        run = scored_run(self.path, "first", scores)
+
+        def route(answers: dict[str, Any]) -> None:
+            if (current_query_id(), current_sample()) == ("q2", chitchat_in):
+                for answer in answers.values():
+                    answer.update(choice="chitchat", probabilities={"chitchat": 0.9})
+
+        run.jev[RecordKind.ROUTE].reply = route
+        self._write(await run.evaluate_samples(self.files, 2))
 
     def _write(self, report: Any, *options: str) -> None:
         run = self.folder / "run.json"
@@ -175,6 +183,34 @@ async def test_a_changed_request_counts_even_when_the_answer_comes_out_the_same(
     assert measured.run.jev[RecordKind.JUDGMENT].calls == []
     assert [r.changed for r in report.results] == [True] * 4 + [False]
     assert _by_id(report)["q1"].differences["faithfulness"] == 0.1
+
+
+@pytest.mark.parametrize("sample", [0, 1])
+async def test_a_query_jev_took_for_chitchat_in_one_sample_is_compared(tmp_path, sample):
+    """No model answered q2 in that Sample, and the other Sample's request stays its own."""
+    baseline = Measured(tmp_path)
+    await baseline.measure({}, chitchat_in=sample)
+    sampled = load_baseline(baseline.files[1]).sampled
+    assert sampled is not None
+    sent = sampled.requests["arm"]["q2"].generation
+    assert [key is None for key in sent] == [k == sample for k in (0, 1)]
+    assert ("q2" in sampled.prompts("arm")) is (sample == 1)
+
+    replays = await baseline.gate_samples(2, "second", may_call=frozenset())
+
+    assert [r.changed for replay in replays for r in replay.results] == [False] * 10
+    changed = await baseline.gate("third", chunks=REWORDED)
+    # In Sample 0 q2 is still chitchat when Jev said so then, so its Chunks do not matter
+    assert [r.query_id for r in changed.results if r.changed] == (["q2"] if sample else [])
+
+
+async def test_a_greeting_that_a_change_sends_to_the_model_is_changed(measured, monkeypatch):
+    monkeypatch.setattr("lattice_rag.routing.router.is_pure_chitchat", lambda _: False)
+
+    report = await measured.gate(chunks={**CHUNKS, "qhello": "Greetings."})
+
+    assert [r.query_id for r in report.results if r.changed] == ["hi"]
+    assert _by_id(report)["hi"].generation_key is not None
 
 
 async def test_an_independent_sample_is_compared_and_not_taken_as_unchanged(measured):
@@ -364,6 +400,7 @@ async def test_a_query_without_scores_fails_the_gate(measured, fail):
     assert q2.error == ("no_answer_text" if fail == "generation" else "judge_error")
     assert (q2.changed, q2.differences) == (None, {})
     assert report.failed_queries == 1
+    assert report.redraws == []
     assert report.metric_differences["answer_correctness"].queries == 4
     assert report.passed_gate is False
 
@@ -418,9 +455,10 @@ async def test_another_gold_set_is_not_comparable(measured):
     data["queries"][0]["reference_answer"] = "LatticeDB is an embedded database."
     measured.files[0].write_text(json.dumps(data))
 
-    report = await measured.gate()
+    report = await measured.gate(scores={"q2": {0: 0.1}}, chunks=REWORDED)
 
     assert (report.comparison, report.passed_gate) == ("other_gold_set", None)
+    assert (report.redraws, report.redraws_pending) == ([], [])
 
 
 async def test_an_eval_job_answered_by_another_model_is_not_comparable(measured):
