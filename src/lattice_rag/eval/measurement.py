@@ -19,7 +19,6 @@ from typing import Final
 import msgspec
 
 from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
-from lattice_rag.config import parse_model_spec
 from lattice_rag.eval.gate import (
     METRICS,
     Baseline,
@@ -248,13 +247,9 @@ def _pinned_label(baseline: Baseline, reports: Sequence[EvalRunResponse]) -> str
             "A baseline needs every answer from one Pinned Eval Model; these came from "
             f"{', '.join(sorted(answered)) or 'none'}."
         )
-    if baseline.pinned_model is not None:
-        try:
-            expected = parse_model_spec(baseline.pinned_model).label
-        except ValueError as e:
-            raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
-        if expected != model:
-            raise BaselineError(f"The baseline pins {expected}, but {model} answered.")
+    expected = baseline.pinned_label()
+    if expected is not None and expected != model:
+        raise BaselineError(f"The baseline pins {expected}, but {model} answered.")
     return model
 
 

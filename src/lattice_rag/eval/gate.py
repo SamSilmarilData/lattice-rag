@@ -31,22 +31,35 @@ every threshold the gate applies, so the gate's rules are visible in one place:
 except the floors and the per-query pass thresholds, which are policy and are set by hand.
 ``known_good`` lets the gate fail on new failures rather than on every hard query.
 
-Version 2 files still load, and both versions gate by the same rules until #80. They hold
-``measurement`` (three runs' means) instead of ``sampled``, ``known_good`` may be absent (then
-any query below the floor fails), and so may ``pinned_model`` (then it is the default Model
-Pool's first member).
+A run is compared with a version 3 file query by query (:func:`apply_gate`). Version 2 files
+still load and keep their old rule, which compares means. They hold ``measurement`` (three runs'
+means) instead of ``sampled``, ``known_good`` may be absent (then any query below the floor
+fails), and so may ``pinned_model`` (then it is the default Model Pool's first member).
 """
 
 from __future__ import annotations
 
+import statistics
 from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 import msgspec
 import structlog
 
-from lattice_rag.api.dtos import EvalQueryResult, EvalRunResponse, FloorRule, Misroute
+from lattice_rag.api.dtos import (
+    BaselineComparison,
+    EvalQueryError,
+    EvalQueryResult,
+    EvalRunResponse,
+    FloorRule,
+    MetricDifference,
+    Misroute,
+)
+from lattice_rag.config import parse_model_spec
+from lattice_rag.eval.comparison import mean_difference, query_difference
 from lattice_rag.eval.gold_set import GoldQuery
 from lattice_rag.token_usage import TokenUsage, merge_usage, total_usage
 from lattice_rag.vocabulary import answered_by
@@ -174,6 +187,19 @@ class Baseline(msgspec.Struct, frozen=True):
     # (``provider:model[@thinking]``). None: the default Model Pool's first member.
     pinned_model: str | None = None
 
+    def pinned_label(self) -> str | None:
+        """The Pinned Eval Model as reports name it (``provider:model``), if there is one.
+
+        Raises:
+            BaselineError: ``pinned_model`` is malformed.
+        """
+        if self.pinned_model is None:
+            return None
+        try:
+            return parse_model_spec(self.pinned_model).label
+        except ValueError as e:
+            raise BaselineError(f"Invalid pinned_model in the baseline: {e}") from e
+
 
 def load_baseline(path: str | Path) -> Baseline:
     """Load and validate a version 2 or 3 baseline file; every threshold is required."""
@@ -224,55 +250,228 @@ DEFAULT_PASS_THRESHOLDS: Final = PassThresholds(
 )
 
 
+# Failures that leave a query without an answer from any model
+NOT_ANSWERS: Final = frozenset({EvalQueryError.PROVIDER_DEGRADED, EvalQueryError.NO_ANSWER_TEXT})
+
+
+def comparability(
+    results: Sequence[EvalQueryResult],
+    baseline: Baseline,
+    *,
+    kernel_class: str | None,
+    gold_set: str | None,
+) -> BaselineComparison:
+    """Whether the baseline's scores say anything about ``results``.
+
+    ``gold_set`` is the content hash of the Gold Set the run used. A version 2 baseline records
+    neither that nor a Kernel Class, so only its model is checked.
+    """
+    pinned = baseline.pinned_label()
+    answered = {answered_by(r.provider, r.model) for r in results if r.error not in NOT_ANSWERS}
+    if pinned is not None and answered - {pinned, None}:
+        return BaselineComparison.OTHER_MODEL
+    sampled = baseline.sampled
+    if sampled is not None and gold_set != sampled.gold_set_sha256:
+        return BaselineComparison.OTHER_GOLD_SET
+    if sampled is not None and kernel_class not in sampled.requests:
+        return BaselineComparison.UNKNOWN_KERNEL_CLASS
+    return BaselineComparison.VALID
+
+
+def is_changed(result: EvalQueryResult, recorded: QueryRequests | None) -> bool:
+    """Whether the query sent anything the baseline did not record for it.
+
+    A generation key names its Sample, so a further Sample always counts as changed: it is
+    another draw. A result without keys (no Eval Recording) cannot show it is unchanged.
+    """
+    if recorded is None or result.judgment_key is None:
+        return True
+    if result.generation_key is None:
+        # Unless no model answers it, an answer of unknown origin is a new one
+        return bool(recorded.generation) or result.judgment_key not in recorded.judgments
+    sent = (result.generation_key, result.judgment_key)
+    return sent not in zip(recorded.generation, recorded.judgments, strict=True)
+
+
+def _below_floor(draws: Sequence[EvalQueryResult], floor: float) -> bool:
+    """Whether some metric's median over a query's Samples is below the floor. A redraw that
+    failed leaves the median unknown, so the query does not clear it."""
+    if any(d.error is not None for d in draws):
+        return True
+    scores = [judged_scores(d) for d in draws]
+    return any(statistics.median(s[m] for s in scores if m in s) < floor for m in scores[0])
+
+
+def _known_good(baseline: Baseline, kernel_class: str | None) -> set[str]:
+    """The Known-Good Queries on ``kernel_class``: a class whose own Sample of a query missed
+    the floor does not hold it to the measured class's result."""
+    known_good = set(baseline.known_good or ())
+    sampled = baseline.sampled
+    if sampled is None or kernel_class not in sampled.requests:
+        return known_good
+    floor = baseline.gate_thresholds.min_query_floor
+    return known_good - {
+        q
+        for q, sent in sampled.requests[kernel_class].items()
+        if any(s < floor for draws in (sent.scores or {}).values() for s in draws)
+    }
+
+
+def queries_to_redraw(
+    results: Sequence[EvalQueryResult], baseline: Baseline, kernel_class: str | None
+) -> list[str]:
+    """The Known-Good Queries that changed and fell below the floor in one Sample.
+
+    Each gets two more Samples before it can fail the gate. Only for a run that is comparable
+    with a version 3 baseline (:func:`comparability`).
+    """
+    sampled = baseline.sampled
+    if sampled is None or kernel_class not in sampled.requests:
+        return []
+    known_good = _known_good(baseline, kernel_class)
+    recorded = sampled.requests[kernel_class]
+    floor = baseline.gate_thresholds.min_query_floor
+    return [
+        r.query_id
+        for r in results
+        if r.query_id in known_good
+        and r.error is None
+        and _below_floor([r], floor)
+        and is_changed(r, recorded.get(r.query_id))
+    ]
+
+
+@dataclass(frozen=True)
+class _Compared:
+    """A run compared query by query with a version 3 baseline."""
+
+    results: list[EvalQueryResult]  # each marked with whether and how it differs
+    differences: dict[str, MetricDifference]
+
+
+def _compare(
+    results: Sequence[EvalQueryResult],
+    draws: Mapping[str, Sequence[EvalQueryResult]],
+    sampled: SampledMeasurement,
+    kernel_class: str,
+) -> _Compared:
+    """Compare each judged query with the baseline's scores on the same Kernel Class.
+
+    ``draws`` holds the Samples behind each judged query: its own, and any redraws.
+    """
+    recorded = sampled.requests[kernel_class]
+    baseline = sampled.scores(kernel_class)
+    scores = {
+        q: [judged_scores(d) for d in query_draws if d.error is None]
+        for q, query_draws in draws.items()
+    }
+    changed = {q for q, (own, *_) in draws.items() if is_changed(own, recorded.get(q))}
+    differences: dict[str, MetricDifference] = {}
+    per_query: dict[str, dict[str, float]] = {q: {} for q in draws}
+    for metric in METRICS:
+        before = {q: s[metric] for q, s in baseline.items() if metric in s}
+        now = {q: [s[metric] for s in ss if metric in s] for q, ss in scores.items()}
+        found = mean_difference(draws, before, now, changed, sampled.noise.get(metric, 0.0))
+        if found is None:
+            continue
+        differences[metric] = msgspec.structs.replace(
+            found, mean=round(found.mean, 4), standard_error=round(found.standard_error, 4)
+        )
+        for q in draws:
+            if before.get(q) and now[q]:
+                moved = query_difference(before[q], now[q]) if q in changed else 0.0
+                per_query[q][metric] = round(moved, 4)
+    marked = [
+        msgspec.structs.replace(
+            r,
+            changed=q in changed,
+            differences=per_query[q],
+            sample_count=len(scores[q]),
+        )
+        if (q := _label(r)) in draws
+        else r
+        for r in results
+    ]
+    return _Compared(marked, differences)
+
+
 def apply_gate(
     queries: list[GoldQuery],
     results: list[EvalQueryResult],
     baseline: Baseline,
     *,
     partial: bool = False,
+    kernel_class: str | None = None,
+    gold_set: str | None = None,
+    redraws: Sequence[EvalQueryResult] = (),
 ) -> EvalRunResponse:
     """Apply the baseline file's gate rules to per-query results.
 
     The gate fails when any query failed (pipeline or judge error, or still degraded
-    after its retry), when a mean drops more than ``max_regression_delta`` below its
-    baseline, or when a query below ``min_query_floor`` (any judged metric) is a
-    Known-Good Query. Below-floor queries outside ``known_good`` are reported as
-    Known-Weak and do not fail. A baseline without ``known_good`` applies the legacy
-    rule: any query below the floor fails. A metric without a baseline mean is
-    reported but not regression-checked. Route Accuracy is reported alongside and never
-    gates (ADR-0002). ``results[i]`` is the result of ``queries[i]``. A ``partial`` run is not
-    comparable with the baseline, so it gets no verdict and no regression delta.
+    after its retry), when a metric regressed by more than ``max_regression_delta``, or when a
+    query below ``min_query_floor`` (any judged metric) is a Known-Good Query. Below-floor
+    queries outside ``known_good`` are reported as Known-Weak and do not fail. Route Accuracy
+    is reported alongside and never gates (ADR-0002). ``results[i]`` is the result of
+    ``queries[i]``. A ``partial`` run is not comparable with the baseline, so it gets no
+    verdict and no regression delta.
+
+    Against a version 3 baseline a metric regresses by its mean difference, in which a query
+    that sent nothing new counts as exactly 0. ``redraws`` holds the two further Samples of each
+    of :func:`queries_to_redraw`: they count in its difference, and the floor applies to the
+    median of the three. A run that is not comparable (:func:`comparability`, from
+    ``kernel_class`` and the ``gold_set`` hash) gets no verdict, unless a query failed.
+
+    A version 2 baseline keeps its own rules: a metric regresses by its mean against the
+    baseline's mean, one without a baseline mean is not checked, and without ``known_good`` any
+    query below the floor fails.
     """
     rules = baseline.gate_thresholds
     judged = [r for r in results if r.error is None]
     failed = len(results) - len(judged)
+    comparison = comparability(
+        [*results, *redraws], baseline, kernel_class=kernel_class, gold_set=gold_set
+    )
+    comparable = baseline.sampled is None or comparison is BaselineComparison.VALID
 
     means: dict[str, float | None] = {}
     for metric in METRICS:
         values = [v for r in judged if (v := judged_scores(r).get(metric)) is not None]
         means[metric] = round(sum(values) / len(values), 4) if values else None
 
-    deltas = {
-        m: round(mean - baseline.metrics[m], 4)
-        for m, mean in means.items()
-        if mean is not None and m in baseline.metrics
-    }
+    draws = {_label(r): [r, *(d for d in redraws if d.query_id == r.query_id)] for r in judged}
+    metric_differences: dict[str, MetricDifference] = {}
+    if baseline.sampled is None:
+        deltas = {
+            m: round(mean - baseline.metrics[m], 4)
+            for m, mean in means.items()
+            if mean is not None and m in baseline.metrics
+        }
+    else:
+        if comparable and kernel_class is not None:
+            compared = _compare(results, draws, baseline.sampled, kernel_class)
+            results, metric_differences = compared.results, compared.differences
+        deltas = {m: d.mean for m, d in metric_differences.items()}
     regression_passed = all(d >= -rules.max_regression_delta for d in deltas.values())
-    below_floor = [
-        r for r in judged if any(s < rules.min_query_floor for s in judged_scores(r).values())
-    ]
+
+    below_floor = [_label(r) for r in judged if _below_floor([r], rules.min_query_floor)]
     if baseline.known_good is None:
         floor_rule = FloorRule.ANY_QUERY
-        floor_failures = [_label(r) for r in below_floor]
+        floor_failures = below_floor
         known_weak: list[str] = []
     else:
         floor_rule = FloorRule.KNOWN_GOOD
-        known_good = set(baseline.known_good)
-        floor_failures = [_label(r) for r in below_floor if r.query_id in known_good]
-        known_weak = [_label(r) for r in below_floor if r.query_id not in known_good]
+        known_good = _known_good(baseline, kernel_class)
+        floor_failures = [
+            q
+            for q in below_floor
+            if q in known_good and _below_floor(draws[q], rules.min_query_floor)
+        ]
+        known_weak = [q for q in below_floor if q not in known_good]
     floor_passed = not floor_failures
-    passed_gate = None if partial else failed == 0 and regression_passed and floor_passed
-    min_delta = None if partial else min(deltas.values(), default=0.0)
+    passed_gate: bool | None = failed == 0 and regression_passed and floor_passed
+    if partial or (not comparable and failed == 0):
+        passed_gate = None
+    min_delta = None if partial or not comparable else min(deltas.values(), default=0.0)
 
     logger.info(
         "eval_suite_completed",
@@ -281,12 +480,15 @@ def apply_gate(
         **{f"mean_{m}": v for m, v in means.items()},
         **{f"delta_{m}": d for m, d in deltas.items()},
         passed_gate=passed_gate,
+        comparison=comparison,
         floor_rule=floor_rule,
         floor_failures=len(floor_failures),
         known_weak=len(known_weak),
+        redraws=len(redraws),
     )
 
-    usage_by_model = merge_usage(r.usage_by_model for r in results)
+    drawn = [*results, *redraws]
+    usage_by_model = merge_usage(r.usage_by_model for r in drawn)
     return EvalRunResponse(
         total_queries=len(results),
         passed_gate=passed_gate,
@@ -301,13 +503,18 @@ def apply_gate(
         route_accuracy_floor=rules.route_accuracy_floor,
         **_route_accuracy(queries, results),
         **_graph_recall(queries, results),
-        answers_by_model=model_mix(results),
+        answers_by_model=model_mix(drawn),
         usage_by_model=usage_by_model,
-        total_usage=total_usage(usage_by_model) or _nothing_spent(results),
-        saved_usage=saved_usage(results),
+        total_usage=total_usage(usage_by_model) or _nothing_spent(drawn),
+        saved_usage=saved_usage(drawn),
         floor_rule=floor_rule,
         floor_failures=floor_failures,
         known_weak=known_weak,
+        kernel_class=kernel_class,
+        gold_set_sha256=gold_set,
+        comparison=comparison,
+        metric_differences={} if partial else metric_differences,
+        redraws=list(redraws),
     )
 
 
