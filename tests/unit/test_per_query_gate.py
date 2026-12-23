@@ -167,6 +167,16 @@ async def test_a_new_judge_question_changes_every_query(measured, monkeypatch):
     assert [r.changed for r in report.results] == [True] * 5
 
 
+async def test_a_changed_request_counts_even_when_the_answer_comes_out_the_same(measured):
+    """The judge is asked the same, so its scores are replayed. q1: 0.9 - 0.8."""
+    report = await measured.gate("first", max_tokens=600)
+
+    assert len(measured.run.groq.bodies) == 4
+    assert measured.run.jev[RecordKind.JUDGMENT].calls == []
+    assert [r.changed for r in report.results] == [True] * 4 + [False]
+    assert _by_id(report)["q1"].differences["faithfulness"] == 0.1
+
+
 async def test_an_independent_sample_is_compared_and_not_taken_as_unchanged(measured):
     """Confirming a baseline: Samples 0 and 1 are the measured ones, Sample 2 is a new draw.
     Nothing is sent to answer the greeting, so the judge is asked the same again."""
@@ -290,6 +300,15 @@ async def test_redraws_stop_at_the_token_cap_and_a_later_run_finishes_them(measu
     assert resumed.redraws_pending == []
 
 
+async def test_a_run_that_did_not_reach_every_query_redraws_nothing(measured):
+    chunks = {**REWORDED, "q3": "Fact 3, reworded."}
+
+    report = await measured.gate(scores={"q2": {0: 0.1}}, chunks=chunks, token_cap=700)
+
+    assert report.not_reached == ["q3", "q4", "hi"]
+    assert (report.redraws, report.redraws_pending) == ([], [])
+
+
 async def test_a_replay_that_lacks_the_redraws_is_incomplete(measured):
     _loose(measured)
     low = {"q2": {0: 0.1}}
@@ -309,7 +328,7 @@ async def test_a_failed_redraw_does_not_clear_the_query(measured):
     """The other two Samples would: one low, one good, one unknown."""
     _loose(measured)
     script = {}, {"text": ""}, {}  # the first Sample and both redraws
-    run = scored_run(measured.path, "second", {"q2": {0: 0.1}}, *script, chunks=REWORDED)
+    run = scored_run(measured.path, "second", {"q2": {0: 0.4}}, *script, chunks=REWORDED)
 
     report = await run.evaluate(measured.files)
 

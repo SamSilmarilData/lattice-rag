@@ -428,9 +428,7 @@ def apply_gate(
     rules = baseline.gate_thresholds
     judged = [r for r in results if r.error is None]
     failed = len(results) - len(judged)
-    comparison = comparability(
-        [*results, *redraws], baseline, kernel_class=kernel_class, gold_set=gold_set
-    )
+    comparison = comparability(results, baseline, kernel_class=kernel_class, gold_set=gold_set)
     comparable = baseline.sampled is None or comparison is BaselineComparison.VALID
 
     means: dict[str, float | None] = {}
