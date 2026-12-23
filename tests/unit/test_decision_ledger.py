@@ -147,6 +147,17 @@ def test_the_baseline_and_its_ledger_are_written_together_or_not_at_all(
     assert set(files.baseline.parent.iterdir()) - {files.ledger} == expected
 
 
+def test_a_route_is_stored_as_the_router_reads_it(files):
+    files.record([*GOOD])
+    written = files.recording.read_text()
+    files.recording.write_text(written.replace('"choice": "hybrid"', '"choice": " Hybrid"'))
+
+    assert files.measure(*GOOD, record=False).exit_code == 0
+
+    routes = [e for e in _lines(files.ledger) if e["kind"] == "route"]
+    assert {e["answers"]["route"]["choice"] for e in routes} == {"hybrid"}
+
+
 def test_measuring_keeps_the_files_modes_and_the_links_to_them(files, tmp_path):
     kept = tmp_path / "kept"
     kept.mkdir()

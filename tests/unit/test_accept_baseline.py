@@ -224,6 +224,7 @@ async def test_a_failed_gate_is_accepted_only_with_a_reason_that_is_kept(work):
     assert "Sample 0" in why and "Sample 1" in why
     assert "faithfulness -0.0500" in why
     assert "--reason" in why
+    assert "answer_relevance" not in why  # -0.04 is within the tolerance
     assert "The gate fails" in work.refused(reports, "--reason", "  ")
     done = work.accept(reports, "--reason", "Shorter Chunks, half the tokens")
 
@@ -376,10 +377,11 @@ async def test_a_run_of_another_model_needs_a_full_re_measure(work):
 async def test_an_arm_that_named_its_model_is_no_change_to_accept(work):
     reports = await work.gate_samples(2, "new", chunks=REWORDED)
     arm = ExperimentArm(LABEL, model_named=True)
-
     named = [msgspec.structs.replace(r, arm=arm) for r in reports]
+    other = [msgspec.structs.replace(r, pinned_model="groq:another") for r in named]
 
     assert "without --model" in work.refused(named)
+    assert "without --model" in work.refused(other)
 
 
 async def test_another_gold_set_needs_a_full_re_measure(work):

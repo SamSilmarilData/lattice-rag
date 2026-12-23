@@ -599,12 +599,14 @@ def test_an_added_class_that_sent_only_half_the_same_has_its_own_scores(files, s
     }
 
 
-def test_a_class_added_to_a_published_baseline_raises_its_version(files):
+@pytest.mark.parametrize("version", ["3.0.0", "3.0.7-throwaway.1"])
+def test_a_class_added_to_a_published_baseline_raises_its_version(files, version):
     """The version names the published recording's tag, which is taken."""
     files.measure(*GOOD)
     data = json.loads(files.baseline.read_text())
     asset = {"tag": "eval-baseline-3.0.0", "asset": "a", "sha256": "0"}
     data["sampled"]["recording"]["published"] = asset
+    data["version"] = version
     files.baseline.write_text(json.dumps(data))
 
     assert files.measure(_on_avx2(GOOD[0], "b"), add=True).exit_code == 0

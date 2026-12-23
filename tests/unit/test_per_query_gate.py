@@ -466,13 +466,19 @@ async def test_an_added_classs_own_score_at_the_floor_is_known_good(measured, mo
 
 
 async def test_a_metric_the_run_no_longer_judges_is_not_compared(measured, monkeypatch):
-    kept = ("faithfulness", "answer_correctness")
-    monkeypatch.setattr(runner_module, "metrics_for_slice", lambda _: kept)
+    """Here only for the greeting, so the metric still has other queries."""
+    judged = runner_module.metrics_for_slice
+    monkeypatch.setattr(
+        runner_module,
+        "metrics_for_slice",
+        lambda name: ("answer_correctness",) if name == "chitchat" else judged(name),
+    )
 
-    report = await measured.gate(chunks=REWORDED)
+    report = await measured.gate()
 
-    assert set(report.metric_differences) == set(kept)
-    assert set(_by_id(report)["q1"].differences) == set(kept)
+    assert _by_id(report)["hi"].changed is True
+    assert set(_by_id(report)["hi"].differences) == {"answer_correctness"}
+    assert report.metric_differences["answer_relevance"].queries == 4
 
 
 async def test_an_offline_message_is_not_another_models_answer(measured):

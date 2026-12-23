@@ -793,11 +793,16 @@ def test_no_warning_where_the_baselines_answers_do_not_apply(offline):
     offline.eval("--samples", "2", "--output", "samples.json")
     offline("measure-baseline", "samples.json")
 
-    fresh = offline.eval("--replay", "refresh")
-    other = offline.eval("--model", "groq:other-model", code=3)
     further = offline.eval("--samples", "3")
+    fresh = offline.eval("--replay", "refresh")
+    (offline.folder / "r.jsonl").unlink()
+    other = offline.eval("--model", "groq:other-model", code=3)
+    (offline.folder / "r.jsonl").unlink()
+    data = json.loads(offline.baseline.read_text())
+    offline.baseline.write_text(json.dumps({**data, "pinned_model": "groq:newer"}))
+    newer = offline.eval(code=3)
 
-    assert "Warning" not in fresh + other + further
+    assert "Warning" not in further + fresh + other + newer
 
 
 SHIPPED = "made with settings other than the shipped defaults"
@@ -965,6 +970,18 @@ def test_bad_arm_options_are_usage_errors(offline, args, message):
 
     assert message in offline.eval(*args, code=2)
     assert offline.runs == []
+
+
+def test_an_arm_that_turns_out_not_to_be_comparable_is_refused_and_no_crash(offline, monkeypatch):
+    """Two models must be asked the same, which shows only once Sample 0 is drawn."""
+    offline.eval("--output", "a.json")
+    monkeypatch.setattr("lattice_rag.eval.recording.prompt_key", lambda *_: "another prompt")
+
+    text = offline.eval(
+        "--model", "groq:other", "--samples", "2", "--differs-from", "a.json", code=2
+    )
+
+    assert "Traceback" not in text
 
 
 def test_arms_that_cannot_be_compared_exit_2(offline):
