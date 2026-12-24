@@ -2,54 +2,67 @@ name: Live Tier (Advisory)
 
 # The Live Tier judges answers with Jev (faithfulness, context precision, answer
 # relevance, answer correctness) against eval_baseline.json. It is advisory (ADR-0002):
-# it never runs on pull requests, so it cannot block a merge. It runs on demand only,
-# in this repository with its secrets, so a missing secret is a configuration error and
-# fails the run visibly; it is never skipped.
+# it never runs on pull requests, so it cannot block a merge. It runs on demand only, and
+# pays only for the provider calls its Eval Recording lacks (ADR-0007). How to use it:
+# docs/production-readiness.md section 6. The steps are in scripts/live_tier.py.
 
 on:
   workflow_dispatch:
     inputs:
+      token_cap:
+        description: Generation tokens the run may spend
+        default: "100000"
+      queries:
+        description: Only these Gold Set query ids, separated by spaces or commas
+        default: ""
+      slices:
+        description: Only these Slices, separated by spaces or commas
+        default: ""
+      replay:
+        description: >-
+          auto: call only for what is not recorded. only: make no calls. refresh: ignore what is
+          recorded
+        type: choice
+        options: [auto, only, refresh]
+        default: auto
+      resume_run:
+        description: Number of an earlier Live Tier run, from its URL, whose recording to continue
+        default: ""
       guardrail_skip_rerank_score:
         description: >-
-          Trial value for GUARDRAIL_SKIP_RERANK_SCORE (rerank logit at or above which chunks
-          skip the Noul guardrail). Empty keeps the shipped default: off. See
-          docs/production-readiness.md section 6.
-        required: false
+          Trial value for GUARDRAIL_SKIP_RERANK_SCORE (rerank logit at or above which Chunks
+          skip the Noul guardrail). Empty keeps the shipped default: off
         default: ""
+      publish:
+        description: >-
+          Run no eval. Publish the baseline's recording, from resume_run, as a public pre-release
+        type: boolean
+        default: false
 
 concurrency:
-  # One live run at a time: runs share the provider rate limits
+  # One at a time: runs share the provider rate limits
   group: live-tier
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   live-tier:
     name: Live Tier (Jev-judged, advisory)
+    if: ${{ !inputs.publish }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
+    permissions:
+      contents: read
+      actions: read # to download the recording of the run it resumes
     env:
       HF_HOME: ${{ github.workspace }}/.model-cache/huggingface
       FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.model-cache/fastembed
     steps:
-      - name: Require Live Tier Secrets
-        env:
-          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
-          # The Pinned Eval Model's provider: eval_baseline.json pins gemini-3.5-flash-lite (#74)
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          missing=""
-          [ -n "$TYPESAFE_API_KEY" ] || missing="$missing TYPESAFE_API_KEY"
-          [ -n "$GEMINI_API_KEY" ] || missing="$missing GEMINI_API_KEY"
-          if [ -n "$missing" ]; then
-            echo "::error title=Live Tier secrets missing::Repository secret(s)${missing} are not set. The Live Tier cannot judge answers without them; add them under Settings > Secrets and variables > Actions."
-            exit 1
-          fi
-
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -68,23 +81,103 @@ jobs:
           path: .model-cache
           key: live-models-${{ runner.os }}-${{ hashFiles('src/lattice_rag/config.py', 'src/lattice_rag/storage/extract.py', 'pyproject.toml') }}
 
-      - name: Run Live Tier (ephemeral DB, Gold Set vs baseline)
+      - name: Choose the Eval Recording
+        id: recording
         env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_RUN: ${{ inputs.resume_run }}
+          REPLAY: ${{ inputs.replay }}
+        run: python scripts/live_tier.py prepare
+
+      - name: Run the Live Tier
+        id: eval
+        # Shorter than the job's limit, so that a run cut off here still uploads its recording
+        timeout-minutes: 60
+        env:
+          # A run refuses to start without a secret only when it needs it
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          # Empty by default, so the gate stays off unless a manual run sets it
           GUARDRAIL_SKIP_RERANK_SCORE: ${{ inputs.guardrail_skip_rerank_score }}
-        run: |
-          lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json \
-            --output live_tier_report.json
+          TOKEN_CAP: ${{ inputs.token_cap }}
+          QUERIES: ${{ inputs.queries }}
+          SLICES: ${{ inputs.slices }}
+          REPLAY: ${{ inputs.replay }}
+        # exec: the runner signals a cancel to the shell, which would not pass it on
+        run: exec python scripts/live_tier.py eval
 
-      - name: Upload Live Tier Report
+      - name: Upload the Eval Recording
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-tier-recording
+          path: live_tier/eval_recording.jsonl
+          if-no-files-found: warn
+
+      - name: Upload the Report
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: live-tier-report
           path: live_tier_report.json
           if-no-files-found: warn
+
+      - name: Write the Job Summary
+        if: ${{ always() }}
+        env:
+          EXIT_CODE: ${{ steps.eval.outputs.exit_code }}
+          EVAL_OUTCOME: ${{ steps.eval.outcome }}
+          SOURCE: ${{ steps.recording.outputs.source }}
+        run: python scripts/live_tier.py summary
+
+  publish-recording:
+    # The only job that can write to the repository: it creates a pre-release and nothing else
+    name: Publish the Baseline's Recording
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Choose the Eval Recording
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_RUN: ${{ inputs.resume_run }}
+        run: python scripts/live_tier.py prepare
+
+      - name: Publish It
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Only to check that the recording holds none of them: it becomes public
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: lattice-rag publish-recording --recording live_tier/eval_recording.jsonl
+
+      - name: Upload the Baseline That Names It, to Commit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-baseline
+          path: eval_baseline.json
+          if-no-files-found: error
