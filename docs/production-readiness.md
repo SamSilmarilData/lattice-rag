@@ -201,7 +201,7 @@ LatticeDB is an embedded, single-file database, so each process owns its own cop
    - **`lint`**: `scripts/check.sh`, which you can run locally too. It stops at the first failure: `ruff check src tests scripts` (rules `E,F,W,I,N,UP,B,A,C4,SIM`, plus `TID251`, which bans `structlog.testing.capture_logs` in favour of the `structlog_lines` fixture; comments and docstrings wrap at 100 characters), `ruff format --check src tests scripts` (ruff version pinned in `pyproject.toml`), and `mypy src scripts` in strict mode. It then runs `pip-audit` on the installed environment and fails on any advisory not listed in `.github/pip-audit-ignore.txt`. `.github/workflows/audit.yml` runs the same audit daily, so a new advisory shows up there and not first on an unrelated PR.
    - **`unit-tests`**: the hermetic `pytest tests/unit/` suite with mock keys, no models, no network (a test that tries to leave the machine fails; `tests/unit/conftest.py`) and no real waiting (a test over 10 s fails; `tests/conftest.py`; the step prints the 10 slowest). It includes the security audit (`test_security_audit.py`: secret scan of tracked files, `SecretStr` masking, DTO field audit, log redaction, error shielding).
    - **`frontend`**: `npm ci && npm run build` (`tsc -b` type-checks the studio against `types.ts`, then Vite builds it).
-   - **`hermetic-tier`** (the required PR gate, ADR-0002): `lattice-rag hermetic` validates the Gold Set and checks retrieval recall and MRR per Slice against Gold Passages with the real local models and no API keys, so it runs for fork PRs too. It is skipped when a PR changes only Markdown or files under `docs/`, which retrieval never reads; pushes to `main` always run it. The job then runs `tests/hermetic/`: the real INT8 reranker at its pinned revision, the canary that proves a broken retriever fails the gate, and the one that proves it shows as Prompt Drift.
+   - **`hermetic-tier`** (the required PR gate, ADR-0002): `lattice-rag hermetic` validates the Gold Set and checks retrieval recall and MRR per Slice against Gold Passages with the real local models and no API keys, so it runs for fork PRs too. It is skipped when a PR changes only Markdown or files under `docs/`, which retrieval never reads; pushes to `main` always run it. The job then runs `tests/hermetic/`: the real INT8 reranker at its pinned revision, the canary that proves a broken retriever fails the gate, and the one that proves it shows as Prompt Drift. Last, it shows the PR's Prompt Drift (below), which never fails the job.
 
    A ruleset on `main` requires all four jobs to pass before a merge. GitHub counts a skipped job as passed.
 
@@ -296,7 +296,7 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
   - **The noise and the tolerance stay** those of the last full measure, so accepting a change never loosens the gate it was judged by.
   - **Other Kernel Classes keep only the unaffected queries.** What they send for the affected ones is out of date, so those entries go; what they sent for the others stays true. Until such a class is added again (`--add-kernel-class`, which replaces all of it), `drift` there counts a query without an entry as unresolved, and a run gets no verdict (`partial_kernel_class`, exit 3). A class with nothing left is removed and reads as unknown. Add it again before publishing: the accepted recording still holds what the class was answered, and publishing keeps only what the baseline names.
   - **Refused**, with nothing changed: a partial or incomplete run, anything but Samples 0 and 1, a run on another Kernel Class than the measured one, a run with other settings than the shipped defaults (above), a run in which nothing changed, and one in which a query that sent nothing new scored differently (the scoring code changed). A different pinned model, Gold Set or Route set needs a full re-measure, and the message says so.
-- **Pruning the Decision Ledger** (#85): `lattice-rag prune-ledger` removes the decisions that no covered Kernel Class uses, such as those an accepted change replaced, and lists them. `drift` never reads them, so its results are the same before and after.
+- **Pruning the Decision Ledger** (#85): `lattice-rag prune-ledger` removes the decisions that no covered Kernel Class uses, such as those an accepted change replaced, and lists them. `drift` never reads those, so its results are the same before and after. It also removes the decisions `fill-ledger` added (below) that no class uses; a query that still needs one is unresolved again.
 
 ### Prompt Drift
 
@@ -312,7 +312,27 @@ The result is **unknown**, never unchanged, when the baseline is version 2 (the 
 
 The command seeds its database with entities, as the Live Tier does and unlike the Hermetic Tier. Entities reach no prompt while graph context is off, but LatticeDB's BM25 returns other Chunks in a database without them: seeded that way, unmodified code showed 2 of 80 queries as unresolved (measured 2026-12-23 on ARM).
 
-Drift is information: the command exits 0 whatever it finds. It exits 1 when the baseline or the ledger is missing or malformed, or when the ledger lacks a decision the baseline used. The baseline is the reference, so drift that is already on `main` shows too. Running it in the PR gate is planned (#84).
+Drift is information: the command exits 0 whatever it finds. It exits 1 when the baseline, the ledger or the Gold Set is missing or malformed, or when the ledger lacks a decision the baseline used. If it cannot be computed for another reason, such as a model that does not load, the result is unknown.
+
+**On every PR** (#84), the `hermetic-tier` job runs it after the gate. It needs no secrets, so it runs for forks too, and it posts no comment.
+- **The job summary** shows the counts, the affected queries, the estimated tokens, the Kernel Class and the command to run next. To judge the affected queries of a branch in this repository, you can also start the Live Tier on GitHub.
+- **Drift that is already on `main`** shows too, because the baseline is the reference. Every push to `main` uploads its result. The PR job compares with the newest of the last 10 pushes that has one for the same Kernel Class: a changed query is already on `main` if `main` sends exactly the same request for it. If both lack the same decision, the summary says so and still asks for it to be filled in: the PR may use Jev's answer in another way, so its effect is not known yet. Changes merged after that push count as the PR's own. Without such a result, the summary says that inherited drift may be included.
+- **The artifact** `prompt-drift-<kernel class>` holds `drift.json` (`drift --output`), with every decision the ledger lacks as a complete request.
+
+**Filling in missing decisions** turns unresolved queries into changed or unchanged ones. It works on any CPU and needs only `TYPESAFE_API_KEY`:
+1. `gh run download <run id> --name prompt-drift-<kernel class> --dir drift/<run id>`
+2. `lattice-rag fill-ledger drift/<run id>/drift.json` asks Jev and adds the answers to the Decision Ledger, marked `"filled": true`. It leaves out a request that Jev cannot answer, and stops at any other failure; both exit 1 with the reason, and the same command asks for what is left.
+3. Commit the ledger to the PR and look at its next run. A new Route can need a Noul decision that nobody has asked for yet, so a second round is possible.
+
+`drift` counts filled decisions beside the ones the baseline used. They never replace a measured one: `accept-baseline` and `measure-baseline` ask again, and what they record wins. Filling does not cover a new Kernel Class, which needs scores as well (`--add-kernel-class`).
+
+**A result from a fork's PR is untrusted input**, and its requests are sent with your key. So `fill-ledger` refuses the whole file, before it asks anything, unless:
+- it is at most 4 MiB. That is at most 4.2 million input tokens, about $0.18 at the $0.042 per million that #71 quotes;
+- it asks for at most one Route and one Noul decision per Gold Set query, with that query's own text, and the questions in the router's or guardrail's shape and order;
+- it names this checkout's Jev model;
+- each key is the hash of its request, so an altered request cannot pass for another one in the ledger. The hash ignores order, which is why the order is checked as well.
+
+It does not check the Chunk texts or the wording of the questions, because a PR may change both. Run `fill-ledger` from your own checkout, with `--baseline` pointing at the PR's file. Do not run a fork's code with your key in the environment.
 
 ### Rerank-score Noul skip (off by default)
 

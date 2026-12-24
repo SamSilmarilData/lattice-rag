@@ -39,7 +39,13 @@ from lattice_rag.eval.gate import (
     queries_to_redraw,
 )
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
-from lattice_rag.eval.ledger import DecisionLedger, LedgerEntry, ledger_beside, load_ledger_of
+from lattice_rag.eval.ledger import (
+    DecisionLedger,
+    LedgerEntry,
+    decisions_used,
+    ledger_beside,
+    load_ledger_of,
+)
 from lattice_rag.eval.recording import EvalRecording, lines_of
 from lattice_rag.vocabulary import Route
 
@@ -160,7 +166,8 @@ def add_kernel_class(
     recording = _recording_behind(recording_path, [report])
     requests = _added_requests(report, next(iter(sampled.requests.values())))
     _refuse_unless_continued(recording_path, sampled.recording)
-    ledger = DecisionLedger.load(ledger_beside(path)) | _decisions(requests, recording_path)
+    # The run's answers win over filled ones; those of the measured classes are the same
+    ledger = _decisions(requests, recording_path) | DecisionLedger.load(ledger_beside(path))
     data = json.loads(path.read_text(encoding="utf-8"))
     data["version"] = next_version(baseline)
     data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
@@ -283,7 +290,7 @@ def accept_change(
 
 def prune_ledger(path: Path) -> list[LedgerEntry]:
     """Remove the decisions that no Kernel Class of the baseline at ``path`` uses from the
-    Decision Ledger beside it, and return them.
+    Decision Ledger beside it, filled ones included, and return them.
 
     Raises:
         BaselineError: The baseline is not version 3, or the ledger is missing or malformed or
@@ -292,10 +299,11 @@ def prune_ledger(path: Path) -> list[LedgerEntry]:
     baseline = load_baseline(path)
     if baseline.sampled is None:
         raise BaselineError(f"{path} is no version 3 baseline, so no Decision Ledger is its own.")
-    used = load_ledger_of(path, baseline)
-    held = DecisionLedger.load(ledger_beside(path))
-    removed = [e for e in held.entries() if used.lookup(e.key) is None]
+    load_ledger_of(path, baseline)  # refuses one that is not this baseline's
+    held, needed = DecisionLedger.load(ledger_beside(path)), decisions_used(baseline)
+    removed = [e for e in held.entries() if e.key not in needed]
     if removed:
+        used = DecisionLedger(e for e in held.entries() if e.key in needed)
         write_baseline(path, json.loads(path.read_text(encoding="utf-8")), used)
     return removed
 
