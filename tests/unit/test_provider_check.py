@@ -21,7 +21,7 @@ from click.testing import CliRunner, Result
 from lattice_rag import cli, provider_check_command
 from lattice_rag.eval import pinned_model, provider_check, publishing
 from lattice_rag.eval import runner as runner_module
-from lattice_rag.eval.gate import load_baseline
+from lattice_rag.eval.gate import SampledMeasurement, load_baseline
 from lattice_rag.eval.gold_set import load_gold_set
 from lattice_rag.eval.recording import EvalRecording
 from lattice_rag.generation import groq_synthesizer
@@ -88,6 +88,8 @@ class Providers:
         patch.setattr(groq_synthesizer, "GroqSynthesizer", over_fake_http)
         patch.setattr("typesafe_sdk.AsyncTypeSafeClient", lambda **_: self.jev)
         patch.setitem(pinned_model.FIXED_PACE_SECONDS, "groq", 0.0)
+        # The test data has no query on massive_context
+        patch.setattr(provider_check, "QUERIES", {"hybrid": 3})
         patch.setenv("GROQ_API_KEY", GROQ_KEY)
         patch.setenv("TYPESAFE_API_KEY", "ts_test")
 
@@ -185,6 +187,50 @@ def test_jev_moved_when_its_scores_shift_by_more_than_two_standard_errors(provid
     assert outcomes(done) == {"Jev": said, "groq": "no change"}
 
 
+@pytest.mark.parametrize(("off", "said"), [(0.28, "no change"), (0.29, "moved")])
+def test_the_model_moved_when_its_scores_shift_by_more_than_two_standard_errors(
+    providers, off, said
+):
+    """Three queries, one new answer against two recorded ones, noise 0.05: the limit is
+    2 x 0.05 x sqrt(1.5 / 3) = 0.0707. The shifts are 0.0700 and 0.0725."""
+    providers.edit_baseline(
+        lambda b: b["sampled"].update(noise=dict.fromkeys(b["sampled"]["noise"], 0.05))
+    )
+    providers.groq = FakeGroq("worse")
+
+    def reply(answers: dict[str, Any]) -> None:
+        keep_every_chunk(answers)
+        worse = providers.jev.calls[-1]["state"].get("answer", "").startswith("worse")
+        for answer in answers.values():
+            if answer["type"] == "score":
+                answer["score"] = 3.0 - (off if worse else 0.0)
+
+    providers.jev.reply = reply
+
+    done = providers.check()
+
+    assert "±0.0707" in done.output
+    assert outcomes(done)["groq"] == said
+
+
+def test_shifts_that_cancel_out_show_in_the_spread(providers):
+    """Six judgments moved by 0.05 each, half of them up. The mean stays, so nothing is red, but
+    single changes should vary by only 0.005 x sqrt(2) = 0.0071."""
+
+    def lowered(state: dict[str, str]) -> float:
+        # Per query: its Route, its Noul request, then the two judgments
+        up = len(providers.jev.calls) % 2
+        return (0.2 if up else -0.2) if "answer" in state else 0.0
+
+    providers.jev.lowered = lowered
+
+    done = providers.check()
+
+    row = next(x for x in done.output.splitlines() if x.startswith("| faithfulness"))
+    assert "+0.0000" in row
+    assert "0.0548 (0.0071)" in row
+
+
 @pytest.mark.parametrize(("kind", "answer"), [("relevant_", "noul"), ("route", "probabilities")])
 def test_a_shift_in_routes_or_noul_decisions_turns_jev_red(providers, kind, answer):
     def reply(answers: dict[str, Any]) -> None:
@@ -213,6 +259,15 @@ def test_a_changed_system_fingerprint_alone_is_reported_and_stays_green(provider
 
     assert done.exit_code == 0, done.output
     assert "`system_fingerprint` changed, to fp_2" in done.output
+
+
+def test_a_provider_that_stops_naming_its_model_is_reported(providers):
+    providers.groq = FakeGroq("first", *[{"without": ["model"]}] * 3)
+
+    done = providers.check()
+
+    assert done.exit_code == 0, done.output
+    assert "no longer names its model" in done.output
 
 
 # --- what leaves it incomplete ---
@@ -271,6 +326,30 @@ def test_when_jev_cannot_answer_no_generation_is_paid_for(providers):
     assert providers.groq.bodies == []
 
 
+def test_a_jev_answer_without_every_question_is_incomplete(providers):
+    def reply(answers: dict[str, Any]) -> None:
+        keep_every_chunk(answers)
+        answers.pop("relevant_1", None)
+
+    providers.jev.reply = reply
+
+    done = providers.check()
+
+    assert done.exit_code == 3, done.output
+    assert outcomes(done)["Jev"] == "incomplete"
+
+
+def test_a_route_without_any_query_leaves_the_check_incomplete(providers, monkeypatch):
+    monkeypatch.setattr(provider_check, "QUERIES", {"hybrid": 3, "massive_context": 2})
+
+    done = providers.check()
+
+    assert done.exit_code == 3, done.output
+    assert "# Provider check: incomplete, no massive_context query" in done.output
+    assert "Asked 3 of 5 queries: hybrid 3 of 3 (q1, q2, q3), massive_context 0 of 2" in done.output
+    assert outcomes(done) == {"Jev": "no change", "groq": "no change"}
+
+
 def test_the_token_cap_stops_it_before_the_call_that_could_exceed_it(providers, monkeypatch):
     monkeypatch.setattr(provider_check_command, "TOKEN_CAP", 800)
 
@@ -293,19 +372,27 @@ def test_an_answer_without_text_is_incomplete(providers):
 # --- what it needs, and what it leaves alone ---
 
 
-@pytest.mark.parametrize("why", ["version 2", "not published"])
-def test_without_a_published_recording_it_stays_green_and_asks_nothing(providers, monkeypatch, why):
-    if why == "version 2":
-        committed = (ROOT / "tests" / "unit" / "baseline_v2.json").read_text()
-        providers.work.baseline.write_text(committed)
-    else:
-        providers.edit_baseline(lambda b: b["sampled"]["recording"].pop("published"))
+def test_a_version_2_baseline_stays_green_and_nothing_is_asked(providers, monkeypatch):
+    committed = (ROOT / "tests" / "unit" / "baseline_v2.json").read_text()
+    providers.work.baseline.write_text(committed)
     monkeypatch.setenv("TYPESAFE_API_KEY", "")
 
     done = providers.check()
 
     assert done.exit_code == 0, done.output
     assert "# Provider check: nothing to check yet" in providers.summary.read_text()
+    assert providers.jev.calls == providers.groq.bodies == []
+
+
+def test_a_version_3_baseline_without_a_published_recording_is_refused(providers):
+    """Green would hide that the check stopped working when a publishing step was missed."""
+    providers.edit_baseline(lambda b: b["sampled"]["recording"].pop("published"))
+
+    done = providers.check()
+
+    assert done.exit_code == 2, done.output
+    assert "publish-recording" in done.output
+    assert "commit" in done.output
     assert providers.jev.calls == providers.groq.bodies == []
 
 
@@ -344,6 +431,7 @@ def test_only_known_good_queries_are_asked(providers):
 
     assert done.exit_code == 0, done.output
     assert providers.groq.questions == ["q2"]
+    assert "Asked 1 of 3 queries: hybrid 1 of 3 (q2)" in done.output
 
 
 def test_at_most_the_wanted_number_of_each_route_is_asked(providers, monkeypatch):
@@ -382,12 +470,16 @@ def test_questions_that_changed_since_the_baseline_are_refused(providers):
     assert providers.jev.calls == providers.groq.bodies == []
 
 
+def sampled_of(providers: Providers) -> SampledMeasurement:
+    sampled = load_baseline(providers.work.baseline).sampled
+    assert sampled is not None
+    return sampled
+
+
 async def choose(providers: Providers) -> list[str]:
-    baseline = load_baseline(providers.work.baseline)
-    assert baseline.sampled is not None
     chosen = await provider_check.choose_queries(
-        baseline.sampled,
-        baseline.known_good or [],
+        sampled_of(providers),
+        load_baseline(providers.work.baseline).known_good or [],
         EvalRecording(providers.work.recording, may_call=frozenset()),
         load_gold_set(providers.work.dataset),
     )
@@ -416,6 +508,19 @@ async def test_a_query_with_a_chunk_that_noul_dropped_is_not_chosen(providers):
     assert await choose(providers) == ["q1", "q3"]
 
 
+@pytest.mark.parametrize("kind", ["route", "noul"])
+async def test_the_requests_of_every_sample_must_be_the_rebuilt_ones(providers, kind):
+    """Sample 1 of q2 asked another Jev model, so its answer cannot stand for this question."""
+
+    def other_model(entry: dict[str, Any]) -> None:
+        if (entry["query_id"], entry["kind"], entry.get("sample")) == ("q2", kind, 1):
+            entry["requested_model"] = "jev-other"
+
+    rewrite_recording(providers, other_model)
+
+    assert await choose(providers) == ["q1", "q3"]
+
+
 async def test_prompts_recorded_in_geminis_shape_are_read_too(providers):
     def as_gemini(entry: dict[str, Any]) -> None:
         if entry["kind"] == "generation":
@@ -426,6 +531,49 @@ async def test_prompts_recorded_in_geminis_shape_are_read_too(providers):
     rewrite_recording(providers, as_gemini)
 
     assert await choose(providers) == ["q1", "q2", "q3"]
+
+
+# --- how much Route and Noul decisions vary ---
+
+
+def test_decision_noise_is_the_spread_between_samples_on_one_route(providers):
+    """Sample 1 of q1 gives the Route 0.1 less, and its Chunks 0.2 less: over three queries that
+    is sqrt(0.005 / 3) and sqrt(0.02 / 3). Once q1 changed its Route there, its Noul decision was
+    about other Chunks and does not count."""
+    second_route = "hybrid"
+
+    def vary(entry: dict[str, Any]) -> None:
+        if (entry["query_id"], entry.get("sample")) != ("q1", 1):
+            return
+        if entry["kind"] == "noul":
+            for answer in entry["response"].values():
+                answer["noul"] = 0.7
+        elif entry["kind"] == "route":
+            route = entry["response"]["route"]
+            route["probabilities"] = {"hybrid": 0.8, "massive_context": 0.2}
+            route["choice"] = second_route
+
+    def noise() -> provider_check.DecisionNoise:
+        rewrite_recording(providers, vary)
+        recording = EvalRecording(providers.work.recording, may_call=frozenset())
+        return provider_check.decision_noise(sampled_of(providers), recording)
+
+    same_route = noise()
+    assert same_route.route == pytest.approx(0.0408, abs=1e-4)
+    assert same_route.noul == pytest.approx(0.0816, abs=1e-4)
+    second_route = "massive_context"
+    assert noise().noul == 0.0
+
+
+def test_routes_and_noul_decisions_have_their_own_limits(providers, monkeypatch):
+    """2 x noise x sqrt(1.5 / 3): one new decision against two recorded ones, for 3 queries."""
+    noise = provider_check.DecisionNoise(route=0.01, noul=0.02)
+    monkeypatch.setattr(provider_check, "decision_noise", lambda *_: noise)
+
+    done = providers.check()
+
+    assert re.search(r"^\| route \|.*±0\.0141 \|", done.output, re.M), done.output
+    assert re.search(r"^\| noul \|.*±0\.0283 \|", done.output, re.M)
 
 
 # --- the workflow file ---
@@ -446,6 +594,8 @@ def test_it_runs_weekly_and_never_beside_a_live_tier_run(workflow):
     assert re.fullmatch(r"\d+ \d+ \* \* [0-6]", schedule["cron"])
     live_tier = yaml.safe_load((ROOT / ".github/workflows/live-tier.yml").read_text())
     assert workflow["concurrency"] == live_tier["concurrency"]
+    # Otherwise a run that starts to wait cancels the one that already waits
+    assert workflow["concurrency"]["queue"] == "max"
 
 
 def test_it_can_only_read_and_its_actions_are_pinned(workflow):

@@ -15,6 +15,8 @@ on:
 concurrency:
   # The Live Tier's: they share the provider rate limits
   group: live-tier
+  # Without it, this run would cancel a Live Tier run that is waiting
+  queue: max
   cancel-in-progress: false
 
 permissions:
@@ -24,7 +26,7 @@ jobs:
   provider-check:
     name: Ask the Providers Again
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

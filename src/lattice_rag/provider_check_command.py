@@ -14,7 +14,7 @@ import click
 from lattice_rag.eval_command import EXIT_NOT_DECIDED, baseline_option, crash_is_no_result
 
 if TYPE_CHECKING:
-    from lattice_rag.config import ModelSpec
+    from lattice_rag.config import AppConfig, ModelSpec
     from lattice_rag.eval.gate import Baseline
     from lattice_rag.eval.gold_set import GoldSet
     from lattice_rag.eval.provider_check import Outcome
@@ -45,13 +45,15 @@ def check_providers(baseline: Path, dataset: Path, summary: Path | None) -> None
 
     Finds out whether a provider changed a model under the same name, which replayed results
     would hide. Spends quota: at most 20,000 generation tokens, usually about 12,000. Changes no
-    file. Uses the published recording, and does nothing until the baseline has one.
+    file. Uses the published recording. Does nothing for a version 2 baseline, which has none.
 
     \b
-    Exit codes: 0 no change, or no published recording to check yet
+    Exit codes: 0 no change, or a version 2 baseline
                 1 a provider moved: another model name, or scores beyond the limit
-                2 the check was refused: a missing key, or a file it cannot use
-                3 incomplete: a quota, the token cap or a failing provider stopped it
+                2 the check was refused: a missing key, no published recording, or a
+                  file it cannot use
+                3 incomplete: a quota, the token cap or a failing provider stopped it, or no
+                  query of some Route could be asked
                 4 the check crashed
     """
     import asyncio
@@ -74,12 +76,17 @@ def check_providers(baseline: Path, dataset: Path, summary: Path | None) -> None
 
     try:
         measured = load_baseline(baseline)
-        if measured.sampled is None or measured.sampled.recording.published is None:
+        if measured.sampled is None:
             tell(
                 "# Provider check: nothing to check yet\n\n"
-                f"`{baseline.name}` names no published recording, so no provider was asked.\n"
+                f"`{baseline.name}` is a version 2 baseline, which has no recording to ask again.\n"
             )
             return
+        if measured.sampled.recording.published is None:
+            raise click.UsageError(
+                f"{baseline} names no published recording, so there is nothing to ask again. "
+                "Publish it with `lattice-rag publish-recording`, then commit the updated baseline."
+            )
         config = load_config(require_typesafe=False)
         model = named_eval_model(measured.sampled.pinned_model, os.environ)
         missing = [] if config.typesafe_api_key else ["TYPESAFE_API_KEY"]
@@ -92,7 +99,7 @@ def check_providers(baseline: Path, dataset: Path, summary: Path | None) -> None
         with tempfile.TemporaryDirectory() as scratch:
             fetched, _ = fetch_recording(baseline, Path(scratch) / "recording.jsonl")
             recording = EvalRecording(fetched, may_call=frozenset())
-        text, outcome = asyncio.run(_ask_again(measured, recording, gold_set, model))
+        text, outcome = asyncio.run(_ask_again(measured, recording, gold_set, model, config))
     except (BaselineError, GoldSetError, FetchError, NothingToCheckError, FileNotFoundError) as e:
         raise click.UsageError(str(e)) from e
     tell(text)
@@ -101,12 +108,15 @@ def check_providers(baseline: Path, dataset: Path, summary: Path | None) -> None
 
 
 async def _ask_again(
-    measured: Baseline, recording: EvalRecording, gold_set: GoldSet, model: ModelSpec
+    measured: Baseline,
+    recording: EvalRecording,
+    gold_set: GoldSet,
+    model: ModelSpec,
+    config: AppConfig,
 ) -> tuple[str, Outcome]:
     """The report and the outcome of asking the providers again."""
     from typesafe_sdk import AsyncTypeSafeClient
 
-    from lattice_rag.config import load_config
     from lattice_rag.eval import provider_check
     from lattice_rag.eval.cost import TokenBudget
     from lattice_rag.eval.pinned_model import PinnedModel
@@ -118,7 +128,6 @@ async def _ask_again(
         sampled, measured.known_good or [], recording, gold_set
     )
     noise = provider_check.decision_noise(sampled, recording)
-    config = load_config(require_typesafe=False)
     budget = TokenBudget(TOKEN_CAP, recording.token_estimator(model.provider, model.model))
     adapter = ADAPTERS[model.provider](model, config)
     pinned = PinnedModel(model.provider, model.model, adapter, budget=budget)
@@ -128,4 +137,4 @@ async def _ask_again(
     finally:
         await jev.aclose()
     text = provider_check.report(results, queries, budget.spent)
-    return text, provider_check.overall(results)
+    return text, provider_check.overall(results, queries)

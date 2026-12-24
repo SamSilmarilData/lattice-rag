@@ -40,8 +40,10 @@ on:
         default: false
 
 concurrency:
-  # One at a time: runs share the provider rate limits
+  # One at a time: runs share the provider rate limits, also with provider-check.yml
   group: live-tier
+  # Without it, a run that starts to wait cancels the one already waiting
+  queue: max
   cancel-in-progress: false
 
 permissions: {}

@@ -408,7 +408,8 @@ def test_it_only_runs_when_a_person_starts_it_and_one_at_a_time(workflow):
 
     assert set(triggers) == {"workflow_dispatch"}
     assert set(triggers["workflow_dispatch"]["inputs"]) == INPUTS
-    assert workflow["concurrency"] == {"group": "live-tier", "cancel-in-progress": False}
+    shared = {"group": "live-tier", "queue": "max", "cancel-in-progress": False}
+    assert workflow["concurrency"] == shared
 
 
 def test_the_offered_replay_modes_and_token_cap_are_the_commands_own(workflow):

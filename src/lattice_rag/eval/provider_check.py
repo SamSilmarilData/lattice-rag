@@ -13,6 +13,7 @@ where it kept every candidate can be checked.
 from __future__ import annotations
 
 import contextlib
+import math
 import statistics
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -115,12 +116,21 @@ class CheckedQuery:
     item: GoldQuery
     chunks: list[dict[str, Any]]
     answer: Entry  # Sample 0's; the other Sample sent the same request
-    judgments: list[_Question]  # one per Sample
-    route: _Question
-    noul: _Question
-    # The score of the Route decision, and of the Noul one, in each Sample
-    recorded_route: list[float]
-    recorded_noul: list[float]
+    # One of each per Sample. The Route and Noul requests are the same in every Sample
+    judgments: list[_Question]
+    routes: list[_Question]
+    nouls: list[_Question]
+
+    @property
+    def route(self) -> Route:
+        """The Route that Jev chose in Sample 0."""
+        return _route_chosen(self.routes[0].recorded)
+
+    def recorded_routes(self) -> list[float]:
+        return [_route_score(recorded_response(r.recorded), self.route) for r in self.routes]
+
+    def recorded_nouls(self) -> list[float]:
+        return [_noul_score(recorded_response(n.recorded)) for n in self.nouls]
 
     async def scores(self, judgment: SystemOneResponse) -> dict[str, float]:
         """The metrics that ``judgment`` comes to, after the contradiction veto."""
@@ -135,6 +145,10 @@ async def _judge(client: Any, item: GoldQuery, chunks: list[dict[str, Any]], ans
         ground_truth=item.reference_answer,
         metrics=metrics_for_slice(item.slice),
     )
+
+
+def _route_chosen(decision: Entry) -> Route:
+    return cast("Route", recorded_response(decision).choices["route"].choice)
 
 
 def _route_score(response: SystemOneResponse, chosen: str) -> float:
@@ -177,13 +191,12 @@ async def choose_queries(
         decisions = _decisions(requests[item.id], recording)
         if not {RecordKind.ROUTE, RecordKind.NOUL} <= decisions.keys():
             continue
-        route = recorded_response(decisions[RecordKind.ROUTE][0]).choices["route"].choice
-        if not room.get(cast("Route", route)):
+        if not room.get(_route_chosen(decisions[RecordKind.ROUTE][0])):
             continue
-        query = await _checkable(item, requests[item.id], decisions, route, recording)
+        query = await _checkable(item, requests[item.id], decisions, recording)
         if query is not None:
             chosen.append(query)
-            room[cast("Route", route)] -= 1
+            room[query.route] -= 1
     if not chosen:
         raise NothingToCheckError(
             "None of the baseline's Known-Good Queries can be asked again. If the prompts, the "
@@ -196,7 +209,6 @@ async def _checkable(
     item: GoldQuery,
     sent: QueryRequests,
     decisions: Mapping[RecordKind, list[Entry]],
-    route: str,
     recording: EvalRecording,
 ) -> CheckedQuery | None:
     answers = [recording.lookup(key) for key in sent.generation if key is not None]
@@ -206,33 +218,26 @@ async def _checkable(
     # candidates
     texts = evidence_texts(_user_turn(answers[0].request))
     chunks: list[dict[str, Any]] = [{"text": text} for text in texts]
-    asked_route = await _rebuilt(
-        decisions[RecordKind.ROUTE][0], lambda jev: QueryRouter(jev).route_query(item.query)
-    )
-    asked_noul = await _rebuilt(
-        decisions[RecordKind.NOUL][0],
-        lambda jev: ContextGuardrail(ts_client=jev).filter_chunks(item.query, chunks),
-    )
+    routes = [
+        await _rebuilt(entry, lambda jev: QueryRouter(jev).route_query(item.query))
+        for entry in decisions[RecordKind.ROUTE]
+    ]
+    nouls = [
+        await _rebuilt(
+            entry, lambda jev: ContextGuardrail(ts_client=jev).filter_chunks(item.query, chunks)
+        )
+        for entry in decisions[RecordKind.NOUL]
+    ]
     judgments = []
     for answer, key in zip(answers, sent.judgments, strict=True):
         judgment = recording.lookup(key)
         assert answer is not None and judgment is not None, "a baseline's recording holds them"
         judge = partial(_judge, item=item, chunks=chunks, answer=answer.response["answer"])
         judgments.append(await _rebuilt(judgment, judge))
-    rebuilt = [j for j in judgments if j is not None]
-    if asked_route is None or asked_noul is None or len(rebuilt) != len(judgments):
+    whole = [[q for q in asked if q is not None] for asked in (judgments, routes, nouls)]
+    if any(len(asked) != len(sent.judgments) for asked in whole):
         return None
-    routes = [recorded_response(e) for e in decisions[RecordKind.ROUTE]]
-    return CheckedQuery(
-        item=item,
-        chunks=chunks,
-        answer=answers[0],
-        judgments=rebuilt,
-        route=asked_route,
-        noul=asked_noul,
-        recorded_route=[_route_score(r, route) for r in routes],
-        recorded_noul=[_noul_score(recorded_response(e)) for e in decisions[RecordKind.NOUL]],
-    )
+    return CheckedQuery(item, chunks, answers[0], *whole)
 
 
 def _user_turn(request: Mapping[str, Any]) -> str:
@@ -277,6 +282,10 @@ class ScoreShift:
     queries: int
     # What moved most, and how far: one contradiction veto can move the mean past the limit
     largest: tuple[str, float]
+    # The standard deviation of the single changes, and what the noise makes it without a real
+    # change. Shifts that cancel out show here, and so does a wrong noise figure
+    spread: float
+    expected_spread: float
 
     @property
     def beyond_limit(self) -> bool:
@@ -294,7 +303,9 @@ def _shift(score: str, recorded: Scores, now: Scores, noise: float) -> ScoreShif
     moves = {q: query_difference(recorded[q], now[q]) for q in recorded if now.get(q)}
     largest = max(moves.items(), key=lambda move: abs(move[1]))
     limit = SHIFT_LIMIT * found.standard_error
-    return ScoreShift(score, found.mean, limit, found.queries, largest)
+    spread = statistics.stdev(moves.values()) if len(moves) > 1 else 0.0
+    expected = found.standard_error * math.sqrt(found.queries)
+    return ScoreShift(score, found.mean, limit, found.queries, largest, spread, expected)
 
 
 def _metric(metric: str, scores: Mapping[str, Sequence[Mapping[str, float]]]) -> Scores:
@@ -308,6 +319,9 @@ class Outcome(StrEnum):
     UNCHANGED = "no change"
     MOVED = "moved"
     INCOMPLETE = "incomplete"
+
+
+_UNNAMED: Final = "It no longer names its model in every response, so a new one could go unseen."
 
 
 @dataclass
@@ -337,6 +351,8 @@ class ProviderResult:
     def saw(self, model: str | None) -> None:
         if model is not None:
             self.models.add(model)
+        elif self.recorded_models and _UNNAMED not in self.notes:
+            self.notes.append(_UNNAMED)
 
 
 def _failure(error: Exception) -> str:
@@ -365,7 +381,7 @@ async def _check_jev(
     queries: Sequence[CheckedQuery], noise: DecisionNoise, jev: SystemOneClient
 ) -> tuple[ProviderResult, dict[str, list[dict[str, float]]]]:
     """Jev's result, and what it says today of each query's recorded answers."""
-    asked = [question for q in queries for question in (q.route, q.noul, *q.judgments)]
+    asked = [question for q in queries for question in (q.routes[0], q.nouls[0], *q.judgments)]
     models = {q.recorded.response_model for q in asked}
     result = ProviderResult("Jev", {m for m in models if m is not None})
     routes: Scores = {}
@@ -380,9 +396,8 @@ async def _check_jev(
 
     try:
         for q in queries:
-            chosen = recorded_response(q.route.recorded).choices["route"].choice
-            routes[q.item.id] = [_route_score(await ask(q.route), chosen)]
-            nouls[q.item.id] = [_noul_score(await ask(q.noul))]
+            routes[q.item.id] = [_route_score(await ask(q.routes[0]), q.route)]
+            nouls[q.item.id] = [_noul_score(await ask(q.nouls[0]))]
             recorded[q.item.id] = [
                 await q.scores(recorded_response(j.recorded)) for j in q.judgments
             ]
@@ -399,8 +414,8 @@ async def _check_jev(
         _shift(metric, _metric(metric, each(recorded)), _metric(metric, each(now)), JUDGE_NOISE)
         for metric in METRICS
     ]
-    recorded_routes = {q.item.id: q.recorded_route for q in queries}
-    recorded_nouls = {q.item.id: q.recorded_noul for q in queries}
+    recorded_routes = {q.item.id: q.recorded_routes() for q in queries}
+    recorded_nouls = {q.item.id: q.recorded_nouls() for q in queries}
     shifts.append(_shift("route", recorded_routes, routes, noise.route))
     shifts.append(_shift("noul", recorded_nouls, nouls, noise.noul))
     result.shifts = [s for s in shifts if s is not None]
@@ -454,21 +469,42 @@ async def _check_generation(
     return result
 
 
-def overall(results: Sequence[ProviderResult]) -> Outcome:
-    """The outcome of the whole check: a provider that moved outweighs one not fully asked."""
+def _by_route(queries: Sequence[CheckedQuery]) -> dict[Route, list[str]]:
+    """The queries asked on each Route that should have some."""
+    return {route: [q.item.id for q in queries if q.route == route] for route in QUERIES}
+
+
+def overall(results: Sequence[ProviderResult], queries: Sequence[CheckedQuery]) -> Outcome:
+    """The outcome of the whole check: a provider that moved outweighs one not fully asked. With
+    no query on some Route, "no change" would claim too much."""
     outcomes = {r.outcome for r in results}
+    if not all(_by_route(queries).values()):
+        outcomes.add(Outcome.INCOMPLETE)
     order = (Outcome.MOVED, Outcome.INCOMPLETE, Outcome.UNCHANGED)
     return next(o for o in order if o in outcomes)
 
 
+def _title(results: Sequence[ProviderResult], queries: Sequence[CheckedQuery]) -> str:
+    worst = overall(results, queries)
+    if worst is Outcome.UNCHANGED:
+        return worst
+    if who := " and ".join(r.name for r in results if r.outcome is worst):
+        return f"{who} {worst}"
+    unasked = " or ".join(route for route, asked in _by_route(queries).items() if not asked)
+    return f"{worst}, no {unasked} query"
+
+
 def report(results: Sequence[ProviderResult], queries: Sequence[CheckedQuery], tokens: int) -> str:
     """The check in Markdown, each provider on its own."""
-    worst = overall(results)
-    who = " and ".join(r.name for r in results if r.outcome is worst)
+    asked = [
+        f"{route} {len(ids)} of {QUERIES[route]}" + (f" ({', '.join(ids)})" if ids else "")
+        for route, ids in _by_route(queries).items()
+    ]
     lines = [
-        f"# Provider check: {worst if worst is Outcome.UNCHANGED else f'{who} {worst}'}",
+        f"# Provider check: {_title(results, queries)}",
         "",
-        f"Asked again: {', '.join(q.item.id for q in queries)}. Generation tokens: {tokens:,}.",
+        f"Asked {len(queries)} of {sum(QUERIES.values())} queries: {', '.join(asked)}. "
+        f"Generation tokens: {tokens:,}.",
     ]
     for r in results:
         lines += ["", f"## {r.name}: {r.outcome}", ""]
@@ -482,16 +518,18 @@ def report(results: Sequence[ProviderResult], queries: Sequence[CheckedQuery], t
         if r.shifts:
             lines += [
                 "",
-                "| Score | Shift of the mean | Limit | Compared | Largest single change |",
-                "| :--- | ---: | ---: | ---: | :--- |",
+                "| Score | Shift of the mean | Limit | Compared | Spread of single changes "
+                "(expected) | Largest single change |",
+                "| :--- | ---: | ---: | ---: | ---: | :--- |",
             ]
         for s in r.shifts:
             mark = " **beyond the limit**" if s.beyond_limit else ""
             lines.append(
-                f"| {s.score} | {s.mean:+.4f}{mark} | ±{s.limit:.4f} | {s.queries} | "
-                f"{s.largest[0]}: {s.largest[1]:+.4f} |"
+                f"| {s.score} | {s.mean:+z.4f}{mark} | ±{s.limit:.4f} | {s.queries} | "
+                f"{s.spread:.4f} ({s.expected_spread:.4f}) | "
+                f"{s.largest[0]}: {s.largest[1]:+z.4f} |"
             )
-    if worst is not Outcome.UNCHANGED:
+    if overall(results, queries) is not Outcome.UNCHANGED:
         lines += [
             "",
             'What to do: `docs/production-readiness.md`, "The weekly provider check".',
