@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
 import msgspec
 import structlog
@@ -25,7 +25,7 @@ from lattice_rag.eval.gold_set import GoldQuery, GoldSet, gold_set_sha256
 from lattice_rag.eval.hermetic import detect_kernel_class
 from lattice_rag.eval.ledger import DecisionLedger, LedgerEntry, load_ledger_of
 from lattice_rag.eval.pinned_model import PinnedModel
-from lattice_rag.eval.plan import RunPlan
+from lattice_rag.eval.plan import MissingDecision, RunPlan
 from lattice_rag.eval.recording import Entry, EvalRecording
 from lattice_rag.eval.runner import NOT_COMPARABLE_REASONS
 from lattice_rag.ingestion.ingester import DocumentIngester
@@ -67,13 +67,23 @@ class QueryDrift(msgspec.Struct, frozen=True):
     failed: bool = False
     # The baseline has no results for it on this Kernel Class since a change was accepted
     no_entry: bool = False
+    # Keys of the decisions it lacks and of the generation request it leads to. Two checkouts
+    # with the same ones drift alike. Empty where no model is asked, or if it failed
+    requests: list[str] = []
 
 
-class DriftReport(msgspec.Struct, frozen=True):
-    """The queries that a model answers or answered in the baseline, in Gold Set order."""
+class DriftReport(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """The queries that a model answers or answered in the baseline, in Gold Set order.
+    ``lattice-rag drift --output`` writes it."""
 
-    kernel_class: str
-    queries: list[QueryDrift]
+    kernel_class: str | None
+    queries: list[QueryDrift] = []
+    # Every decision the Decision Ledger lacks, for `lattice-rag fill-ledger`
+    missing: list[MissingDecision] = []
+    # Why nothing can be said about any query, if so
+    unknown: str | None = None
+    # The commit it is about, where the environment names one (GitHub Actions)
+    commit: Annotated[str, msgspec.Meta(pattern="^[0-9a-f]{40}$")] | None = None
 
     def with_status(self, *wanted: DriftStatus) -> list[QueryDrift]:
         return [q for q in self.queries if q.status in wanted]
@@ -107,6 +117,11 @@ class DriftReference(msgspec.Struct, frozen=True):
 
 class UnknownDriftError(Exception):
     """Nothing can be said about any query. This is a result, not a failure."""
+
+
+def unknown_drift(reason: str) -> DriftReport:
+    """The report when nothing can be said about any query."""
+    return DriftReport(detect_kernel_class(), unknown=reason)
 
 
 def load_reference(
@@ -189,7 +204,8 @@ async def find_drift(
     plan = RunPlan({q.id: q.expected_route for q in queries}, TokenEstimator())
     with recording.planning(plan):
         found = [await _query_drift(q, orchestrator, pinned, plan, reference) for q in queries]
-    return DriftReport(reference.kernel_class, [q for q in found if q is not None])
+    drifts = [q for q in found if q is not None]
+    return DriftReport(reference.kernel_class, drifts, plan.decisions)
 
 
 async def _query_drift(
@@ -225,7 +241,19 @@ async def _query_drift(
         return None
     else:
         status = DriftStatus.UNCHANGED
-    return QueryDrift(q.id, q.slice, route, status, plan.tokens - before, failed, no_entry)
+    requests = list(plan.requests.get(q.id, ()))
+    if watch.generation_key is not None:
+        requests.append(watch.generation_key)
+    return QueryDrift(
+        query_id=q.id,
+        slice=q.slice,
+        route=route,
+        status=status,
+        tokens=plan.tokens - before,
+        failed=failed,
+        no_entry=no_entry,
+        requests=[] if failed else requests,
+    )
 
 
 def _fell_back(state: PipelineState, orchestrator: RAGOrchestrator) -> bool:
@@ -290,18 +318,26 @@ def drift_lines(report: DriftReport) -> list[str]:
         f"Affected: {len(affected)} of {len(report.queries)} generated queries "
         f"({len(changed)} changed, {len(unresolved)} unresolved)"
     )
+    return lines + drift_notes(report)
+
+
+def drift_notes(report: DriftReport) -> list[str]:
+    """What the affected queries come to, and why some are unresolved."""
+    affected = report.affected
+    notes = []
     if affected:
-        lines.append(f"Answering them again: ~{report.tokens:,} generation tokens per Sample")
+        notes.append(f"Answering them again: ~{report.tokens:,} generation tokens per Sample")
+    unresolved = report.with_status(DriftStatus.UNRESOLVED)
     if any(not (q.no_entry or q.failed) for q in unresolved):
-        lines.append(
+        notes.append(
             "Unresolved: the prompt depends on a decision Jev has not been asked for. Tokens "
             "assume the Expected Route, and every candidate Chunk kept"
         )
     if no_entry := ", ".join(q.query_id for q in affected if q.no_entry):
-        lines.append(
+        notes.append(
             f"No results on this Kernel Class since a change was accepted: {no_entry} (add the "
             "class again with `lattice-rag measure-baseline --add-kernel-class`)"
         )
     if failed := ", ".join(q.query_id for q in affected if q.failed):
-        lines.append(f"Pipeline failed for: {failed} (see the log)")
-    return lines
+        notes.append(f"Pipeline failed for: {failed} (see the log)")
+    return notes
