@@ -81,7 +81,7 @@ lattice-rag/
 │   ├── eval_command.py          # The `lattice-rag eval` command (Live Tier)
 │   ├── compare_command.py       # The `lattice-rag compare-arms` command
 │   ├── accept_command.py        # The `lattice-rag accept-baseline` and `prune-ledger` commands
-│   ├── drift_command.py         # The `lattice-rag drift` command
+│   ├── drift_command.py         # The `lattice-rag drift` and `fill-ledger` commands
 │   ├── recording_command.py     # The `lattice-rag publish-recording` and `fetch-recording` commands
 │   ├── harness.py               # Service graph behind the query, benchmark, eval and drift commands
 │   ├── benchmark.py             # Empirical benchmark engine & SLA verification
@@ -219,6 +219,9 @@ lattice-rag hermetic --dataset eval_dataset.json
 
 # Prompt Drift: which Gold Set queries a change affects, and roughly what answering them again costs (no keys)
 lattice-rag drift
+
+# Ask Jev the decisions a PR's Prompt Drift lacked, from its artifact, on any CPU (needs TYPESAFE_API_KEY)
+lattice-rag fill-ledger drift/drift.json
 
 # Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and the pinned model's key for whatever its recording lacks)
 lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output run.json
