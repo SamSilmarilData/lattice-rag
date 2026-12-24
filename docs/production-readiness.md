@@ -316,21 +316,21 @@ Drift is information: the command exits 0 whatever it finds. It exits 1 when the
 
 **On every PR** (#84), the `hermetic-tier` job runs it after the gate. It needs no secrets, so it runs for forks too, and it posts no comment.
 - **The job summary** shows the counts, the affected queries, the estimated tokens, the Kernel Class and the command to run next. To judge the affected queries of a branch in this repository, you can also start the Live Tier on GitHub.
-- **Drift that is already on `main`** shows too, because the baseline is the reference. Every push to `main` uploads its result. The PR job compares with the newest of the last 10 pushes that has one for the same Kernel Class: a query is already on `main` if `main` sends exactly the same requests for it. Changes merged after that push count as the PR's own. Without such a result, the summary says that inherited drift may be included.
+- **Drift that is already on `main`** shows too, because the baseline is the reference. Every push to `main` uploads its result. The PR job compares with the newest of the last 10 pushes that has one for the same Kernel Class: a changed query is already on `main` if `main` sends exactly the same request for it. If both lack the same decision, the summary says so and still asks for it to be filled in: the PR may use Jev's answer in another way, so its effect is not known yet. Changes merged after that push count as the PR's own. Without such a result, the summary says that inherited drift may be included.
 - **The artifact** `prompt-drift-<kernel class>` holds `drift.json` (`drift --output`), with every decision the ledger lacks as a complete request.
 
 **Filling in missing decisions** turns unresolved queries into changed or unchanged ones. It works on any CPU and needs only `TYPESAFE_API_KEY`:
-1. `gh run download <run id> --name prompt-drift-<kernel class> --dir drift`
-2. `lattice-rag fill-ledger drift/drift.json` asks Jev and adds the answers to the Decision Ledger, marked `"filled": true`. If a call fails, the same command continues.
+1. `gh run download <run id> --name prompt-drift-<kernel class> --dir drift/<run id>`
+2. `lattice-rag fill-ledger drift/<run id>/drift.json` asks Jev and adds the answers to the Decision Ledger, marked `"filled": true`. It leaves out a request that Jev cannot answer, and stops at any other failure; both exit 1 with the reason, and the same command asks for what is left.
 3. Commit the ledger to the PR and look at its next run. A new Route can need a Noul decision that nobody has asked for yet, so a second round is possible.
 
 `drift` counts filled decisions beside the ones the baseline used. They never replace a measured one: `accept-baseline` and `measure-baseline` ask again, and what they record wins. Filling does not cover a new Kernel Class, which needs scores as well (`--add-kernel-class`).
 
 **A result from a fork's PR is untrusted input**, and its requests are sent with your key. So `fill-ledger` refuses the whole file, before it asks anything, unless:
 - it is at most 4 MiB. That is at most 4.2 million input tokens, about $0.18 at the $0.042 per million that #71 quotes;
-- it asks for at most one Route and one Noul decision per Gold Set query, with that query's own text and the questions' usual shape;
+- it asks for at most one Route and one Noul decision per Gold Set query, with that query's own text, and the questions in the router's or guardrail's shape and order;
 - it names this checkout's Jev model;
-- each key is the hash of its request, so an altered request cannot pass for another one in the ledger.
+- each key is the hash of its request, so an altered request cannot pass for another one in the ledger. The hash ignores order, which is why the order is checked as well.
 
 It does not check the Chunk texts or the wording of the questions, because a PR may change both. Run `fill-ledger` from your own checkout, with `--baseline` pointing at the PR's file. Do not run a fork's code with your key in the environment.
 

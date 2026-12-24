@@ -67,9 +67,10 @@ class QueryDrift(msgspec.Struct, frozen=True):
     failed: bool = False
     # The baseline has no results for it on this Kernel Class since a change was accepted
     no_entry: bool = False
-    # Keys of the decisions it lacks and of the generation request it leads to. Two checkouts
-    # with the same ones drift alike. Empty where no model is asked, or if it failed
-    requests: list[str] = []
+    # Keys of the decisions it lacks and of the generation request it leads to: none where no
+    # model is asked, and None if it failed. While a decision is lacking, that generation request
+    # is a guess: the real one depends on the decision and on how the code uses it
+    requests: list[str] | None = None
 
 
 class DriftReport(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -252,7 +253,7 @@ async def _query_drift(
         tokens=plan.tokens - before,
         failed=failed,
         no_entry=no_entry,
-        requests=[] if failed else requests,
+        requests=None if failed else requests,
     )
 
 

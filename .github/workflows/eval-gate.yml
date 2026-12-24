@@ -173,12 +173,14 @@ jobs:
         # Also when drift will be unknown and not need it: the cache is saved once per key, at the
         # end of the first job, and must hold it by then. A cached model is not downloaded again
         continue-on-error: true
+        timeout-minutes: 5
         run: python -c "from lattice_rag.storage.extract import EntityExtractor; EntityExtractor().extract_entities('warmup')"
 
       - name: Fetch main's Prompt Drift
         # Only a push to main counts: a fork's PR can come from a branch called main
         if: github.event_name == 'pull_request'
         continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           KERNEL_CLASS: ${{ steps.kernel.outputs.class }}
@@ -198,6 +200,7 @@ jobs:
       - name: Upload Prompt Drift
         # With the requests to give to `lattice-rag fill-ledger`; from main, also what PRs compare with
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prompt-drift-${{ steps.kernel.outputs.class }}

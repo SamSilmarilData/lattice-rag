@@ -221,7 +221,7 @@ lattice-rag hermetic --dataset eval_dataset.json
 lattice-rag drift
 
 # Ask Jev the decisions a PR's Prompt Drift lacked, from its artifact, on any CPU (needs TYPESAFE_API_KEY)
-lattice-rag fill-ledger drift/drift.json
+lattice-rag fill-ledger drift/<run id>/drift.json
 
 # Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and the pinned model's key for whatever its recording lacks)
 lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output run.json

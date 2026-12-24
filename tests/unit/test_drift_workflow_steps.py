@@ -43,6 +43,13 @@ def test_only_the_drift_command_itself_can_fail_the_job(job):
     assert strict == ["Show Prompt Drift"]
 
 
+def test_no_step_that_uses_the_network_can_stall_the_job(job):
+    assert all(
+        step(job, name)["timeout-minutes"] <= 5
+        for name in ("Load GLiNER", "Fetch main's Prompt Drift", "Upload Prompt Drift")
+    )
+
+
 @pytest.mark.parametrize(("has_result", "downloaded"), [("22 33", "22"), ("33", "33"), ("", None)])
 def test_mains_newest_result_for_this_kernel_class_is_fetched(
     job, tmp_path, has_result, downloaded

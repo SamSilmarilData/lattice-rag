@@ -177,8 +177,8 @@ def fill_ledger(result: Path, baseline: Path, dataset: Path) -> None:
 
     RESULT may come from someone else's pull request, so it is checked before anything is sent:
     its size, that each request is one the router or guardrail would make about a Gold Set
-    query, and the Jev model. Exits 1 if it is refused or a call fails; decisions made before a
-    failed call are kept, and the same command continues.
+    query, and the Jev model. Exits 1 if it is refused or a decision is still missing. Those Jev
+    made are kept, and the same command asks for the rest.
     """
     import asyncio
 
@@ -208,8 +208,8 @@ def fill_ledger(result: Path, baseline: Path, dataset: Path) -> None:
         raise click.ClickException(str(e)) from e
     reused = f", and {done.reused} answered before an accepted change" if done.reused else ""
     click.echo(f"Added to {ledger_beside(baseline)}: {done.asked} decisions from Jev{reused}")
-    if done.failure is not None:
+    if done.failures:
         raise click.ClickException(
-            f"{done.left} of {done.left + done.asked} decisions are still missing. Jev failed on "
-            f"{done.failure}"
+            f"{done.left} of {done.left + done.asked} decisions are still missing. Jev failed on:\n"
+            + "\n".join(done.failures)
         )

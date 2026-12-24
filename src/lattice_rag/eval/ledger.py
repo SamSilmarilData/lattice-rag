@@ -126,7 +126,7 @@ class DecisionLedger:
             where = f"The Decision Ledger {path} is malformed at line {number}"
             try:
                 entry = decoder.decode(line)
-            except msgspec.DecodeError as e:
+            except (msgspec.DecodeError, UnicodeDecodeError) as e:
                 raise LedgerError(f"{where}: {e}") from e
             if not entry.is_consistent():
                 raise LedgerError(f"{where}: its answers are not those of a {entry.kind} request")

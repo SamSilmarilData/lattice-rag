@@ -7,7 +7,8 @@ the one with the key can have different CPUs.
 The list can come from a pull request, so from anyone, and it is asked with the maintainer's key.
 Every request must therefore pass :func:`read_missing` before the first one is sent. What bounds
 the cost is the size of the file. What it can do to the ledger is add entries nobody looks up:
-an entry's key is the hash of what was really asked.
+an entry's key is the hash of what was really asked. The hash does not cover the order, so the
+request must have the order that the router or guardrail gives it.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 import msgspec
+from typesafe_sdk import TypeSafeBadRequestError, TypeSafeUnprocessableEntityError
 
 from lattice_rag.eval.files import staged
 from lattice_rag.eval.gate import load_baseline
@@ -31,6 +33,7 @@ from lattice_rag.eval.ledger import (
     load_ledger_of,
 )
 from lattice_rag.eval.recording import SystemOneClient, answers_every_question, request_key
+from lattice_rag.routing.router import ROUTE_GUIDES
 from lattice_rag.security import sanitize_error_detail
 from lattice_rag.vocabulary import RecordKind, Route
 
@@ -42,6 +45,18 @@ MAX_BYTES: Final = 4 * 1024 * 1024
 
 class FillError(ValueError):
     """The decisions cannot be filled in. Nothing was asked."""
+
+
+class _IncompleteAnswerError(Exception):
+    """Jev did not answer every question."""
+
+
+# These say nothing about the next request, unlike a wrong key, a rate limit or an outage
+_ABOUT_THE_REQUEST: Final = (
+    _IncompleteAnswerError,
+    TypeSafeBadRequestError,
+    TypeSafeUnprocessableEntityError,
+)
 
 
 class _NoulQuestion(msgspec.Struct, frozen=True, forbid_unknown_fields=True, tag="noul"):
@@ -78,15 +93,19 @@ class Request(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             return "it is not about a query of this Gold Set"
         if self.model != model:
             return f"it asks another model than this checkout's {model}"
-        texts = {"query"}
-        shape: dict[str, type] = {"route": _RouteQuestion}
+        texts = ["query"]
+        shape: list[tuple[str, type]] = [("route", _RouteQuestion)]
         if self.kind == "noul":
             chunks = range(len(self.state) - 1)
-            texts |= {f"chunk_{i}" for i in chunks}
-            shape = {f"relevant_{i}": _NoulQuestion for i in chunks}
-        asks = {name: type(q) for name, q in self.questions.items()}
-        if not shape or self.state.keys() != texts or asks != shape:
-            return f"its texts or questions are not those of a {self.kind} request"
+            texts += [f"chunk_{i}" for i in chunks]
+            shape = [(f"relevant_{i}", _NoulQuestion) for i in chunks]
+        asks = [(name, type(q)) for name, q in self.questions.items()]
+        routes = [
+            list(q.criteria) for q in self.questions.values() if isinstance(q, _RouteQuestion)
+        ]
+        in_order = all(r == list(ROUTE_GUIDES) for r in routes)
+        if not shape or list(self.state) != texts or asks != shape or not in_order:
+            return f"its texts or questions, or their order, are not those of a {self.kind} request"
         kind = RecordKind(self.kind)
         # Both kinds are drawn per Sample, and the ledger holds Sample 0
         if self.key != request_key(kind, self.model, self.state, self.wire_questions(), 0):
@@ -102,13 +121,13 @@ class _Result(msgspec.Struct, frozen=True):
 
 @dataclass(frozen=True)
 class Filled:
-    """What :func:`fill_ledger` did. ``failure`` says why it stopped early, if it did."""
+    """What :func:`fill_ledger` did. ``failures`` says why decisions are left, if any are."""
 
     asked: int
     # Answered already, for code from before an accepted change
     reused: int
     left: int
-    failure: str | None = None
+    failures: tuple[str, ...] = ()
 
 
 def read_missing(path: Path, gold_set: GoldSet, model: str) -> list[Request]:
@@ -125,7 +144,7 @@ def read_missing(path: Path, gold_set: GoldSet, model: str) -> list[Request]:
         raise FillError(f"{path} is larger than {MAX_BYTES // 1024**2} MiB.")
     try:
         requests = msgspec.json.decode(content, type=_Result).missing
-    except (msgspec.DecodeError, RecursionError) as e:
+    except (msgspec.DecodeError, UnicodeDecodeError, RecursionError) as e:
         raise FillError(f"{path} is not a result of `lattice-rag drift`: {ascii(str(e))}") from e
     asked = {q.id: q.query for q in gold_set.queries}
     seen: set[tuple[str, str]] = set()
@@ -143,8 +162,9 @@ async def fill_ledger(
     missing: list[Request], baseline_path: Path, client: SystemOneClient | None
 ) -> Filled:
     """Add Jev's decisions on ``missing`` to the Decision Ledger beside the baseline, marked as
-    filled. A decision the ledger holds is not asked again. If a call fails, the answers before
-    it are kept. ``client`` is ``None`` without a key.
+    filled. A decision the ledger holds is not asked again. One that Jev cannot answer is left,
+    and any other failure stops it; the answers so far are kept. ``client`` is ``None`` without a
+    key.
 
     Raises:
         FillError: The baseline is not version 3, or there is something to ask and no key.
@@ -162,19 +182,21 @@ async def fill_ledger(
         raise FillError(f"TYPESAFE_API_KEY is not set, and {len(to_ask)} decisions are missing.")
 
     filled = [msgspec.structs.replace(e, filled=True) for e in left_over]
-    failure = None
+    failures = []
     for request in to_ask:
         assert client is not None, "refused above"
         try:
             filled.append(await _ask(request, client))
         except Exception as e:
-            why = sanitize_error_detail(str(e))
-            failure = f"{request.query_id} ({request.kind}): {type(e).__name__}: {why}"
-            break
+            # Escaped: the message could quote the request
+            why = ascii(sanitize_error_detail(str(e)))
+            failures.append(f"{request.query_id} ({request.kind}): {type(e).__name__}: {why}")
+            if not isinstance(e, _ABOUT_THE_REQUEST):
+                break
     if filled:
         _write(baseline_path, DecisionLedger(filled) | held)
     asked = len(filled) - len(left_over)
-    return Filled(asked, len(left_over), len(to_ask) - asked, failure)
+    return Filled(asked, len(left_over), len(to_ask) - asked, tuple(failures))
 
 
 async def _ask(request: Request, client: SystemOneClient) -> LedgerEntry:
@@ -183,7 +205,7 @@ async def _ask(request: Request, client: SystemOneClient) -> LedgerEntry:
         state=request.state, questions=questions, model=request.model
     )
     if not answers_every_question(response, questions):
-        raise ValueError("Jev left a question unanswered")
+        raise _IncompleteAnswerError("Jev left a question unanswered")
     answers = response.model_dump(mode="json")["answers"]
     kind = RecordKind(request.kind)
     return ledger_entry(request.query_id, kind, request.key, answers, filled=True)

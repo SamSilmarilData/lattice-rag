@@ -12,15 +12,16 @@ import re
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 from click.testing import CliRunner, Result
-from typesafe_sdk import Choice, Noul
+from typesafe_sdk import Choice, Noul, TypeSafeBadRequestError
 
 from lattice_rag import cli
 from lattice_rag.eval.hermetic import _NoEntities
 from tests import drift_workflow
 from tests.unit import test_prompt_drift
-from tests.unit.test_prompt_drift import affected, drift, models
+from tests.unit.test_prompt_drift import _edit_ledger, _refuse, affected, drift, models
 
 pytestmark = pytest.mark.usefixtures("small_gold_sets")
 
@@ -240,6 +241,41 @@ def test_a_measured_answer_beside_a_filled_one_wins(files, jev):
     assert affected(_filled_twice(files, second="measured")) == {"q_risotto": "unresolved"}
 
 
+def test_a_filled_answer_cannot_stand_in_for_a_measured_one(files):
+    """It is another draw than the one behind the baseline's prompt."""
+    _edit_ledger(files, '"kind":"noul"', '"filled":true,"kind":"noul"', "q_risotto")
+
+    result = drift(files)
+
+    assert result.exit_code == 1
+    assert "lacks 1 of the 8 decisions" in result.output
+
+
+@pytest.mark.parametrize("problem", ["refused", "incomplete"])
+def test_a_request_jev_cannot_answer_does_not_hold_up_the_others(files, jev, monkeypatch, problem):
+    monkeypatch.setattr("lattice_rag.routing.router._ROUTER_INSTRUCTIONS", "Pick a Route.")
+    result_of(files)
+    ask = jev.system_one
+
+    async def system_one(self: Any, state: Any, questions: Any, **options: Any) -> Any:
+        answered = await ask(self, state, questions, **options)
+        if "pulsar" not in state["query"].lower() or jev.calls != 1:
+            return answered
+        if problem == "refused":
+            raise TypeSafeBadRequestError(400, "no \x1b[2J", httpx2.Headers())
+        return answered.model_copy(update={"answers": {}})
+
+    monkeypatch.setattr(jev, "system_one", system_one)
+
+    done = fill(files)
+
+    assert done.exit_code == 1
+    assert "1 of 4 decisions are still missing" in done.output
+    assert "q_pulsar (route)" in done.output
+    assert "\x1b" not in done.output
+    assert affected(drift(files)) == {"q_pulsar": "unresolved"}
+
+
 def test_what_jev_answered_before_it_failed_is_kept(files, jev, monkeypatch):
     monkeypatch.setattr("lattice_rag.routing.router._ROUTER_INSTRUCTIONS", "Pick a Route.")
     result_of(files)
@@ -280,6 +316,14 @@ def _other_question(r: Any) -> None:
     r["questions"]["relevant_0"] = {"type": "score", "instructions": "x", "criteria": ["a"]}
 
 
+def _reversed_texts(r: Any) -> None:
+    r["state"] = dict(reversed(r["state"].items()))
+
+
+def _reversed_questions(r: Any) -> None:
+    r["questions"] = dict(reversed(r["questions"].items()))
+
+
 def _extra_question(r: Any) -> None:
     r["questions"]["relevant_99"] = {"type": "noul", "instructions": "x"}
 
@@ -295,6 +339,9 @@ def _extra_question(r: Any) -> None:
         (lambda r: r.update(extra="field"), "not a result"),
         (_other_question, "not a result"),
         (_extra_question, "questions"),
+        # The key does not cover the order, which Jev may be sensitive to
+        (_reversed_texts, "order"),
+        (_reversed_questions, "order"),
         (lambda r: r["state"].update(chunk_0="edited"), "key"),
     ],
 )
@@ -311,6 +358,29 @@ def test_a_tampered_request_is_refused_before_anything_is_asked(files, jev, edit
     assert "\x1b" not in refused.output
     assert jev.calls == 0
     assert (files / "decision_ledger.jsonl").read_bytes() == before
+
+
+def test_reordered_route_criteria_are_refused(files, jev, monkeypatch):
+    monkeypatch.setattr("lattice_rag.routing.router._ROUTER_INSTRUCTIONS", "Pick a Route.")
+    result = result_of(files)
+    question = result["missing"][0]["questions"]["route"]
+    question["criteria"] = dict(reversed(question["criteria"].items()))
+    (files / "drift.json").write_text(json.dumps(result))
+
+    refused = fill(files)
+
+    assert refused.exit_code == 1
+    assert "order" in refused.output
+    assert jev.calls == 0
+
+
+def test_a_file_that_is_not_text_is_refused(files, jev):
+    (files / "drift.json").write_bytes(b'{"missing": "\xff"}')
+
+    refused = fill(files)
+
+    assert refused.exit_code == 1
+    assert "not a result" in refused.output
 
 
 def test_a_decision_asked_twice_or_too_large_a_file_is_refused(files, jev):
@@ -361,8 +431,9 @@ def test_the_summary_shows_counts_queries_cost_class_and_what_to_run(files, monk
     assert "Kernel Class `arm`" in summary
     assert re.search(r"^\| q_risotto \| factoid \| hybrid \| unresolved \| ~\d+ \|$", summary, re.M)
     assert re.search(r"~\d+ generation tokens per Sample", summary)
-    assert "gh run download 123 --name prompt-drift-arm --dir drift" in summary
-    assert "lattice-rag fill-ledger drift/drift.json" in summary
+    assert "gh run download 123 --name prompt-drift-arm --dir drift/123" in summary
+    assert "lattice-rag fill-ledger drift/123/drift.json" in summary
+    assert "your own checkout" in summary
     assert "`main`" not in summary
 
 
@@ -398,20 +469,44 @@ def test_an_unknown_drift_never_reads_as_unaffected(files, monkeypatch):
 
 
 def test_drift_already_on_main_is_told_apart(files, monkeypatch):
-    main = main_result(files, monkeypatch, broken_for="risotto")
+    prompt = "lattice_rag.generation.prompt.SYSTEM_PROMPT"
+    with monkeypatch.context() as merged:
+        merged.setattr(prompt, "Answer briefly.")
+        main = main_result(files, monkeypatch)
+        inherited = summary_of(files, *main)
+    monkeypatch.setattr(prompt, "Answer in one word.")
+    own = summary_of(files, *main)
 
-    inherited = summary_of(files, *main, broken_for="risotto")
-    monkeypatch.setattr("lattice_rag.generation.prompt.SYSTEM_PROMPT", "Answer briefly.")
-    both = summary_of(files, *main, broken_for="risotto")
-
-    assert "1 already on `main` (at `ccccccc`), 0 from this change" in inherited
+    assert "4 already on `main` (at `ccccccc`), 0 from this change" in inherited
     assert re.search(r"^\| q_risotto .*\| yes \|$", inherited, re.M)
     assert "lattice-rag" not in inherited
-    # The new prompt reaches q_risotto too, so it drifts otherwise than on main
-    assert "0 already on `main` (at `ccccccc`), 4 from this change" in both
+    # Changed on both, but not to the same prompt
+    assert "0 already on `main` (at `ccccccc`), 4 from this change" in own
 
 
-@pytest.mark.parametrize("unusable", ["missing", "garbled", "another class", "unknown"])
+@pytest.mark.parametrize("threshold", [0.5, 0.7])
+def test_a_query_unresolved_on_main_too_is_not_called_inherited(files, monkeypatch, threshold):
+    """The same decision is missing, and this change may use Jev's answer otherwise."""
+    main = main_result(files, monkeypatch, broken_for="risotto")
+    monkeypatch.setattr("lattice_rag.routing.guardrail.DEFAULT_GUARDRAIL_THRESHOLD", threshold)
+
+    summary = summary_of(files, *main, broken_for="risotto")
+
+    assert re.search(r"^\| q_risotto .*\| unresolved there too \|$", summary, re.M)
+    assert "what this change does to them is unknown" in summary
+    assert "lattice-rag fill-ledger" in summary
+
+
+def test_a_query_that_failed_on_both_is_not_called_inherited(files, monkeypatch):
+    monkeypatch.setattr("lattice_rag.retrieval.vector_search.HybridSearcher.search", _refuse)
+    main = main_result(files, monkeypatch)
+
+    summary = summary_of(files, *main)
+
+    assert "0 already on `main` (at `ccccccc`), 4 from this change" in summary
+
+
+@pytest.mark.parametrize("unusable", ["missing", "garbled", "not text", "another class", "unknown"])
 def test_without_mains_result_inherited_drift_may_be_included(files, monkeypatch, unusable):
     main = main_result(files, monkeypatch, broken_for="risotto")
     path = Path(main[1])
@@ -420,6 +515,8 @@ def test_without_mains_result_inherited_drift_may_be_included(files, monkeypatch
             path.unlink()
         case "garbled":
             path.write_text("{")
+        case "not text":
+            path.write_bytes(b'{"kernel_class": "\xff"}')
         case "another class":
             path.write_text(path.read_text().replace('"arm"', '"avx2"'))
         case "unknown":
