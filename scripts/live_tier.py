@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,10 @@ def run_eval() -> None:
         *(f"--query={query}" for query in _words("QUERIES")),
         *(f"--slice={name}" for name in _words("SLICES")),
     ]
+    # A cancel or the time limit: the runner sends SIGINT, then SIGTERM, to this process only. Set
+    # here because Python handles no SIGTERM, nor a SIGINT that was ignored when it started
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.default_int_handler)
     said = []
     with subprocess.Popen(
         ["lattice-rag", "eval", *options], stderr=subprocess.PIPE, text=True
@@ -150,8 +155,7 @@ def run_eval() -> None:
                 sys.stderr.flush()
                 said.append(line)
         except KeyboardInterrupt:
-            # A cancel or the time limit. The runner signals only this process, and an eval left
-            # running would pay for calls that the uploaded recording lacks
+            # An eval left running would pay for calls that the uploaded recording lacks
             command.terminate()
             command.wait()
             raise
