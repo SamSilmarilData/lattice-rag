@@ -83,6 +83,7 @@ lattice-rag/
 │   ├── accept_command.py        # The `lattice-rag accept-baseline` and `prune-ledger` commands
 │   ├── drift_command.py         # The `lattice-rag drift` and `fill-ledger` commands
 │   ├── recording_command.py     # The `lattice-rag publish-recording` and `fetch-recording` commands
+│   ├── provider_check_command.py # The `lattice-rag check-providers` command
 │   ├── harness.py               # Service graph behind the query, benchmark, eval and drift commands
 │   ├── benchmark.py             # Empirical benchmark engine & SLA verification
 │   ├── api/
@@ -248,6 +249,10 @@ lattice-rag prune-ledger
 # Publish the recording behind that baseline as a GitHub release asset, or fetch and verify it without credentials
 lattice-rag publish-recording --recording eval_recording-baseline.jsonl
 lattice-rag fetch-recording
+
+# Has Jev or the pinned model changed under the same name? Asks 10 recorded queries again (runs weekly on GitHub;
+# spends about 12k generation tokens, needs both keys and a published recording)
+lattice-rag check-providers
 
 # Compare two Experiment Arms (two `eval --output` reports) per Slice: no keys, no calls; needs a version 3 baseline
 lattice-rag compare-arms graph-off.json graph-on.json

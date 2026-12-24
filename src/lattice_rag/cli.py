@@ -11,6 +11,7 @@ from lattice_rag.compare_command import compare_arms_command
 from lattice_rag.drift_command import fill_ledger, run_drift
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, run_eval
 from lattice_rag.harness import build_harness, close_harness
+from lattice_rag.provider_check_command import check_providers
 from lattice_rag.recording_command import fetch_recording, publish_recording
 
 
@@ -421,6 +422,7 @@ main.add_command(fetch_recording)
 main.add_command(compare_arms_command)
 main.add_command(accept_baseline)
 main.add_command(prune_ledger)
+main.add_command(check_providers)
 
 
 @main.command(name="measure-baseline")

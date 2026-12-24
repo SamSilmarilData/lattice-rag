@@ -300,7 +300,7 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
 
 ### Running the Live Tier on GitHub
 
-`live-tier.yml` (#87) runs `lattice-rag eval` when a person starts it, from the Actions page or with `gh`. It never runs by itself, and one run waits for another. It uses the code, baseline and workflow of the branch it is started on.
+`live-tier.yml` (#87) runs `lattice-rag eval` when a person starts it, from the Actions page or with `gh`. It never runs by itself. Runs wait for each other, and for the weekly provider check, in the order they were started. It uses the code, baseline and workflow of the branch it is started on.
 
 ```bash
 gh workflow run live-tier.yml --ref <branch>                                 # the whole Gold Set
@@ -339,6 +339,44 @@ The baseline is measured on an ARM Mac. GitHub's runners then cover AVX2 and AVX
    Do not push this baseline yet: it names a recording that is not published, so a run on it would have none to fetch.
 4. For the other class, continue from that run's recording: `gh workflow run live-tier.yml --ref <branch> -f resume_run=<run id>`. If it lands on the first class again, it replays everything and spends nothing; start another. Add the second class in the same way.
 5. Publish the second class's recording as 3.1.0: `lattice-rag publish-recording --recording <its eval_recording.jsonl>`. Then commit the baseline and its ledger.
+
+### The weekly provider check
+
+`provider-check.yml` (#88) runs `lattice-rag check-providers` every Monday, and whenever a person starts it (`gh workflow run provider-check.yml`). Replayed results are only valid while the providers still answer alike, and a provider can change a model under the same name. It is the only scheduled workflow that spends quota: about 12,000 generation tokens in 10 requests, and never more than 20,000. It takes turns with the Live Tier, can only read the repository, and never changes the baseline, the Decision Ledger or the published recording.
+
+**What it asks.** It fetches the baseline's published recording and asks 10 of its queries again: the first 8 on `hybrid` and the first 2 on `massive_context`, in Gold Set order, that are Known-Good, sent the same prompt in both Samples, and had every candidate Chunk kept by Noul (the recording does not hold the text of a dropped one). They stay the same until the baseline changes. If fewer qualify, it asks fewer: the report starts with how many it asked on each Route, and the check is incomplete when a Route has none.
+- **Jev** gets both Samples' judgments of each query (20), its Route request and its Noul request.
+- **The Pinned Eval Model** gets the recorded request of each query, exactly as it was sent. Jev judges the new answer. It is compared with the recorded answers *as Jev scores them today*, so a change in Jev does not show up as a change in this model.
+
+Nothing is retrieved, so it needs no local models, and the runner's CPU does not matter.
+
+**What the result means.** The job summary has a section for Jev and one for the Pinned Eval Model.
+
+| Job summary | Exit | Meaning |
+| :--- | :--- | :--- |
+| no change | 0 | No new model name, and every shift is within its limit |
+| nothing to check yet | 0 | The baseline is version 2 (the committed one, until #83). Nothing was asked |
+| *provider* moved | 1 | A response named another model, or the mean of a score shifted, up or down, by more than 2 × its expected standard error |
+| no summary | 2 | Refused: a secret is missing, the baseline's recording is not published (run `publish-recording` and commit the updated baseline) or could not be fetched, or no recorded question can be asked again because the prompts, the questions to Jev or the Gold Set changed. The reason is in the log |
+| *provider* incomplete | 3 | A quota, the token cap or a failing provider stopped it. This says nothing about drift. Start it again later |
+| incomplete, no *Route* query | 3 | No query on that Route qualifies any more, so this check cannot see a change there. Starting it again does not help; the next accepted or measured baseline can |
+| no summary | 4 | The check crashed. See the log |
+
+A changed `system_fingerprint`, or a response that no longer names its model, is reported and never fails the check. A name proves less for Gemini, which names `gemini-3.5-flash-lite` without a version: it can change behind that name, and then only the scores show it.
+
+**The limits.** The expected standard error uses the baseline's noise per query for the Pinned Eval Model, how much the two Samples differ for Route and Noul decisions, and 0.005 for Jev's scores (ADR-0007).
+- **Ten queries reveal only large shifts in generation.** With the noise measured for #83, the mean has to move by 0.08 on faithfulness, 0.03 on context precision, and 0.045 on answer relevance and answer correctness. A smaller change goes unnoticed. The Jev limits are much tighter, 0.003 on the judge's scores.
+- **Check Jev's 0.005 against the first real run.** It comes from only 20 answers. **Spread of single changes** shows how much single scores varied, with what the noise figure predicts in brackets. If the spread of Jev's scores is well above that and nothing else points to a change, correct `JUDGE_NOISE` in `eval/provider_check.py`; until then, do not rely on a red Jev result. A wide spread with a mean near 0 can also be a real change that raises some scores and lowers others.
+- **False alarms are expected.** With no real change, about three weeks in ten are red. One new answer that Jev vetoes for a contradiction is enough. #88 has the calculation and proposes a limit of 3 × the standard error; the maintainer has not decided.
+
+**The schedule can stop.** GitHub disables scheduled workflows in a public repository after 60 days without activity. If no check has run for some weeks, enable it again on the Actions page.
+
+**When a provider moved:**
+1. Read its section. Another **model name** is certain: go to step 3.
+2. If only scores shifted, look at **Largest single change** and at the spread. If one query explains most of the shift, it is probably noise. Start the check once more. If the shift does not come back, stop here. If it does, a real change is more likely but not proven: both runs compare with the same recorded answers, so a false Jev alarm comes back in the same score and direction about one time in five.
+3. Until this is settled, do not trust a Live Tier result that mixes replayed and new answers. If Jev moved, that is any run with a new judgment or decision.
+4. Decide whether to **measure the baseline again from scratch** ("Measuring a baseline from two Samples", above). It is the only remedy, because recorded and new answers now come from different models. `accept-baseline` does not fit: it keeps the old results of unaffected queries.
+5. Write on an issue what moved and what was decided. The check stays red until the new baseline's recording is published.
 
 ### Prompt Drift
 

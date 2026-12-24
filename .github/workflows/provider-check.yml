@@ -1,0 +1,55 @@
+name: Weekly Provider Check
+
+# Asks Jev and the Pinned Eval Model a few of the baseline's recorded questions again (#88).
+# Replayed results are only valid while the providers still answer alike, and a provider can
+# change a model under the same name. This is the only scheduled workflow that spends quota:
+# about 12,000 generation tokens a run, 20,000 at most. It retrieves nothing, so it needs no
+# local models and any CPU will do. What to do when it is red: docs/production-readiness.md
+# section 6, "The weekly provider check".
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  # The Live Tier's: they share the provider rate limits
+  group: live-tier
+  # Without it, this run would cancel a Live Tier run that is waiting
+  queue: max
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  provider-check:
+    name: Ask the Providers Again
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Ask the Providers Again
+        env:
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+          # The baseline names the Pinned Eval Model, and only its provider's key is needed
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: lattice-rag check-providers --summary "$GITHUB_STEP_SUMMARY"
