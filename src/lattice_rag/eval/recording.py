@@ -33,7 +33,7 @@ from typesafe_sdk import ChoiceAnswer, SystemOneResponse
 from lattice_rag.eval.cost import TokenEstimator
 from lattice_rag.eval.current_query import current_query_id, current_sample
 from lattice_rag.eval.pinned_model import PinnedModel, current_watch
-from lattice_rag.eval.plan import RunPlan
+from lattice_rag.eval.plan import MissingDecision, RunPlan
 from lattice_rag.generation.prompt import build_messages
 from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.generation.resilient_synthesizer import PoolMember, ProviderOutcome
@@ -407,6 +407,11 @@ class RecordingTypeSafeClient:
         if plan is not None and self._recording.lookup(key) is None:
             assumed = plan.decide(self.kind, questions)
             if assumed is not None:
+                sent = {name: _wire(q) for name, q in questions.items()}
+                query_id = current_query_id() or ""
+                plan.note_decision(
+                    MissingDecision(query_id, self.kind, key, requested, state, sent)
+                )
                 return assumed
         recorded = self._recording.replay(key, self.kind)
         if recorded is not None:
@@ -493,6 +498,7 @@ class RecordingGenerationClient:
             watch.prompt_key = prompt_key(query, context_chunks, graph_context, max_tokens)
         plan = self._recording.plan
         if plan is not None and self._recording.lookup(key) is None:
+            plan.note_request(key)
             return plan.answer(request)
         recorded = self._recording.replay(key, RecordKind.GENERATION)
         if recorded is not None:

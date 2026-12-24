@@ -81,6 +81,11 @@ def accept(
     return _update("accept-baseline", folder, embedding_service, extractor, *args)
 
 
+def add_class(folder: Path, embedding_service: Any) -> Result:
+    """Add what this checkout sends now on the patched Kernel Class to that baseline."""
+    return _update("measure-baseline", folder, embedding_service, _NoEntities, "--add-kernel-class")
+
+
 def _update(
     command: str, folder: Path, embedding_service: Any, extractor: Any, *args: str
 ) -> Result:
@@ -105,7 +110,8 @@ def _update(
         files += ("--recording", str(folder / "recording.jsonl"))
         run = (*files, "--samples", "2", "--output", report, "--no-fail-on-regression")
         ran = _invoke("eval", *run)
-        assert ran.exit_code == 0, ran.output
+        # 3: no verdict, because the baseline does not cover the class yet
+        assert ran.exit_code == (3 if "--add-kernel-class" in args else 0), ran.output
         return _invoke(command, report, *files, *args)
 
 
