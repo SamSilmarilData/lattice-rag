@@ -265,7 +265,7 @@ def run_eval(
                 1 the gate failed
                 2 the run was refused: a bad option, file or missing key
                 3 the gate was not decided: the run is incomplete, or the baseline
-                  does not cover it (another Kernel Class or Gold Set)
+                  does not cover it (another model, Kernel Class or Gold Set)
                 4 the run crashed
     """
     import asyncio
@@ -339,6 +339,12 @@ def run_eval(
         writable = os.access(target if target.exists() else target.parent, os.W_OK)
         if target.is_dir() or not writable:
             raise click.UsageError(f"--output {output} is not a file that can be written.")
+        read = {"--recording": recording, "--baseline": baseline, "--dataset": dataset}
+        for option, name in read.items():
+            if target.resolve() == Path(name).resolve():
+                raise click.UsageError(
+                    f"--output {output} is the run's {option} file, which it would overwrite."
+                )
 
     keys = load_config(require_typesafe=False)
     graph_mode = GraphContextMode(graph_context) if graph_context else None

@@ -104,6 +104,24 @@ def test_eval_writes_the_report_to_output(mocked_live_eval, tmp_path: Path):
     assert written.results[0].query == "q"
 
 
+@pytest.mark.parametrize("option", ["--recording", "--baseline", "--dataset"])
+def test_a_report_never_overwrites_a_file_the_run_reads(
+    mocked_live_eval, tmp_path: Path, option: str
+):
+    held = tmp_path / "held.json"
+    held.write_bytes((tmp_path / "eval_baseline.json").read_bytes())
+    before = held.read_bytes()
+
+    # The same file under another name for it
+    output = tmp_path / "sub" / ".." / "held.json"
+    (tmp_path / "sub").mkdir()
+    result = CliRunner().invoke(cli.main, ["eval", option, str(held), "--output", str(output)])
+
+    assert result.exit_code == 2, result.output
+    assert f"is the run's {option} file" in result.output
+    assert held.read_bytes() == before
+
+
 def test_eval_draws_samples_and_writes_one_report_for_each(mocked_live_eval, tmp_path: Path):
     out = tmp_path / "run.json"
 
