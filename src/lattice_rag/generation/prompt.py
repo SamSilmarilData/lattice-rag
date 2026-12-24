@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,6 +17,7 @@ __all__ = [
     "SYSTEM_PROMPT",
     "PromptMessages",
     "build_messages",
+    "evidence_texts",
     "graph_for_prompt",
     "graph_triples",
 ]
@@ -120,3 +122,13 @@ def build_messages(
     parts.append(f"<question>\n{_escape(query)}\n</question>")
     system = f"{SYSTEM_PROMPT}\n{GRAPH_RULE}" if graph_context else SYSTEM_PROMPT
     return PromptMessages(system=system, user="\n".join(parts))
+
+
+# No Chunk text holds a "<" of its own, because :func:`_escape` replaces it
+_CHUNK = re.compile(r'<chunk index="\d+" doc=".*?">\n([^<]*)\n</chunk>')
+
+
+def evidence_texts(user: str) -> list[str]:
+    """The Chunk texts in the user turn that :func:`build_messages` built, in order. A text that
+    held the characters ``&lt;`` itself comes back with ``<`` in their place."""
+    return [text.replace("&lt;", "<") for text in _CHUNK.findall(user)]

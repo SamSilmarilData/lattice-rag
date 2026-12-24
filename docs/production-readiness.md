@@ -340,6 +340,40 @@ The baseline is measured on an ARM Mac. GitHub's runners then cover AVX2 and AVX
 4. For the other class, continue from that run's recording: `gh workflow run live-tier.yml --ref <branch> -f resume_run=<run id>`. If it lands on the first class again, it replays everything and spends nothing; start another. Add the second class in the same way.
 5. Publish the second class's recording as 3.1.0: `lattice-rag publish-recording --recording <its eval_recording.jsonl>`. Then commit the baseline and its ledger.
 
+### The weekly provider check
+
+`provider-check.yml` (#88) runs `lattice-rag check-providers` every Monday, and whenever a person starts it (`gh workflow run provider-check.yml`). Replayed results are only valid while the providers still answer alike, and a provider can change a model under the same name. It is the only scheduled workflow that spends quota: about 12,000 generation tokens in 10 requests, and never more than 20,000. It takes turns with the Live Tier, can only read the repository, and never changes the baseline, the Decision Ledger or the published recording.
+
+**What it asks.** It fetches the baseline's published recording and asks 10 of its queries again: the first 8 on `hybrid` and the first 2 on `massive_context`, in Gold Set order, that are Known-Good, sent the same prompt in both Samples, and had every candidate Chunk kept by Noul (the recording does not hold the text of a dropped one). They stay the same until the baseline changes. If fewer qualify, it asks fewer; the report names them.
+- **Jev** gets both Samples' judgments of each query (20), its Route request and its Noul request.
+- **The Pinned Eval Model** gets the recorded request of each query, exactly as it was sent. Jev judges the new answer. It is compared with the recorded answers *as Jev scores them today*, so a change in Jev does not show up as a change in this model.
+
+Nothing is retrieved, so it needs no local models, and the runner's CPU does not matter.
+
+**What the result means.** The job summary has a section for Jev and one for the Pinned Eval Model.
+
+| Job summary | Exit | Meaning |
+| :--- | :--- | :--- |
+| no change | 0 | Same model names, and every shift is within its limit |
+| nothing to check yet | 0 | The baseline is version 2 (the committed one, until #83), or its recording is not published. Nothing was asked |
+| *provider* moved | 1 | A response named another model, or the mean of a score shifted, up or down, by more than 2 × its expected standard error |
+| refused | 2 | A secret is missing, the recording could not be fetched, or no recorded question can be asked again because the prompts, the questions to Jev or the Gold Set changed. The reason is in the log |
+| *provider* incomplete | 3 | A quota, the token cap or a failing provider stopped it. This says nothing about drift. Start it again later |
+| no summary | 4 | The check crashed. See the log |
+
+A changed `system_fingerprint` is reported and never fails the check.
+
+**The limits.** The expected standard error uses the baseline's noise per query for the Pinned Eval Model, how much the two Samples differ for Route and Noul decisions, and 0.005 for Jev's scores (ADR-0007).
+- **Ten queries reveal only large shifts in generation.** With the noise measured for #83, the mean has to move by 0.08 on faithfulness, 0.03 on context precision, and 0.045 on answer relevance and answer correctness. A smaller change goes unnoticed. The Jev limits are much tighter, 0.003 on the judge's scores.
+- **False alarms are expected.** With no real change, about three weeks in ten are red. One new answer that Jev vetoes for a contradiction is enough. #88 has the calculation and proposes a limit of 3 × the standard error; the maintainer has not decided.
+
+**When a provider moved:**
+1. Read its section. Another **model name** is certain: go to step 3.
+2. If only scores shifted, look at **Largest single change**. If one query explains most of the shift, it is probably noise. Start the check once more. A real change shows again, in the same score and direction. If it does not, stop here.
+3. Until this is settled, do not trust a Live Tier result that mixes replayed and new answers. If Jev moved, that is any run with a new judgment or decision.
+4. Decide whether to **measure the baseline again from scratch** ("Measuring a baseline from two Samples", above). It is the only remedy, because recorded and new answers now come from different models. `accept-baseline` does not fit: it keeps the old results of unaffected queries.
+5. Write on an issue what moved and what was decided. The check stays red until the new baseline's recording is published.
+
 ### Prompt Drift
 
 `lattice-rag drift` (#82, ADR-0007) shows which Gold Set queries a change affects before any quota is spent. It needs no keys, and no network once the local models are cached. It rebuilds each query's generation request from the code and the Decision Ledger, and compares its hash with the one the baseline recorded on this Kernel Class:

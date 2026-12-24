@@ -18,6 +18,12 @@ def query_difference(baseline: Sequence[float], candidate: Sequence[float]) -> f
     return statistics.fmean(candidate) - statistics.fmean(baseline)
 
 
+def sample_noise(draws: Iterable[Sequence[float]]) -> float:
+    """The standard deviation of one query's score between Samples, from each query's scores."""
+    # The mean of the variances, not of the deviations: it is what a standard error adds up
+    return math.sqrt(statistics.fmean(statistics.variance(d) for d in draws))
+
+
 def mean_difference(
     queries: Iterable[str],
     baseline: Mapping[str, Sequence[float]],

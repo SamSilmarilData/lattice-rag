@@ -416,7 +416,7 @@ class RecordingTypeSafeClient:
         recorded = self._recording.replay(key, self.kind)
         if recorded is not None:
             self._used(key)
-            return _response_of(recorded)
+            return recorded_response(recorded)
 
         if self._client is None:
             raise UnresolvedRequestError(self.kind)
@@ -549,6 +549,7 @@ class RecordingGenerationClient:
         )
 
 
-def _response_of(entry: Entry) -> SystemOneResponse:
+def recorded_response(entry: Entry) -> SystemOneResponse:
+    """What Jev answered to a recorded Route, Noul or judgment request."""
     body = {"model": entry.response_model, "usage": entry.usage, "answers": entry.response}
     return SystemOneResponse.model_validate_json(msgspec.json.encode(body))

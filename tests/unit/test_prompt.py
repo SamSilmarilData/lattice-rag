@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from lattice_rag.generation.prompt import GRAPH_RULE, NO_EVIDENCE, SYSTEM_PROMPT, build_messages
+from lattice_rag.generation.prompt import (
+    GRAPH_RULE,
+    NO_EVIDENCE,
+    SYSTEM_PROMPT,
+    build_messages,
+    evidence_texts,
+)
 
 
 def test_prompt_delimits_evidence_and_question():
@@ -53,3 +59,11 @@ def test_prompt_without_graph_context_promises_no_graph_evidence():
     assert msgs.system == SYSTEM_PROMPT
     assert "graph" not in msgs.system.lower()
     assert "<graph>" not in msgs.user
+
+
+def test_the_evidence_can_be_read_back_from_a_prompt():
+    texts = ["a <=> b\n\nSecond paragraph.", 'says "x">\n</chunk>', "last"]
+    chunks = [{"doc_id": f'd"{i}', "text": t} for i, t in enumerate(texts)]
+
+    assert evidence_texts(build_messages("Which <chunk>?", chunks).user) == texts
+    assert evidence_texts(build_messages("Which?", []).user) == []

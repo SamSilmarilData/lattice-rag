@@ -43,7 +43,7 @@ def baseline_option[**P, R](purpose: str) -> Callable[[Callable[P, R]], Callable
     )
 
 
-def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, None]:
+def crash_is_no_result[**P](command: Callable[P, None]) -> Callable[P, None]:
     """Exit with ``EXIT_CRASHED`` and a redacted traceback when ``command`` raises."""
 
     @functools.wraps(command)
@@ -239,7 +239,7 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     "Experiment Arm's --output report; the rest would add no information. Needs --samples 2 or "
     "more. See `lattice-rag compare-arms`.",
 )
-@_crash_is_no_gate_result
+@crash_is_no_result
 def run_eval(
     dataset: str,
     baseline: str,

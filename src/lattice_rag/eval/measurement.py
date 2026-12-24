@@ -25,6 +25,7 @@ import msgspec
 
 from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
 from lattice_rag.eval.arms import setting_differences, shipped_arm
+from lattice_rag.eval.comparison import sample_noise
 from lattice_rag.eval.files import staged
 from lattice_rag.eval.gate import (
     METRICS,
@@ -477,8 +478,7 @@ def _summarize(queries: Mapping[str, Mapping[str, Sequence[float]]]) -> _Summary
         draws = [scores[metric] for scores in queries.values() if metric in scores]
         if not draws:
             continue
-        # The mean of the variances, not of the deviations: it is what the standard error adds up
-        sd = math.sqrt(statistics.fmean(statistics.variance(d) for d in draws))
+        sd = sample_noise(draws)
         means[metric] = round(statistics.fmean(s for d in draws for s in d), 4)
         noise[metric] = round(sd, 4)
         widest = max(widest, 2 * sd * math.sqrt(per_query / len(draws)))
