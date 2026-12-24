@@ -31,6 +31,7 @@ The Live Tier and Prompt Drift stay advisory (ADR-0002).
 
 ## Considered Options
 
+- **Redraw weak answers in Eval Jobs too:** one unlucky answer would no longer fail a job. But a job has no token cap, so its cost would grow with every weak answer, and its Model Pool could answer a redraw with another model than the first. Decided 2026-12-24: a job draws once, and `lattice-rag eval` confirms a failure.
 - **Keep evaluating the whole Model Pool:** timing decides which model answers, so two runs of identical code measure different mixes. Swapping `gpt-oss-120b` for qwen on the same prompts moved answer relevance by 0.053, more than the 0.03 tolerance.
 - **Identify a request by query id and a hand-kept prompt version:** someone forgets to bump the version, and a stale answer is replayed as a result.
 - **Key Noul per Chunk:** more reuse, but unsound, for the reason in decision 2.

@@ -80,6 +80,9 @@ lattice-rag/
 │   ├── cli.py                   # Command-line interface (Click)
 │   ├── eval_command.py          # The `lattice-rag eval` command (Live Tier)
 │   ├── compare_command.py       # The `lattice-rag compare-arms` command
+│   ├── accept_command.py        # The `lattice-rag accept-baseline` and `prune-ledger` commands
+│   ├── drift_command.py         # The `lattice-rag drift` command
+│   ├── recording_command.py     # The `lattice-rag publish-recording` and `fetch-recording` commands
 │   ├── harness.py               # Service graph behind the query, benchmark, eval and drift commands
 │   ├── benchmark.py             # Empirical benchmark engine & SLA verification
 │   ├── api/

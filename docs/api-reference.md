@@ -159,6 +159,7 @@ interface EvalJobResponse {
 // it does not apply to the query's Slice (chitchat: relevance + correctness only;
 // unanswerable: faithfulness + correctness only), or the query failed and was never judged.
 interface EvalQueryResult {
+  queryId: string | null;            // Gold Set id
   query: string;                     // Evaluated benchmark query
   passed: boolean;                   // Judged, and every judged metric >= its pass threshold
   faithfulness: number | null;       // Answer vs retrieved context; 0.0 on a contradiction veto
@@ -166,8 +167,9 @@ interface EvalQueryResult {
   answerRelevance: number | null;    // Answer vs the query
   answerCorrectness: number | null;  // Answer vs the Gold Set reference answer
   // Set when the query failed; it is then not judged. provider_degraded: no Model Pool member
-  // answered, even after one retry
-  error: "pipeline_error" | "judge_error" | "provider_degraded" | null;
+  // answered, even after one retry. no_answer_text: the pinned model answered without text
+  // (`lattice-rag eval` only)
+  error: "pipeline_error" | "judge_error" | "provider_degraded" | "no_answer_text" | null;
   // Provider that generated the answer; null when nothing was generated
   // (pipeline error, chitchat, cache hit)
   provider: "groq" | "gemini" | "cloudflare" | "redis_faq" | "offline" | null;
@@ -226,6 +228,11 @@ interface EvalRunResponse {
   routeAccuracyUnverified: number;     // Not scored: Jev could not route, the fallback Route was used
   routeAccuracyErrored: number;        // Not scored: the pipeline failed, no Route was chosen
   misroutes: Misroute[];               // Scored queries off their Expected Route
+  answersByModel: Record<string, number>;  // Model Mix: answers per model ("provider:model"), most first
+  pinnedModel: string | null;          // The one model of a `lattice-rag eval` run; null for Eval Jobs
+  floorRule: "known_good" | "any_query";  // Which queries fail the gate below the floor
+  floorFailures: string[];             // Gold Set ids that failed the floor
+  knownWeak: string[];                 // Below the floor but not Known-Good; reported, never fail
   graphRecall: number | null;          // Mean per-query Graph Recall; null if no query was scored
   graphRecallBySlice: Record<Slice, number>;  // Same, per Slice (only Slices with a scored query)
   graphRecallScored: number;           // Queries with expected entities whose pipeline ran
@@ -242,7 +249,7 @@ interface EvalRunResponse {
   goldSetSha256: string | null;        // Hash of the Gold Set's content
   comparison: "valid" | "other_model" | "unknown_kernel_class" | "partial_kernel_class" | "other_gold_set";  // Whether the baseline's scores apply to this run
   metricDifferences: Record<string, MetricDifference>;  // Version 3 baselines: per metric ("answer_correctness"); empty when not compared
-  redraws: EvalQueryResult[];          // Further Samples of changed Known-Good Queries below the floor; always empty for Eval Jobs
+  redraws: EvalQueryResult[];          // Further Samples of changed Known-Good Queries below the floor; always empty for Eval Jobs, so confirm a job that fails only on floorFailures with `lattice-rag eval`
   redrawsPending: string[];            // Known-Good Queries an incomplete run did not finish redrawing; always empty for Eval Jobs
 }
 
