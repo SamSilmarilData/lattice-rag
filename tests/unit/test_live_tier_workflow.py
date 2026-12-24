@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -99,11 +100,14 @@ class Job:
 
 
 @pytest.fixture
-def job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Job:
+def job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Job]:
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     for name in ("RESUME_RUN", "REPLAY", "QUERIES", "SLICES", "TOKEN_CAP"):
         monkeypatch.delenv(name, raising=False)
-    return Job(tmp_path, monkeypatch)
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield Job(tmp_path, monkeypatch)
+    for number, handler in handlers.items():
+        signal.signal(number, handler)
 
 
 # --- prepare: which recording the run works on ---
@@ -456,19 +460,34 @@ def test_what_a_run_paid_for_is_uploaded_however_it_ended(workflow):
     assert limit < workflow["jobs"]["live-tier"]["timeout-minutes"]
 
 
-def test_a_cancelled_eval_has_stopped_before_the_upload_can_start(workflow, job):
+@pytest.mark.parametrize(
+    ("sent", "at_start"),
+    [
+        (signal.SIGINT, signal.SIG_DFL),
+        # As a shell starts a background job; Python then has no handler of its own
+        (signal.SIGINT, signal.SIG_IGN),
+        # What the runner sends when SIGINT has not ended the step
+        (signal.SIGTERM, signal.SIG_DFL),
+    ],
+)
+def test_a_cancelled_eval_has_stopped_before_the_upload_can_start(workflow, job, sent, at_start):
     """The runner signals only the step's own process, a bash, and goes on once that has ended.
     An eval that outlived it would pay for calls the uploaded recording lacks."""
     job.command("python", f'exec "{sys.executable}" "$@"')
     job.command("lattice-rag", "echo $$ >&2; exec sleep 60")
     (job.folder / "scripts").symlink_to(ROOT / "scripts")
     (job.folder / "step.sh").write_text(steps_of(workflow, "live-tier")["Run the Live Tier"]["run"])
-    step = subprocess.Popen(["bash", "-e", "step.sh"], stderr=subprocess.PIPE, text=True)
+    step = subprocess.Popen(
+        ["bash", "-e", "step.sh"],
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=lambda: signal.signal(signal.SIGINT, at_start),
+    )
     assert step.stderr is not None
     # Passed on by the step, so it is past starting the eval
     eval_pid = int(step.stderr.readline())
     try:
-        step.send_signal(signal.SIGINT)
+        step.send_signal(sent)
         assert step.wait(timeout=7) != 0
 
         with pytest.raises(ProcessLookupError):
