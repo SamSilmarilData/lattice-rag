@@ -105,7 +105,8 @@ jobs:
           QUERIES: ${{ inputs.queries }}
           SLICES: ${{ inputs.slices }}
           REPLAY: ${{ inputs.replay }}
-        run: python scripts/live_tier.py eval
+        # exec: the runner signals a cancel to the shell, which would not pass it on
+        run: exec python scripts/live_tier.py eval
 
       - name: Upload the Eval Recording
         if: ${{ always() }}

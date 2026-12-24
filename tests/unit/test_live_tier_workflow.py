@@ -5,10 +5,12 @@ the parsed workflow file.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -116,20 +118,8 @@ def test_without_any_recording_the_run_starts_a_new_one(job):
     assert job.output.read_text() == "source=none: a new recording\n"
 
 
-def test_a_recording_on_the_dispatched_branch_is_where_the_run_starts(job):
-    Path("eval_recording.jsonl").write_text("supplied\n")
-
-    assert job.run("prepare") == 0
-
-    assert WORKING.read_text() == "supplied\n"
-    # The working copy grows; the supplied file is not touched
-    assert not WORKING.samefile("eval_recording.jsonl")
-    assert "eval_recording.jsonl on main" in job.output.read_text()
-
-
 def test_naming_a_run_continues_its_recording(job):
     job.earlier_run()
-    Path("eval_recording.jsonl").write_text("supplied\n")
 
     assert job.run("prepare", RESUME_RUN=" 123 ") == 0
 
@@ -179,7 +169,6 @@ def test_a_run_whose_recording_cannot_be_downloaded_stops_the_job(job, capsys):
 
 def test_a_refresh_ignores_every_recording_and_cannot_resume_one(job, capsys):
     job.earlier_run()
-    Path("eval_recording.jsonl").write_text("supplied\n")
 
     assert job.run("prepare", REPLAY="refresh") == 0
     assert not WORKING.exists()
@@ -192,7 +181,8 @@ def test_running_a_job_again_is_refused_because_it_would_pay_again(job, capsys):
     """The earlier attempt's artifact holds what it paid for: a new dispatch resumes it."""
     assert job.run("prepare", GITHUB_RUN_ATTEMPT="2") == 1
 
-    assert "resume_run=555" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "resume_run=555 if this run uploaded a recording" in said
 
 
 @pytest.fixture
@@ -256,6 +246,14 @@ def test_the_inputs_become_options_and_cannot_add_others(job):
         "--query=--token-cap;$(id)",
         "--slice=factoid",
     ]
+
+
+def test_a_token_cap_that_is_no_number_is_left_for_the_command_to_refuse(job):
+    job.command("lattice-rag", "exit 0")
+
+    job.run("eval", TOKEN_CAP="250,500")
+
+    assert job.calls == [*FIXED, "--token-cap=250,500"]
 
 
 @pytest.mark.parametrize("code", [1, 3, 4])
@@ -458,11 +456,25 @@ def test_what_a_run_paid_for_is_uploaded_however_it_ended(workflow):
     assert limit < workflow["jobs"]["live-tier"]["timeout-minutes"]
 
 
-def test_a_supplied_recording_never_reaches_the_repository_for_good():
-    """One is force-added to a throwaway branch to start a run from it. Merged, it would be
-    where every later run starts."""
-    if not (ROOT / ".git").exists():
-        pytest.skip("not a git checkout")
-    listed = ["git", "ls-files", "*eval_recording*.jsonl"]
-    tracked = subprocess.run(listed, cwd=ROOT, capture_output=True, text=True, check=True)
-    assert tracked.stdout == ""
+def test_a_cancelled_eval_has_stopped_before_the_upload_can_start(workflow, job):
+    """The runner signals only the step's own process, a bash, and goes on once that has ended.
+    An eval that outlived it would pay for calls the uploaded recording lacks."""
+    job.command("python", f'exec "{sys.executable}" "$@"')
+    job.command("lattice-rag", "echo $$ >&2; exec sleep 60")
+    (job.folder / "scripts").symlink_to(ROOT / "scripts")
+    (job.folder / "step.sh").write_text(steps_of(workflow, "live-tier")["Run the Live Tier"]["run"])
+    step = subprocess.Popen(["bash", "-e", "step.sh"], stderr=subprocess.PIPE, text=True)
+    assert step.stderr is not None
+    # Passed on by the step, so it is past starting the eval
+    eval_pid = int(step.stderr.readline())
+    try:
+        step.send_signal(signal.SIGINT)
+        assert step.wait(timeout=7) != 0
+
+        with pytest.raises(ProcessLookupError):
+            os.kill(eval_pid, 0)
+    finally:
+        step.kill()
+        step.stderr.close()
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(eval_pid, signal.SIGKILL)

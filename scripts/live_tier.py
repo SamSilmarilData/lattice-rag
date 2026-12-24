@@ -29,8 +29,6 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/live-tier.yml"
 BASELINE = Path("eval_baseline.json")
-# Where a maintainer puts a recording to start from: committed to the dispatched branch only
-SUPPLIED = Path("eval_recording.jsonl")
 # The one recording the run reads and adds to, and the artifact it is uploaded as
 WORKING = Path("live_tier/eval_recording.jsonl")
 RECORDING_ARTIFACT = "live-tier-recording"
@@ -60,11 +58,12 @@ def _set_output(name: str, value: str) -> None:
 
 def prepare() -> None:
     """Put the recording the run continues at ``WORKING``: that of the run it resumes, else the
-    one supplied on the branch, else the baseline's published one. A refresh gets none."""
+    baseline's published one. A refresh gets none."""
     if _env("GITHUB_RUN_ATTEMPT") not in ("", "1"):
         _refuse(
             "Do not re-run a Live Tier run: it would start without what the first attempt recorded. "
-            f"Dispatch it again with resume_run={_env('GITHUB_RUN_ID')}."
+            "Dispatch it again with the same inputs, and with "
+            f"resume_run={_env('GITHUB_RUN_ID')} if this run uploaded a recording."
         )
     resumed, refresh = _env("RESUME_RUN"), _env("REPLAY") == "refresh"
     if resumed and refresh:
@@ -78,9 +77,6 @@ def prepare() -> None:
     elif resumed:
         _download_recording_of(resumed)
         source = f"run {resumed}"
-    elif SUPPLIED.exists():
-        shutil.copyfile(SUPPLIED, WORKING)
-        source = f"{SUPPLIED} on {_env('GITHUB_REF_NAME')}"
     elif tag := _published_tag():
         fetch = ["lattice-rag", "fetch-recording", "--output", str(WORKING)]
         if subprocess.run(fetch).returncode != 0:
@@ -138,8 +134,8 @@ def run_eval() -> None:
         f"--baseline={BASELINE}",
         f"--recording={WORKING}",
         f"--output={REPORT}",
-        *(f"--replay={mode}" for mode in _words("REPLAY")),
-        *(f"--token-cap={cap}" for cap in _words("TOKEN_CAP")),
+        *([f"--replay={mode}"] if (mode := _env("REPLAY")) else []),
+        *([f"--token-cap={cap}"] if (cap := _env("TOKEN_CAP")) else []),
         *(f"--query={query}" for query in _words("QUERIES")),
         *(f"--slice={name}" for name in _words("SLICES")),
     ]
@@ -148,10 +144,17 @@ def run_eval() -> None:
         ["lattice-rag", "eval", *options], stderr=subprocess.PIPE, text=True
     ) as command:
         assert command.stderr is not None
-        for line in command.stderr:
-            sys.stderr.write(line)
-            sys.stderr.flush()
-            said.append(line)
+        try:
+            for line in command.stderr:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+                said.append(line)
+        except KeyboardInterrupt:
+            # A cancel or the time limit. The runner signals only this process, and an eval left
+            # running would pay for calls that the uploaded recording lacks
+            command.terminate()
+            command.wait()
+            raise
     code = command.returncode
     _set_output("exit_code", str(code))
     if code == 2:
