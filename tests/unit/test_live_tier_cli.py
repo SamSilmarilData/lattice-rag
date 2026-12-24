@@ -15,10 +15,12 @@ from click.testing import CliRunner
 
 from lattice_rag import cli, eval_command
 from lattice_rag.api.dtos import (
+    BaselineComparison,
     EvalCompletion,
     EvalQueryError,
     EvalQueryResult,
     EvalRunResponse,
+    MetricDifference,
     UnresolvedRequest,
 )
 from lattice_rag.config import ModelSpec
@@ -102,6 +104,24 @@ def test_eval_writes_the_report_to_output(mocked_live_eval, tmp_path: Path):
     assert written.results[0].query == "q"
 
 
+@pytest.mark.parametrize("option", ["--recording", "--baseline", "--dataset"])
+def test_a_report_never_overwrites_a_file_the_run_reads(
+    mocked_live_eval, tmp_path: Path, option: str
+):
+    held = tmp_path / "held.json"
+    held.write_bytes((tmp_path / "eval_baseline.json").read_bytes())
+    before = held.read_bytes()
+
+    # The same file under another name for it
+    output = tmp_path / "sub" / ".." / "held.json"
+    (tmp_path / "sub").mkdir()
+    result = CliRunner().invoke(cli.main, ["eval", option, str(held), "--output", str(output)])
+
+    assert result.exit_code == 2, result.output
+    assert f"is the run's {option} file" in result.output
+    assert held.read_bytes() == before
+
+
 def test_eval_draws_samples_and_writes_one_report_for_each(mocked_live_eval, tmp_path: Path):
     out = tmp_path / "run.json"
 
@@ -140,6 +160,60 @@ def test_an_incomplete_sample_outweighs_a_failed_gate(mocked_live_eval):
     ]
 
     assert CliRunner().invoke(cli.main, ["eval", "--samples", "2"]).exit_code == 3
+
+
+@pytest.mark.parametrize(
+    ("comparison", "why"),
+    [
+        (
+            BaselineComparison.UNKNOWN_KERNEL_CLASS,
+            "the baseline does not cover this CPU's Kernel Class",
+        ),
+        (BaselineComparison.OTHER_MODEL, "the baseline was measured with another model"),
+    ],
+)
+@pytest.mark.parametrize("options", [[], ["--no-fail-on-regression"]])
+def test_a_run_that_is_not_comparable_neither_passes_nor_fails(
+    mocked_live_eval, options, comparison, why
+):
+    mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
+        _report(),
+        passed_gate=None,
+        regression_delta=None,
+        comparison=comparison,
+    )
+
+    result = CliRunner().invoke(cli.main, ["eval", *options])
+
+    assert result.exit_code == 3, result.output
+    assert why in result.output
+    assert "GATE NOT DECIDED" in result.output
+    assert "PASSED" not in result.output
+    assert "GATE FAILED" not in result.output
+
+
+def test_a_failed_gate_outweighs_a_sample_that_was_not_decided(mocked_live_eval):
+    undecided = msgspec.structs.replace(
+        _report(), passed_gate=None, comparison=BaselineComparison.OTHER_GOLD_SET
+    )
+    mocked_live_eval.run_evaluation.side_effect = [undecided, _report(passed=False)]
+
+    assert CliRunner().invoke(cli.main, ["eval", "--samples", "2"]).exit_code == 1
+
+
+def test_eval_prints_differences_and_unfinished_redraws(mocked_live_eval):
+    mocked_live_eval.run_evaluation.return_value = msgspec.structs.replace(
+        _report(passed=False),
+        metric_differences={"faithfulness": MetricDifference(-0.05, 0.0685, 4, 1)},
+        completion=EvalCompletion.TOKEN_CAP,
+        redraws_pending=["q2"],
+    )
+
+    result = CliRunner().invoke(cli.main, ["eval"])
+
+    assert "faithfulness: -0.0500 ± 0.0685 (1 of 4 queries changed)" in result.output
+    assert "token cap): 1 redraw not finished: q2" in result.output
+    assert "0 queries not reached" not in result.output
 
 
 @pytest.mark.parametrize("first_lacks_it", [True, False])
@@ -1239,7 +1313,7 @@ def test_a_capped_run_exits_incomplete_and_says_how_to_go_on(
     result = CliRunner().invoke(cli.main, ["eval", "--token-cap", "5000"])
 
     assert result.exit_code == 3
-    assert "token cap): 1 queries not reached: q2" in result.output
+    assert "token cap): 1 query not reached: q2" in result.output
     assert f"Spent 4,500 of 5,000 tokens; the next call could use {refused_call:,}" in result.output
     assert advice in result.output
 

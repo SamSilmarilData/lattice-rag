@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Sequence
 from typing import Any
@@ -87,6 +88,13 @@ _METRIC_QUESTIONS: dict[str, Score] = {
 # Vetoes faithfulness, so it is asked only when faithfulness is judged
 _CONTRADICTION_QUESTION = Noul(instructions=CONTRADICTION_INSTRUCTIONS)
 CONTRADICTION_VETO = 0.40
+
+
+def judge_fingerprint() -> str:
+    """A short hash of what turns an answer into scores: the questions and the veto threshold."""
+    questions = [*_METRIC_QUESTIONS.values(), _CONTRADICTION_QUESTION]
+    asked = [q.model_dump(mode="json") for q in questions]
+    return hashlib.sha256(msgspec.json.encode([asked, CONTRADICTION_VETO])).hexdigest()[:12]
 
 
 class JevEvaluator:
@@ -183,6 +191,7 @@ class JevEvaluator:
 
         # Hard Zero Contradiction Veto: a contradiction of the context zeroes faithfulness
         contradiction_prob: float | None = None
+        vetoed = False
         if "contradiction" in questions:
             contradiction_prob = response.nouls["contradiction"].noul
             if contradiction_prob >= CONTRADICTION_VETO:
@@ -193,6 +202,7 @@ class JevEvaluator:
                     previous_faithfulness=scores["faithfulness"],
                 )
                 scores["faithfulness"] = 0.0
+                vetoed = True
 
         rounded = {m: (round(v, 4) if v is not None else None) for m, v in scores.items()}
         result = EvalQueryResult(
@@ -202,6 +212,7 @@ class JevEvaluator:
             context_precision=rounded["context_precision"],
             answer_relevance=rounded["answer_relevance"],
             answer_correctness=rounded["answer_correctness"],
+            faithfulness_vetoed=vetoed,
         )
         result = msgspec.structs.replace(result, passed=query_passes(result, thresholds))
 

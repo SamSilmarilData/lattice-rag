@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Play, CheckCircle2, XCircle, Search, ArrowUpRight, ChevronDown, ChevronRight, BarChart2, ShieldAlert, Zap, Timer, Activity } from 'lucide-react';
-import { EvalQueryResult, EvalRunResponse, Misroute, EvalJobResponse, BenchmarkRunResponse } from '../types';
+import { BaselineComparison, EvalQueryResult, EvalRunResponse, Misroute, EvalJobResponse, BenchmarkRunResponse } from '../types';
 import { adminFetch } from '../adminKey';
 
 const EVAL_POLL_INTERVAL_MS = 2000;
@@ -255,6 +255,17 @@ const INITIAL_EVAL_DATA: EvalQueryResult[] = [
   }),
 ];
 
+const NOT_COMPARABLE: Record<Exclude<BaselineComparison, 'valid'>, string> = {
+  other_model: 'the baseline was measured with another model (or thinking setting)',
+  unknown_kernel_class: "the baseline does not cover the server CPU's Kernel Class",
+  partial_kernel_class:
+    "the baseline lacks results on the server CPU's Kernel Class for the queries an accepted change affected",
+  other_gold_set: 'the baseline was measured on another Gold Set',
+};
+
+const gateStatus = (passed: boolean | null): string =>
+  passed === null ? 'NOT DECIDED' : passed ? 'PASSED' : 'REGRESSION DETECTED';
+
 // Advisory: a missed floor is shown, never treated as a gate failure
 const floorMet = (accuracy: number, floor: number): boolean => accuracy >= floor;
 
@@ -292,6 +303,22 @@ const RouteAccuracyPanel: React.FC<{ report: EvalRunResponse }> = ({ report }) =
           ))}
         </ul>
       )}
+      {report.comparison !== 'valid' && (
+        <div className="text-amber-400">
+          The baseline comparison is not valid: {NOT_COMPARABLE[report.comparison]}
+        </div>
+      )}
+      {Object.keys(report.metricDifferences).length > 0 && (
+        <div className="space-y-0.5">
+          <span className="font-semibold">Difference from the baseline (mean ± standard error)</span>
+          {Object.entries(report.metricDifferences).map(([metric, d]) => (
+            <div key={metric} className="font-mono text-[11px] text-gray-400">
+              {metric}: {d.mean >= 0 ? '+' : ''}
+              {d.mean.toFixed(4)} ± {d.standardError.toFixed(4)} ({d.changed} of {d.queries} changed)
+            </div>
+          ))}
+        </div>
+      )}
       <div className="space-y-0.5">
         <span className="font-semibold">
           Query Floor:
@@ -303,7 +330,7 @@ const RouteAccuracyPanel: React.FC<{ report: EvalRunResponse }> = ({ report }) =
         </span>
         {report.floorFailures.length > 0 && (
           <div className="font-mono text-[11px] text-red-400">
-            failing: {report.floorFailures.join(', ')}
+            {report.passedGate === null ? 'below the floor' : 'failing'}: {report.floorFailures.join(', ')}
           </div>
         )}
         {report.knownWeak.length > 0 && (
@@ -369,7 +396,8 @@ export const EvalMatrix: React.FC<EvalMatrixProps> = ({ onTestQueryInStudio }) =
   const meanPrecision = meanOf(evalData, 'contextPrecision');
   const meanRelevance = meanOf(evalData, 'answerRelevance');
   const meanCorrectness = meanOf(evalData, 'answerCorrectness');
-  const allPassed = evalData.every((r) => r.passed);
+  // The run's own verdict; the seed rows have none, so theirs is whether every query passed
+  const gate = evalReport ? evalReport.passedGate : evalData.every((r) => r.passed);
 
   const runLiveEval = async () => {
     setRunning(true);
@@ -379,7 +407,7 @@ export const EvalMatrix: React.FC<EvalMatrixProps> = ({ onTestQueryInStudio }) =
       const data = await runEvalJob(evalLimit);
       if (data.results && data.results.length > 0) {
         setEvalReport(data);
-        setEvalStatus(`✓ Eval Gate Completed: ${data.totalQueries} queries evaluated. Gate status: ${data.passedGate ? 'PASSED' : 'REGRESSION DETECTED'} (Faithfulness: ${pct(data.meanFaithfulness, 1)}, Precision: ${pct(data.meanContextPrecision, 1)}, Relevance: ${pct(data.meanAnswerRelevance, 1)}, Correctness: ${pct(data.meanAnswerCorrectness, 1)}, Failed: ${data.failedQueries})`);
+        setEvalStatus(`✓ Eval Gate Completed: ${data.totalQueries} queries evaluated. Gate status: ${gateStatus(data.passedGate)} (Faithfulness: ${pct(data.meanFaithfulness, 1)}, Precision: ${pct(data.meanContextPrecision, 1)}, Relevance: ${pct(data.meanAnswerRelevance, 1)}, Correctness: ${pct(data.meanAnswerCorrectness, 1)}, Failed: ${data.failedQueries})`);
       } else {
         setEvalStatus('Evaluation completed with empty results.');
       }
@@ -671,7 +699,11 @@ export const EvalMatrix: React.FC<EvalMatrixProps> = ({ onTestQueryInStudio }) =
         <div className="bg-card border border-border rounded-xl p-3.5 col-span-2 md:col-span-1">
           <div className="text-[11px] text-gray-400 font-medium">Gate Status</div>
           <div className="mt-1 flex items-center space-x-1.5">
-            {allPassed ? (
+            {gate === null ? (
+              <span className="px-2 py-0.5 rounded text-xs font-mono font-bold bg-amber-950/80 text-amber-400 border border-amber-800/60">
+                NOT DECIDED
+              </span>
+            ) : gate ? (
               <span className="px-2 py-0.5 rounded text-xs font-mono font-bold bg-emerald-950/80 text-emerald-400 border border-emerald-800/60 flex items-center space-x-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>PASSED</span>
@@ -683,7 +715,7 @@ export const EvalMatrix: React.FC<EvalMatrixProps> = ({ onTestQueryInStudio }) =
               </span>
             )}
           </div>
-          <div className="text-[10px] text-gray-500 mt-1">Regression Delta: 0.00</div>
+          <div className="text-[10px] text-gray-500 mt-1">Regression Delta: {evalReport ? (evalReport.regressionDelta?.toFixed(4) ?? 'n/a') : '0.00'}</div>
         </div>
       </div>
 

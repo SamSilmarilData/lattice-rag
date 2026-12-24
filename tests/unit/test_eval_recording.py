@@ -484,7 +484,7 @@ def test_the_working_recording_is_gitignored():
     assert ignored == 0
 
 
-def test_only_the_eval_command_wires_a_recording():
+def test_only_eval_commands_wire_a_recording():
     src = Path(__file__).resolve().parents[2] / "src" / "lattice_rag"
 
     def users(module: str) -> list[str]:
@@ -494,8 +494,18 @@ def test_only_the_eval_command_wires_a_recording():
             if module in p.read_text(encoding="utf-8")
         )
 
-    assert users("eval.recording") == ["eval/access.py", "eval/measurement.py", "harness.py"]
-    assert users("eval.measurement") == ["cli.py"]
+    offline = ["eval/drift.py", "eval/ledger.py", "eval/measurement.py", "eval/publishing.py"]
+    assert users("eval.recording") == ["eval/access.py", *offline, "harness.py"]
+    assert users("eval.ledger") == [
+        "accept_command.py",
+        "cli.py",
+        "eval/drift.py",
+        "eval/measurement.py",
+    ]
+    assert users("eval.drift") == ["drift_command.py"]
+    assert users("eval.publishing") == ["recording_command.py"]
+    commands = ["accept_command.py", "cli.py", "compare_command.py", "eval_command.py"]
+    assert users("eval.measurement") == commands
     assert users("eval.access") == ["eval_command.py"]
 
 

@@ -298,8 +298,26 @@ class EvalQueryResult(msgspec.Struct, rename="camel"):
     # The key of the judge's request, which holds the context, the answer and the reference
     # answer. None when the query was not judged or the run had no recording
     judgment_key: str | None = None
+    # The keys of the Route and Noul decisions its prompt was built from, in the order they were
+    # needed. Empty when it needed none (pure small talk) or the run had no recording
+    decision_keys: list[str] = []
+    # A hash of the prompt behind the answer without the model it went to, so arms of two models
+    # can show that they asked the same. None whenever ``replayed`` is
+    prompt_key: str | None = None
+    # Whether the judge's Noul contradiction veto set ``faithfulness`` to zero
+    faithfulness_vetoed: bool = False
     # An Unverified Answer: Jev could not route the query or check its Chunks
     unverified: bool = False
+    # Whether anything sent for this query differs from what the baseline recorded: its
+    # generation request, context or judge request. None when the run is not compared query by
+    # query (a version 2 baseline, ``comparison`` is not valid) or the query was not judged
+    changed: bool | None = None
+    # Per judged metric, this query's mean score minus the baseline's; exactly 0 when not
+    # ``changed``. Empty when ``changed`` is None
+    differences: dict[str, float] = {}
+    # How many Samples the differences and the floor rest on: 3 for a query that was redrawn
+    # (``EvalRunResponse.redraws``). The scores above are always this report's own Sample
+    sample_count: int = 1
 
 
 class Misroute(msgspec.Struct, rename="camel"):
@@ -350,6 +368,44 @@ class FloorRule(StrEnum):
     ANY_QUERY = "any_query"
 
 
+class BaselineComparison(StrEnum):
+    """Whether a run's scores can be compared with the baseline's."""
+
+    VALID = "valid"
+    # Some answer came from another model than the baseline was measured with, or the baseline's
+    # ``pinned_model`` was edited since then
+    OTHER_MODEL = "other_model"
+    # The baseline has no requests recorded on this CPU's Kernel Class
+    UNKNOWN_KERNEL_CLASS = "unknown_kernel_class"
+    # A change was accepted on another Kernel Class, and this one has no results since for the
+    # queries it affected
+    PARTIAL_KERNEL_CLASS = "partial_kernel_class"
+    # The baseline was measured on another Gold Set
+    OTHER_GOLD_SET = "other_gold_set"
+
+
+class MetricDifference(msgspec.Struct, rename="camel"):
+    """How one metric's mean differs from the baseline's, over the queries both judged."""
+
+    # Queries that did not change count as exactly 0
+    mean: float
+    standard_error: float
+    queries: int
+    changed: int
+
+
+class ExperimentArm(msgspec.Struct, rename="camel"):
+    """What a Live Tier run was configured with, so two runs can be compared as arms."""
+
+    # The model every answer came from (``provider:model``), and its Gemini thinking setting
+    model: str
+    thinking: str | None = None
+    # The run named its model itself (``--model``) instead of using the baseline's
+    model_named: bool = False
+    # Every other setting that can change a score, by its option or environment variable
+    settings: dict[str, str] = {}
+
+
 class EvalRunResponse(msgspec.Struct, rename="camel"):
     """Response DTO for an evaluation run.
 
@@ -364,8 +420,10 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     """
 
     total_queries: int
-    # Both None for a ``partial`` run, which has no gate verdict
+    # None when there is no verdict: a ``partial`` run, or one that a version 3 baseline cannot
+    # be compared with (``comparison``) and in which no query failed
     passed_gate: bool | None
+    # The largest drop of any metric's mean, or the smallest rise; None when not compared
     regression_delta: float | None
     mean_faithfulness: float | None = None
     mean_context_precision: float | None = None
@@ -398,9 +456,12 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     floor_rule: FloorRule = FloorRule.ANY_QUERY
     floor_failures: list[str] = []
     known_weak: list[str] = []
-    # The Pinned Eval Model (``provider:model``) every answer came from; None when the run
-    # used the production Model Pool (Eval Jobs over the HTTP API)
+    # The one model (``provider:model``) every answer came from: the Pinned Eval Model, or the
+    # one an Experiment Arm named. None when the run used the production Model Pool (Eval Jobs
+    # over the HTTP API)
     pinned_model: str | None = None
+    # The run's settings (``lattice-rag eval`` only)
+    arm: ExperimentArm | None = None
     # An incomplete run never passes the gate; ``not_reached`` holds the Gold Set ids it did
     # not answer, which are not in ``results`` or any mean
     completion: EvalCompletion = EvalCompletion.COMPLETE
@@ -412,10 +473,21 @@ class EvalRunResponse(msgspec.Struct, rename="camel"):
     unresolved: list[UnresolvedRequest] = []
     # Which Sample this report is of; a run of several (``--samples``) has one report for each
     sample: int = 0
-    # The Kernel Class the prompts were built on; None when unknown or for Eval Jobs
+    # The Kernel Class the prompts were built on; None when unknown
     kernel_class: str | None = None
-    # Which Gold Set the run used, by a hash of its content; None for Eval Jobs
+    # Which Gold Set the run used, by a hash of its content
     gold_set_sha256: str | None = None
+    # Whether the scores can be compared with the baseline's. With a version 2 baseline only the
+    # model is checked, and the verdict does not depend on it
+    comparison: BaselineComparison = BaselineComparison.VALID
+    # Version 3 baselines: each metric's mean difference from the baseline, query by query.
+    # Empty for a ``partial`` run or a comparison that is not valid
+    metric_differences: dict[str, MetricDifference] = {}
+    # The two further Samples of each changed Known-Good Query that fell below the floor. They
+    # are in no mean score, but their tokens are in the run's totals
+    redraws: list[EvalQueryResult] = []
+    # Known-Good Queries whose redraws the run could not finish, which leaves it incomplete
+    redraws_pending: list[str] = []
 
 
 class EvalJobStatus(StrEnum):

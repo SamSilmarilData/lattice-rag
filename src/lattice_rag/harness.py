@@ -1,4 +1,4 @@
-"""The service graph behind the `query`, `benchmark` and `eval` commands.
+"""The service graph behind the `query`, `benchmark`, `eval` and `drift` commands.
 
 One of the two composition roots; ``app.py`` ``lifespan()`` is the other. ``cli.py`` imports this
 module for every command, so the services are imported inside the functions.
@@ -28,6 +28,7 @@ async def build_harness(
     recording: EvalRecording | None = None,
     budget: TokenBudget | None = None,
     db_path: Path | None = None,
+    embedded_redis: bool = False,
 ) -> dict[str, Any]:
     """Build unified CLI service harness with all dependencies wired.
 
@@ -39,7 +40,7 @@ async def build_harness(
     ``recording`` replays Route and Noul decisions, and the pinned model's answers, from an
     Eval Recording (eval only); its TypeSafe client factory is ``harness["jev_client_for"]``,
     for the judge. ``budget`` caps what the pinned model may spend. ``db_path`` opens
-    another database than ``LATTICEDB_PATH``.
+    another database than ``LATTICEDB_PATH``, and ``embedded_redis`` ignores ``REDIS_URL``.
     """
     import dataclasses
 
@@ -84,7 +85,7 @@ async def build_harness(
         skip_massive_context=config.guardrail_skip_massive_context,
     )
     sem_cache = SemanticCache()
-    fb_cache = FallbackCache(config.redis_url)
+    fb_cache = FallbackCache("embedded" if embedded_redis else config.redis_url)
     await fb_cache.connect()
 
     pinned_model = (

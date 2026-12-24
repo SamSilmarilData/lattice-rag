@@ -21,15 +21,26 @@ if TYPE_CHECKING:
 
     from lattice_rag.api.dtos import EvalRunResponse
 
-# `lattice-rag eval` exit code for a run that did not reach every query. 1 is a failed gate,
-# and Click's 2 any refusal to start
-EXIT_INCOMPLETE = 3
+# `lattice-rag eval` exit code for a run whose gate was not decided: it did not finish, or its
+# baseline does not cover it. 1 is a failed gate, and Click's 2 any refusal to start
+EXIT_NOT_DECIDED = 3
 # Its exit code for an unexpected exception, which Python would report as 1: a failed gate
 EXIT_CRASHED = 4
 # The working Eval Recording of `lattice-rag eval`; gitignored
 DEFAULT_EVAL_RECORDING = "eval_recording.jsonl"
 # Generation tokens one `lattice-rag eval` may spend: enough for a full pass (#71)
 DEFAULT_TOKEN_CAP = 100_000
+
+
+def baseline_option[**P, R](purpose: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """``--baseline`` of a command that works on a version 3 baseline; ``purpose`` is its help."""
+    return click.option(
+        "--baseline",
+        default="eval_baseline.json",
+        show_default=True,
+        type=click.Path(path_type=Path),
+        help=purpose,
+    )
 
 
 def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, None]:
@@ -52,11 +63,14 @@ def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, Non
 
 def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     """Print one Sample's scores per query, its means and tokens, and whether the gate passed."""
-    from lattice_rag.api.dtos import EvalCompletion
+    from lattice_rag.api.dtos import BaselineComparison, EvalCompletion
     from lattice_rag.eval.gate import format_metric
     from lattice_rag.eval.runner import (
         INCOMPLETE_REASONS,
+        NOT_COMPARABLE_REASONS,
         answer_origin,
+        difference_lines,
+        missing_summary,
         replay_summary,
         token_summary,
         unresolved_lines,
@@ -87,6 +101,16 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     click.echo(f"Mean Answer Correctness: {format_metric(resp.mean_answer_correctness)}")
     if resp.regression_delta is not None:
         click.echo(f"Max Regression Delta:    {resp.regression_delta:+.4f}")
+    if resp.comparison != BaselineComparison.VALID:
+        click.echo(
+            f"The baseline comparison is not valid: {NOT_COMPARABLE_REASONS[resp.comparison]}"
+        )
+    elif differences := difference_lines(resp):
+        click.echo("Difference from the baseline (mean ± standard error):")
+        for line in differences:
+            click.echo(f"  {line}")
+    if resp.floor_failures:
+        click.echo(f"Below the query floor: {', '.join(resp.floor_failures)}")
     tokens, tokens_per_model = token_summary(resp)
     click.echo(f"Tokens: {tokens}")
     for line in tokens_per_model:
@@ -96,13 +120,14 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
 
     if resp.completion != EvalCompletion.COMPLETE:
         click.echo(
-            f"\n✗ INCOMPLETE ({pinned}: {INCOMPLETE_REASONS[resp.completion]}): "
-            f"{len(resp.not_reached)} queries not reached: {', '.join(resp.not_reached)}"
+            f"\n✗ INCOMPLETE ({pinned}: {INCOMPLETE_REASONS[resp.completion]}): {missing_summary(resp)}"
         )
         for line in unresolved_lines(resp):
             click.echo(f"  {line}")
     elif resp.partial:
         click.echo("\nPARTIAL RUN: only the chosen queries ran, so there is no gate verdict")
+    elif resp.passed_gate is None:
+        click.echo("\nGATE NOT DECIDED: this run cannot be compared with the baseline")
     elif resp.passed_gate:
         click.echo("\n✓ CI/CD QUALITY GATE PASSED (No regression detected)")
     else:
@@ -196,6 +221,24 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     "Samples already recorded are replayed, so raising the number pays only for the new ones. "
     "Each is gated on its own, and --output becomes a list with one report per Sample.",
 )
+@click.option(
+    "--model",
+    "named_model",
+    default=None,
+    metavar="PROVIDER:MODEL",
+    help="Experiment Arm of another model: every answer comes from this one, written as in "
+    "LLM_POOL. The baseline and the model it pins stay as they are. Use the other arm's "
+    "--recording, so that both replay the same Route and Noul decisions.",
+)
+@click.option(
+    "--differs-from",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False),
+    metavar="REPORT",
+    help="Draw the Samples after the first only for the queries that differ from this other "
+    "Experiment Arm's --output report; the rest would add no information. Needs --samples 2 or "
+    "more. See `lattice-rag compare-arms`.",
+)
 @_crash_is_no_gate_result
 def run_eval(
     dataset: str,
@@ -211,6 +254,8 @@ def run_eval(
     query_ids: tuple[str, ...],
     slices: tuple[str, ...],
     samples: int,
+    named_model: str | None,
+    differs_from: str | None,
 ) -> None:
     """Run the Live Tier: Jev-judged metrics over the Gold Set, compared with the baseline.
 
@@ -219,31 +264,69 @@ def run_eval(
                   --no-fail-on-regression), or a partial run or a plan finished
                 1 the gate failed
                 2 the run was refused: a bad option, file or missing key
-                3 the run is incomplete, so the gate was not decided
+                3 the gate was not decided: the run is incomplete, or the baseline
+                  does not cover it (another model, Kernel Class or Gold Set)
                 4 the run crashed
     """
     import asyncio
     import os
     import tempfile
+    from dataclasses import replace
     from datetime import UTC, datetime
+
+    import msgspec
 
     from lattice_rag.api.dtos import EvalCompletion
     from lattice_rag.config import load_config
     from lattice_rag.eval import EvalRunner, JevEvaluator
-    from lattice_rag.eval.access import ReplayMode, RunRefusedError, open_recording
+    from lattice_rag.eval.access import (
+        ReplayMode,
+        RunRefusedError,
+        missing_answers_warning,
+        open_recording,
+    )
+    from lattice_rag.eval.arms import (
+        ArmsNotComparableError,
+        differing_queries,
+        experiment_arm,
+        refuse_unless_alike,
+    )
     from lattice_rag.eval.cost import TokenBudget
     from lattice_rag.eval.gate import BaselineError, load_baseline
-    from lattice_rag.eval.gold_set import GoldSetError, load_gold_set
-    from lattice_rag.eval.pinned_model import pinned_eval_model
+    from lattice_rag.eval.gold_set import (
+        GoldSetError,
+        gold_set_sha256,
+        load_gold_set,
+        select_queries,
+    )
+    from lattice_rag.eval.hermetic import detect_kernel_class
+    from lattice_rag.eval.measurement import read_reports
+    from lattice_rag.eval.pinned_model import named_eval_model, pinned_eval_model
     from lattice_rag.eval.plan import RunPlan
     from lattice_rag.storage.extract import EntityExtractor
     from lattice_rag.vocabulary import GraphContextMode, RecordKind
 
-    # Every answer comes from the baseline's Pinned Eval Model, whatever LLM_POOL says
+    if differs_from and samples < 2:
+        raise click.UsageError(
+            "--differs-from limits the Samples after the first: add --samples 2."
+        )
+
+    # Every answer comes from the baseline's Pinned Eval Model, whatever LLM_POOL says, or from
+    # the model an Experiment Arm names
     try:
-        pinned = pinned_eval_model(load_baseline(baseline), os.environ)
+        compared_with = load_baseline(baseline)
+        baseline_model = pinned_eval_model(compared_with, os.environ)
+        pinned = (
+            baseline_model if named_model is None else named_eval_model(named_model, os.environ)
+        )
+        other_arm = read_reports(Path(differs_from)) if differs_from else []
     except (BaselineError, FileNotFoundError) as e:
         raise click.UsageError(str(e)) from e
+    except ValueError as e:
+        raise click.UsageError(f"--model: {e}") from e
+
+    if differs_from and not other_arm:
+        raise click.UsageError(f"{differs_from} holds no report.")
 
     if plan_only and replay == "only":
         raise click.UsageError("--replay only makes no calls, so there is nothing to --plan.")
@@ -256,8 +339,29 @@ def run_eval(
         writable = os.access(target if target.exists() else target.parent, os.W_OK)
         if target.is_dir() or not writable:
             raise click.UsageError(f"--output {output} is not a file that can be written.")
+        read = {"--recording": recording, "--baseline": baseline, "--dataset": dataset}
+        for option, name in read.items():
+            if target.resolve() == Path(name).resolve():
+                raise click.UsageError(
+                    f"--output {output} is the run's {option} file, which it would overwrite."
+                )
 
     keys = load_config(require_typesafe=False)
+    graph_mode = GraphContextMode(graph_context) if graph_context else None
+    arm_config = keys if graph_mode is None else replace(keys, graph_context_in_prompt=graph_mode)
+    arm = experiment_arm(
+        arm_config, pinned, model_named=named_model is not None, force_hops=force_hops
+    )
+    if other_arm:
+        try:
+            gold_set = gold_set_sha256(load_gold_set(dataset))
+            refuse_unless_alike(arm, detect_kernel_class(), gold_set, other_arm[0])
+        except (ArmsNotComparableError, GoldSetError, FileNotFoundError) as e:
+            raise click.UsageError(str(e)) from e
+
+    def differing(first_sample: EvalRunResponse) -> set[str]:
+        own = msgspec.structs.replace(first_sample, arm=arm)
+        return differing_queries(own, other_arm[0])
 
     try:
         access = open_recording(
@@ -275,8 +379,12 @@ def run_eval(
     budget = TokenBudget(token_cap, estimator)
 
     click.echo(f"Evaluating dataset: {dataset} against baseline: {baseline}")
-    click.echo(f"Pinned Eval Model: {pinned.label}\n")
-    graph_mode = GraphContextMode(graph_context) if graph_context else None
+    if named_model is not None:
+        click.echo(
+            f"Model of this arm: {pinned.label} (the baseline pins {baseline_model.label})\n"
+        )
+    else:
+        click.echo(f"Pinned Eval Model: {pinned.label}\n")
     if force_hops is not None or graph_mode is not None:
         click.echo(
             f"Experiment arm: force_hops={force_hops or 'per-route'} "
@@ -292,6 +400,23 @@ def run_eval(
         for line in plan.lines(planned, cap=token_cap, requests_left=left):
             click.echo(line)
         return planned
+
+    def _warn_of_missing_answers() -> None:
+        # A refresh or another model's arm is meant to draw its own
+        if compared_with.sampled is None or replay == "refresh" or named_model is not None:
+            return
+        chosen = [q.id for q in select_queries(load_gold_set(dataset), query_ids, slices)]
+        warning = missing_answers_warning(
+            eval_recording,
+            compared_with,
+            detect_kernel_class(),
+            chosen,
+            samples,
+            mode=ReplayMode(replay),
+            planning=plan_only,
+        )
+        if warning is not None:
+            click.echo(f"{warning}\n")
 
     async def _run(scratch: str) -> list[EvalRunResponse]:
         # The run seeds its own database, so the harness gets an empty one: the served one
@@ -317,22 +442,22 @@ def run_eval(
         )
 
         async def evaluate() -> list[EvalRunResponse]:
-            return await runner.run_samples(
+            reports = await runner.run_samples(
                 dataset_path=dataset,
                 baseline_path=baseline,
                 use_temp_db=True,
                 query_ids=query_ids,
                 slices=slices,
                 samples=samples,
+                further_queries=differing if other_arm else None,
             )
+            return [msgspec.structs.replace(r, arm=arm) for r in reports]
 
         try:
             if plan_only:
                 return await _plan(evaluate)
             reports = await access.evaluate(evaluate, click.echo)
             if output:
-                import msgspec
-
                 Path(output).write_bytes(
                     msgspec.json.encode(reports if samples > 1 else reports[0])
                 )
@@ -342,6 +467,10 @@ def run_eval(
                 if samples > 1:
                     click.echo(f"\nSample {resp.sample}")
                 _print_results(resp, pinned.label)
+            if len(reports) < samples:
+                click.echo(
+                    f"\nNo query differs from {differs_from}, so no further Sample was drawn"
+                )
             if budget.refused_call is not None:
                 needed = budget.refused_call
                 # Another refresh would open a new, empty recording
@@ -365,9 +494,10 @@ def run_eval(
         click.echo(f"If this run stops early, resume it with --recording {eval_recording.path}")
     click.echo("")
     try:
+        _warn_of_missing_answers()
         with tempfile.TemporaryDirectory() as scratch:
             reports = asyncio.run(_run(scratch))
-    except (GoldSetError, RunRefusedError, FileNotFoundError) as e:
+    except (GoldSetError, RunRefusedError, ArmsNotComparableError, FileNotFoundError) as e:
         if isinstance(e, FileNotFoundError) and Path(dataset).exists():
             raise
         raise click.UsageError(str(e)) from e
@@ -375,8 +505,10 @@ def run_eval(
         eval_recording.close()
     if plan_only:
         # A query that failed is missing from the plan
-        sys.exit(EXIT_INCOMPLETE if any(r.failed_queries for r in reports) else 0)
+        sys.exit(EXIT_NOT_DECIDED if any(r.failed_queries for r in reports) else 0)
     if any(r.completion != EvalCompletion.COMPLETE for r in reports):
-        sys.exit(EXIT_INCOMPLETE)
+        sys.exit(EXIT_NOT_DECIDED)
     if fail_on_regression and any(r.passed_gate is False for r in reports):
         sys.exit(1)
+    if any(r.passed_gate is None and not r.partial for r in reports):
+        sys.exit(EXIT_NOT_DECIDED)

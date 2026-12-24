@@ -18,7 +18,7 @@ Only ``lattice-rag eval`` wires a recording in; the server never does.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncGenerator, Iterator, Mapping
+from collections.abc import AsyncGenerator, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +34,7 @@ from lattice_rag.eval.cost import TokenEstimator
 from lattice_rag.eval.current_query import current_query_id, current_sample
 from lattice_rag.eval.pinned_model import PinnedModel, current_watch
 from lattice_rag.eval.plan import RunPlan
+from lattice_rag.generation.prompt import build_messages
 from lattice_rag.generation.provider_call import RateLimit
 from lattice_rag.generation.resilient_synthesizer import PoolMember, ProviderOutcome
 from lattice_rag.token_usage import TokenUsage
@@ -95,6 +96,18 @@ def new_recording_path(path: Path, now: datetime) -> Path:
     return fresh
 
 
+def lines_of(path: Path, sha256: str) -> int | None:
+    """How many of the first lines of ``path`` are exactly the file that hashed to ``sha256``;
+    ``None`` when it does not start with that file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for number, line in enumerate(f, start=1):
+            digest.update(line)
+            if digest.hexdigest() == sha256:
+                return number
+    return None
+
+
 class SystemOneClient(Protocol):
     """The part of ``AsyncTypeSafeClient`` the router, guardrail and judge use."""
 
@@ -139,6 +152,17 @@ def generation_key(provider: GenerationProvider, request: Mapping[str, Any], sam
             "sample": sample,
         }
     )
+
+
+def prompt_key(
+    query: str,
+    context_chunks: list[dict[str, Any]],
+    graph_context: dict[str, Any] | None,
+    max_tokens: int | None,
+) -> str:
+    """A hash of what any model would be sent for this query, whichever provider it goes to."""
+    messages = build_messages(query, context_chunks, graph_context)
+    return _hashed({"system": messages.system, "user": messages.user, "max_tokens": max_tokens})
 
 
 def _hashed(request: dict[str, Any]) -> str:
@@ -186,8 +210,18 @@ class EvalRecording:
         self.may_call = may_call
         self.plan: RunPlan | None = None
         self._entries: dict[str, Entry] = {}
+        # Keys the file holds two different responses to. :meth:`record` never writes a key
+        # twice, so the file was put together from two, or two runs wrote to it at once
+        self.contradicted: set[str] = set()
         self._file: IO[bytes] | None = None
         self._load()
+
+    @classmethod
+    def standing_in(cls, entries: Iterable[Entry]) -> EvalRecording:
+        """A recording of ``entries`` in memory: it makes no calls and writes no file."""
+        recording = cls(Path("(in memory)"), may_call=frozenset())
+        recording._entries = {e.key: e for e in entries}
+        return recording
 
     def _load(self) -> None:
         if not self.path.exists():
@@ -213,7 +247,9 @@ class EvalRecording:
                         f.truncate(offset)
                     return
                 # The first value recorded for a key wins
-                self._entries.setdefault(entry.key, entry)
+                first = self._entries.setdefault(entry.key, entry)
+                if first.response != entry.response:
+                    self.contradicted.add(entry.key)
             offset += len(line)
         if data and not data.endswith(b"\n") and self.may_call:
             # A whole last entry without its newline: end the line before appending
@@ -226,6 +262,10 @@ class EvalRecording:
     def lookup(self, key: str) -> Entry | None:
         """The recorded entry for ``key``, if any."""
         return self._entries.get(key)
+
+    def entries(self, keys: Collection[str]) -> list[Entry]:
+        """The recorded entries for ``keys``, in the order they were made."""
+        return [entry for key, entry in self._entries.items() if key in keys]
 
     @contextmanager
     def replay_only(self) -> Iterator[None]:
@@ -370,7 +410,7 @@ class RecordingTypeSafeClient:
                 return assumed
         recorded = self._recording.replay(key, self.kind)
         if recorded is not None:
-            self._judged(key)
+            self._used(key)
             return _response_of(recorded)
 
         if self._client is None:
@@ -398,13 +438,18 @@ class RecordingTypeSafeClient:
                 latency_ms=round(latency_ms, 1),
             )
         )
-        self._judged(key)
+        self._used(key)
         return response
 
-    def _judged(self, key: str) -> None:
-        """Tell the running query's watch which recorded judgment its scores come from."""
-        if self.kind is RecordKind.JUDGMENT and (watch := current_watch()) is not None:
+    def _used(self, key: str) -> None:
+        """Tell the running query's watch which recorded judgment its scores come from, or
+        which decision its prompt does."""
+        if (watch := current_watch()) is None:
+            return
+        if self.kind is RecordKind.JUDGMENT:
             watch.judgment_key = key
+        elif key not in watch.decision_keys:  # a retried query needs the same ones again
+            watch.decision_keys.append(key)
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -444,6 +489,8 @@ class RecordingGenerationClient:
         )
         sample = current_sample()
         key = generation_key(pinned.provider, request, sample)
+        if (watch := current_watch()) is not None:
+            watch.prompt_key = prompt_key(query, context_chunks, graph_context, max_tokens)
         plan = self._recording.plan
         if plan is not None and self._recording.lookup(key) is None:
             return plan.answer(request)

@@ -19,6 +19,7 @@ from lattice_rag.vocabulary import RecordKind
 
 if TYPE_CHECKING:
     from lattice_rag.api.dtos import EvalRunResponse
+    from lattice_rag.eval.gate import Baseline
 
 
 class RunRefusedError(ValueError):
@@ -122,6 +123,51 @@ def open_recording(
     if check_first and not len(recording):
         raise _keys_missing(no_jev + no_model, f"nothing is recorded in {path}")
     return RunAccess(recording, no_jev, no_model, check_first, history)
+
+
+def missing_answers_warning(
+    recording: EvalRecording,
+    baseline: Baseline,
+    kernel_class: str | None,
+    query_ids: Iterable[str],
+    samples: int,
+    *,
+    mode: ReplayMode,
+    planning: bool,
+) -> str | None:
+    """What to tell the user when the recording lacks answers the baseline was measured from:
+    the run would pay for them, and score new draws of queries that did not change.
+
+    ``None`` when it lacks none, or when they are another model's than the run's.
+    """
+    sampled = baseline.sampled
+    if sampled is None or baseline.pinned_model != sampled.pinned_model:
+        return None
+    # A class the baseline does not cover shares most requests with the measured one
+    measured = next(iter(sampled.requests.values()), {})
+    sent = sampled.requests.get(kernel_class or "", measured)
+    keys = [k for q in query_ids if q in sent for k in sent[q].generation[:samples] if k]
+    missing = sum(recording.lookup(k) is None for k in keys)
+    if not missing:
+        return None
+    ref = sampled.recording
+    how = (
+        f"a copy of {ref.file}, the recording it was measured from"
+        if ref.published is None
+        else "a copy of what `lattice-rag fetch-recording` downloads"
+    )
+    if mode is ReplayMode.ONLY:
+        effect = "This run makes no calls: a query that needs one of them stays unresolved."
+    else:
+        asks = "would ask" if planning else "asks"
+        effect = (
+            f"This run {asks} for them again, so queries that did not change can score otherwise. "
+            "For fresh answers, ignore this."
+        )
+    return (
+        f"Warning: {recording.path} lacks {missing} of the {len(keys)} answers the baseline was "
+        f"measured from. {effect} To replay them, run on {how}."
+    )
 
 
 def _keys_missing(names: list[str], why: str) -> RunRefusedError:

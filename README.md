@@ -79,7 +79,11 @@ lattice-rag/
 │   ├── server.py                # Granian ASGI runner entrypoint
 │   ├── cli.py                   # Command-line interface (Click)
 │   ├── eval_command.py          # The `lattice-rag eval` command (Live Tier)
-│   ├── harness.py               # Service graph behind the query, benchmark and eval commands
+│   ├── compare_command.py       # The `lattice-rag compare-arms` command
+│   ├── accept_command.py        # The `lattice-rag accept-baseline` and `prune-ledger` commands
+│   ├── drift_command.py         # The `lattice-rag drift` command
+│   ├── recording_command.py     # The `lattice-rag publish-recording` and `fetch-recording` commands
+│   ├── harness.py               # Service graph behind the query, benchmark, eval and drift commands
 │   ├── benchmark.py             # Empirical benchmark engine & SLA verification
 │   ├── api/
 │   │   ├── dtos.py              # msgspec Structs (camelCase wire contracts)
@@ -115,10 +119,11 @@ lattice-rag/
 │   │   └── graph.py             # RAGOrchestrator: one core for run() and stream_query()
 │   └── eval/
 │       ├── triage_gate.py       # TypeSafe AI Jev Score & Noul continuous evaluation engine
-│       └── runner.py            # Ephemeral isolated database evaluation runner & regression gate
+│       ├── gate.py              # Baseline file and regression gate rules
+│       └── runner.py            # Ephemeral isolated database evaluation runner
 └── tests/
     ├── unit/                    # Hermetic unit tests (eval, storage, security, config, routing, generation, caching, ingestion, retrieval)
-    ├── hermetic/                # Real local models, no keys (Hermetic Tier canary, reranker)
+    ├── hermetic/                # Real local models, no keys (Hermetic Tier and Prompt Drift canaries, reranker)
     └── integration/             # Live E2E tests (LatticeDB + FastEmbed + Groq + TypeSafe + Phase 7 Benchmarks)
 ```
 
@@ -212,6 +217,9 @@ lattice-rag benchmark
 # Hermetic Tier: key-free retrieval gate (what PRs must pass)
 lattice-rag hermetic --dataset eval_dataset.json
 
+# Prompt Drift: which Gold Set queries a change affects, and roughly what answering them again costs (no keys)
+lattice-rag drift
+
 # Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and the pinned model's key for whatever its recording lacks)
 lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output run.json
 
@@ -227,6 +235,19 @@ lattice-rag eval --query eval_07 --slice multihop --token-cap 20000
 # Re-measure the baseline and tolerance from two Samples (independent draws); recorded Samples are replayed
 lattice-rag eval --samples 2 --recording eval_recording-baseline.jsonl --output samples.json
 lattice-rag measure-baseline samples.json --recording eval_recording-baseline.jsonl
+
+# After a deliberate change: replace only the affected queries' results in a version 3 baseline, from a run on
+# a copy of its recording; then drop Decision Ledger entries nothing uses any more
+lattice-rag eval --samples 2 --recording eval_recording-accept.jsonl --output accept.json
+lattice-rag accept-baseline accept.json --recording eval_recording-accept.jsonl
+lattice-rag prune-ledger
+
+# Publish the recording behind that baseline as a GitHub release asset, or fetch and verify it without credentials
+lattice-rag publish-recording --recording eval_recording-baseline.jsonl
+lattice-rag fetch-recording
+
+# Compare two Experiment Arms (two `eval --output` reports) per Slice: no keys, no calls; needs a version 3 baseline
+lattice-rag compare-arms graph-off.json graph-on.json
 ```
 
 ---

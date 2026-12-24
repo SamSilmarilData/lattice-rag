@@ -159,6 +159,7 @@ interface EvalJobResponse {
 // it does not apply to the query's Slice (chitchat: relevance + correctness only;
 // unanswerable: faithfulness + correctness only), or the query failed and was never judged.
 interface EvalQueryResult {
+  queryId: string | null;            // Gold Set id
   query: string;                     // Evaluated benchmark query
   passed: boolean;                   // Judged, and every judged metric >= its pass threshold
   faithfulness: number | null;       // Answer vs retrieved context; 0.0 on a contradiction veto
@@ -166,8 +167,9 @@ interface EvalQueryResult {
   answerRelevance: number | null;    // Answer vs the query
   answerCorrectness: number | null;  // Answer vs the Gold Set reference answer
   // Set when the query failed; it is then not judged. provider_degraded: no Model Pool member
-  // answered, even after one retry
-  error: "pipeline_error" | "judge_error" | "provider_degraded" | null;
+  // answered, even after one retry. no_answer_text: the pinned model answered without text
+  // (`lattice-rag eval` only)
+  error: "pipeline_error" | "judge_error" | "provider_degraded" | "no_answer_text" | null;
   // Provider that generated the answer; null when nothing was generated
   // (pipeline error, chitchat, cache hit)
   provider: "groq" | "gemini" | "cloudflare" | "redis_faq" | "offline" | null;
@@ -180,7 +182,13 @@ interface EvalQueryResult {
   savedUsage: TokenUsage | null;     // What a replayed answer cost when recorded; not in usageByModel
   generationKey: string | null;      // Eval Recording key of the generation request behind the answer; null whenever replayed is
   judgmentKey: string | null;        // Eval Recording key of the judge's request (context, answer, reference answer); null when not judged or without a recording
+  decisionKeys: string[];            // Eval Recording keys of the Route and Noul decisions behind the prompt; [] when it needed none or without a recording
+  promptKey: string | null;          // Hash of the prompt behind the answer, without the model it went to; null whenever replayed is
+  faithfulnessVetoed: boolean;       // The judge's Noul contradiction veto set faithfulness to zero
   unverified: boolean;               // Unverified Answer: Jev could not route the query or check its Chunks
+  changed: boolean | null;           // Whether anything sent for the query differs from what a version 3 baseline recorded; null when not compared
+  differences: Record<string, number>;  // Per metric ("answer_correctness"): mean score minus the baseline's; exactly 0 when not changed
+  sampleCount: number;               // Samples behind differences and the floor: 3 for a redrawn query
 }
 
 // Generation tokens as the provider reported them; null where it gave no number, never 0.
@@ -205,8 +213,8 @@ interface Misroute {
 
 interface EvalRunResponse {
   totalQueries: number;                // Total evaluated queries
-  passedGate: boolean | null;          // See the gate rules below; null for a partial run
-  regressionDelta: number | null;      // Worst mean delta vs the baseline's measured metrics; null for a partial run
+  passedGate: boolean | null;          // See the gate rules below; null for a partial run or one the baseline does not cover
+  regressionDelta: number | null;      // Worst drop of a metric vs the baseline; null whenever they are not compared
   meanFaithfulness: number | null;     // Means are over queries where the metric was judged
   meanContextPrecision: number | null;
   meanAnswerRelevance: number | null;
@@ -220,19 +228,37 @@ interface EvalRunResponse {
   routeAccuracyUnverified: number;     // Not scored: Jev could not route, the fallback Route was used
   routeAccuracyErrored: number;        // Not scored: the pipeline failed, no Route was chosen
   misroutes: Misroute[];               // Scored queries off their Expected Route
+  answersByModel: Record<string, number>;  // Model Mix: answers per model ("provider:model"), most first
+  pinnedModel: string | null;          // The one model of a `lattice-rag eval` run; null for Eval Jobs
+  floorRule: "known_good" | "any_query";  // Which queries fail the gate below the floor
+  floorFailures: string[];             // Gold Set ids that failed the floor
+  knownWeak: string[];                 // Below the floor but not Known-Good; reported, never fail
   graphRecall: number | null;          // Mean per-query Graph Recall; null if no query was scored
   graphRecallBySlice: Record<Slice, number>;  // Same, per Slice (only Slices with a scored query)
   graphRecallScored: number;           // Queries with expected entities whose pipeline ran
   usageByModel: Record<string, TokenUsage>;  // Summed over results, keyed "provider:model"
   totalUsage: TokenUsage | null;       // Spent by this run, over every model; null when no provider reported usage
   savedUsage: TokenUsage | null;       // Saved by replayed answers; null when none was replayed (always for Eval Jobs)
+  arm: ExperimentArm | null;           // `lattice-rag eval` only: { model, thinking, modelNamed, settings } the run was configured with
   completion: "complete" | "daily_limit" | "short_of_requests" | "provider_down" | "token_cap" | "unresolved";  // Always "complete" for Eval Jobs
   partial: boolean;                    // `lattice-rag eval --query/--slice`: no gate verdict; always false for Eval Jobs
   notReached: string[];                // Gold Set ids an incomplete run has no result for
   unresolved: { queryId: string; kind: "route" | "noul" | "generation" | "judgment" }[];  // `lattice-rag eval` only: requests neither recorded nor allowed
   sample: number;                      // Which Sample the report is of (`lattice-rag eval --samples`); always 0 for Eval Jobs
-  kernelClass: string | null;          // Kernel Class the prompts were built on; null when unknown or for Eval Jobs
-  goldSetSha256: string | null;        // Hash of the Gold Set's content; null for Eval Jobs
+  kernelClass: string | null;          // Kernel Class the prompts were built on; null when unknown
+  goldSetSha256: string | null;        // Hash of the Gold Set's content
+  comparison: "valid" | "other_model" | "unknown_kernel_class" | "partial_kernel_class" | "other_gold_set";  // Whether the baseline's scores apply to this run
+  metricDifferences: Record<string, MetricDifference>;  // Version 3 baselines: per metric ("answer_correctness"); empty when not compared
+  redraws: EvalQueryResult[];          // Further Samples of changed Known-Good Queries below the floor; always empty for Eval Jobs, so confirm a job that fails only on floorFailures with `lattice-rag eval`
+  redrawsPending: string[];            // Known-Good Queries an incomplete run did not finish redrawing; always empty for Eval Jobs
+}
+
+// A metric's mean difference from the baseline; queries that did not change count as exactly 0
+interface MetricDifference {
+  mean: number;
+  standardError: number;
+  queries: number;                     // Judged in this run and in the baseline
+  changed: number;                     // Of those, how many the change touched
 }
 ```
 
@@ -255,9 +281,13 @@ as accurate routing.
 
 The gate rules live in `eval_baseline.json` under `gate_thresholds`. All are required except
 `route_accuracy_floor`, which is optional and advisory (reported, never gates):
-`passedGate` is false when any query failed, when any judged metric of any query is below
-`min_query_floor`, or when a mean drops more than `max_regression_delta` below its value in
-`metrics`. A metric absent from `metrics` is reported but not regression-checked. `metrics`
+`passedGate` is false when any query failed, when a judged metric of a Known-Good Query (any
+query, if the baseline has no `known_good`) is below `min_query_floor`, or when a metric drops by
+more than `max_regression_delta`. Against a version 2 baseline that drop is the mean's distance
+below its value in `metrics`, and a metric absent there is not checked. Against a version 3
+baseline it is the mean of the per-query differences, and a run with another `comparison` than
+`valid` has no verdict (`null`) unless a query failed
+([production-readiness §6](production-readiness.md)). `metrics`
 and `max_regression_delta` are measured, not chosen: `lattice-rag measure-baseline` derives
 them from two Samples (two standard errors of the noisiest metric) and records each query's
 scores under `sampled`. The committed baseline is still version 2, measured from three runs and
