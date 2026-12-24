@@ -285,6 +285,7 @@ def test_what_jev_answered_before_it_failed_is_kept(files, jev, monkeypatch):
 
     assert stopped.exit_code == 1
     assert "Jev is down" in stopped.output
+    assert jev.calls == 2  # an outage would fail the other two as well
     assert "3 of 4 decisions are still missing" in stopped.output
     assert len(affected(drift(files))) == 3
     jev.fail_after = 1_000
