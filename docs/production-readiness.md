@@ -457,7 +457,7 @@ The command prints how many prompts differ between the classes. A query that got
 
 Replayed results are only valid while the providers still answer alike, and a provider can change a model under the same name. So `provider-check.yml` runs `lattice-rag check-providers` every Monday, or when you start it (`gh workflow run provider-check.yml`). It can only read the repository, and never changes the baseline, the ledger or the recording.
 
-**Cost: about 12,000 generation tokens in 10 requests, at most 20,000.** The recorded answers it asks for again cost 12,113 (#88). It is the only scheduled workflow that spends quota.
+**Cost: about 12,000 generation tokens in 10 requests, at most 20,000.** The first real check, on 2026-12-25, used 11,966 (#88). It is the only scheduled workflow that spends quota.
 
 **When it is red,** find the title of the job summary here:
 
@@ -485,9 +485,9 @@ Replayed results are only valid while the providers still answer alike, and a pr
 Nothing is retrieved, so it needs no local models, and the CPU does not matter.
 
 **What it cannot see.**
-- **Ten queries reveal only large shifts in generation.** With the noise measured for #83, the mean has to move by 0.12 on faithfulness, 0.045 on context precision, and 0.067 on answer relevance and answer correctness. A shift of just that size shows only about half the time. The limit on the judge's scores is much tighter, 0.005.
+- **Ten queries reveal only large shifts in generation.** With the noise measured for #83, the mean has to move by 0.12 on faithfulness, 0.045 on context precision, and 0.067 on answer relevance and answer correctness. A shift of just that size shows only about half the time. The limits on Jev's judge scores are much tighter, 0.007.
 - **A name proves less for Gemini**, which names `gemini-3.5-flash-lite` without a version. It can change behind that name, and then only the scores show it. A changed `system_fingerprint`, or a response that no longer names its model, is reported and never fails the check.
-- **Check Jev's noise figure against the first real run.** The limits use the baseline's noise for the Pinned Eval Model, the difference between the two Samples for Route and Noul decisions, and 0.005 for Jev's scores, which comes from only 20 answers (ADR-0007). **Spread of single changes** shows how much single scores varied, with the expected figure in brackets. If the spread of Jev's scores is well above that and nothing else points to a change, correct `JUDGE_NOISE` in `eval/provider_check.py`; until then, do not rely on a red Jev result. If the real figure were 0.010, Jev would be red in 44% of weeks without a real change. A wide spread with a mean near 0 can also be a real change that raises some scores and lowers others.
+- **Jev's noise figure comes from one run.** The limits use the baseline's noise for the Pinned Eval Model, the difference between the two Samples for Route and Noul decisions, and 0.007 per judgment for Jev's scores. The first real check measured 0.0067, on 20 judgments (#88). **Spread of single changes** shows how much single scores varied, with what the noise figure predicts in brackets (0.0099 for Jev's scores). If Jev's spread stays well above that over several runs and nothing else points to a change, correct `JUDGE_NOISE` in `eval/provider_check.py`. A wide spread with a mean near 0 can also be a real change that raises some scores and lowers others.
 - **False alarms** should come about once a year, if the noise figures are right. One new answer that Jev vetoes moves faithfulness by about 0.095, which is not enough alone (calculation on #88).
 
 **The schedule can stop.** GitHub disables scheduled workflows in a public repository after 60 days without activity. If no check has run for some weeks, enable it again on the Actions page.
