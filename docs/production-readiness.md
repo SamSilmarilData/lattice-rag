@@ -431,7 +431,9 @@ Needed for a new pinned model, Gold Set or Route set, and when the [weekly check
 
 #### If the confirming Sample fails
 
-Never loosen a threshold to make it pass. Find the cause first, in the recordings and reports, and write it on an issue.
+**If a query only errored** (`provider_degraded`, `no_answer_text`, or a pipeline or judge error), run the same command again. Failures are not recorded, so only those queries are asked again.
+
+If every query was judged and the gate still failed, find the cause first, in the recordings and reports, and write it on an issue. Never loosen a threshold to make it pass.
 
 1. **One query, never reliably above the floor.** You may take it off the Known-Good list if its own draws show why it passed both baseline Samples and fails in others. In `eval_baseline.json`, move its id from `known_good` to `known_good_exclusions`, with the date and the reason: `"known_good_exclusions": {"eval_71": "<date and reason>"}`. The query is still judged and still counts in the means.
 2. **Draw a new confirming Sample**, on a fresh copy of the measured recording. The one that failed cannot confirm anything.
