@@ -114,7 +114,7 @@ def job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Job]:
 
 
 def test_without_any_recording_the_run_starts_a_new_one(job):
-    """The committed version 2 baseline has no recording to fetch."""
+    """A version 2 baseline has no recording to fetch."""
     assert job.run("prepare", RESUME_RUN="") == 0
 
     assert not WORKING.exists()
@@ -204,6 +204,15 @@ def test_the_baselines_published_recording_is_fetched_and_verified(job, publishe
     assert job.calls == ["lattice-rag", "fetch-recording", "--output", str(WORKING)]
     assert WORKING.read_text() == "fetched\n"
     assert "eval-baseline-3.0.0" in job.output.read_text()
+
+
+def test_a_refresh_leaves_the_published_recording_alone(job, published):
+    """Replaying it would make the new draws the refresh is for impossible."""
+    assert job.run("prepare", REPLAY="refresh") == 0
+
+    assert job.calls == []
+    assert not WORKING.exists()
+    assert "source=none: a refresh" in job.output.read_text()
 
 
 def test_a_published_recording_that_fails_its_check_stops_the_job(job, published, capsys):
@@ -440,6 +449,59 @@ def test_actions_are_pinned_and_no_expression_reaches_a_shell(workflow, job_name
         if step.get("uses", "").startswith("actions/checkout@"):
             # Otherwise the job's token stays in .git, where every later step can read it
             assert step["with"]["persist-credentials"] is False
+
+
+SECRETS = {
+    "TYPESAFE_API_KEY",
+    "GROQ_API_KEY",
+    "GEMINI_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+}
+
+
+@pytest.mark.parametrize(
+    ("job_name", "step_name", "env"),
+    [
+        ("live-tier", "Choose the Eval Recording", {"RESUME_RUN": "inputs.resume_run"}),
+        (
+            "live-tier",
+            "Run the Live Tier",
+            {
+                "TOKEN_CAP": "inputs.token_cap",
+                "QUERIES": "inputs.queries",
+                "SLICES": "inputs.slices",
+                "REPLAY": "inputs.replay",
+                "GUARDRAIL_SKIP_RERANK_SCORE": "inputs.guardrail_skip_rerank_score",
+                **{name: f"secrets.{name}" for name in SECRETS},
+            },
+        ),
+        (
+            "live-tier",
+            "Write the Job Summary",
+            {
+                "EXIT_CODE": "steps.eval.outputs.exit_code",
+                "EVAL_OUTCOME": "steps.eval.outcome",
+                "SOURCE": "steps.recording.outputs.source",
+            },
+        ),
+        # Any key it is not given, it cannot find in what it is about to make public
+        ("publish-recording", "Publish It", {name: f"secrets.{name}" for name in SECRETS}),
+    ],
+)
+def test_each_step_gets_the_inputs_and_secrets_it_reads(workflow, job_name, step_name, env):
+    """One that is missing here is only an empty default there, without an error."""
+    given = steps_of(workflow, job_name)[step_name]["env"]
+
+    assert {name: given.get(name) for name in env} == {
+        name: f"${{{{ {source} }}}}" for name, source in env.items()
+    }
+
+
+def test_what_is_published_is_the_recording_that_was_chosen(workflow):
+    publish = steps_of(workflow, "publish-recording")["Publish It"]["run"]
+
+    assert publish == f"lattice-rag publish-recording --recording {WORKING}"
 
 
 def test_what_a_run_paid_for_is_uploaded_however_it_ended(workflow):
