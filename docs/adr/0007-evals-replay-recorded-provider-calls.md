@@ -4,7 +4,7 @@ status: accepted
 
 # Evals replay recorded provider calls
 
-**Built.** This records the decisions agreed in #71, and [what changed on the way](#what-changed-on-the-way). The first version 3 baseline is 3.0.0 (#83). How to use it all is in `docs/production-readiness.md` §6.
+**Built.** This records the decisions agreed in #71, and [what changed on the way](#what-changed-on-the-way). The current baseline is 3.1.0 and covers all three Kernel Classes (#83). How to use it all is in `docs/production-readiness.md` §6.
 
 | Part | Command | Ticket |
 |---|---|---|
@@ -80,5 +80,6 @@ Where the build differs from the plan in #71:
 - **A baseline describes only the shipped defaults.** Runs with other settings are refused, so an Experiment Arm cannot become the baseline by accident (PR #136).
 - **`drift` seeds its database with entities**, unlike the Hermetic Tier. #71 expected it to seed without them, but then unmodified code showed 2 of 80 queries as unresolved (#82).
 - **Decisions from `fill-ledger` are marked** in the Decision Ledger, and a measured one always wins. The file they come from can be a stranger's, so it is checked before anything is asked (#84).
+- **A query can be taken off the Known-Good list** when its own draws show that it passed both baseline Samples by luck. The reason is recorded, no threshold changes, and a new Sample must confirm the baseline. `eval_71` is the first (#83).
 - **A baseline is published twice:** first as measured on ARM, then again with the x86 Kernel Classes. A throwaway branch would have made the recording public before the scan for secrets (#87).
 - **The weekly check alarms at 3 standard errors, not 2.** At 2 it would raise 15 to 19 false alarms a year, at 3 about one. The price is that a shift must be half as large again to show (#88, decided 2026-12-25).

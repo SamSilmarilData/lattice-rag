@@ -196,8 +196,6 @@ Every push and pull request runs key-free quality gates (`eval-gate.yml`). Answe
 
 <sub>Interactive &amp; High-Resolution Inspection: <a href="diagrams/d10-cicd-pipeline-dark.html">Dark Specimen</a> | <a href="diagrams/d10-cicd-pipeline-light.html">Light Specimen</a></sub>
 
-> **Baseline 3.0.0 covers only ARM so far.** Until the x86 Kernel Classes are added (3.1.0, #83), Prompt Drift on GitHub says "unknown", and a Live Tier run there gets no verdict.
-
 ### Which task do you have?
 
 | You want to | Do this | Generation tokens |
@@ -219,7 +217,7 @@ Every push and pull request runs key-free quality gates (`eval-gate.yml`). Answe
 lattice-rag drift
 ```
 
-**Cost: nothing.** Prompt Drift needs no keys, and no network once the local models are cached. It rebuilds each query's generation request from the code and the committed Decision Ledger, and compares it with the one the baseline recorded on this CPU's Kernel Class:
+**Cost: no tokens**, and under two minutes: 105 s on an Apple M2, where unmodified code showed 0 of 80 queries affected (#84). Prompt Drift needs no keys, and no network once the local models are cached. It rebuilds each query's generation request from the code and the committed Decision Ledger, and compares it with the one the baseline recorded on this CPU's Kernel Class:
 
 - **unchanged**: the Pinned Eval Model would get the same request, so the recorded answer still applies;
 - **changed**: it would get another request, or none;
@@ -244,7 +242,7 @@ The command seeds its database with entities, as the Live Tier does and the Herm
 
 #### Fill in missing decisions
 
-This turns unresolved queries into changed or unchanged ones. It costs no generation tokens, needs only `TYPESAFE_API_KEY`, and works on any CPU.
+This turns unresolved queries into changed or unchanged ones. It costs no generation tokens, needs only `TYPESAFE_API_KEY`, and works on any CPU. It can save some: when a trial change to `RERANK_HEADROOM` left 58 queries unresolved, filling showed that 16 of them kept their prompt (#84).
 
 1. `gh run download <run id> --name prompt-drift-<kernel class> --dir drift/<run id>` (or `lattice-rag drift --output drift.json` for your own checkout)
 2. `lattice-rag fill-ledger drift/<run id>/drift.json` asks Jev and adds the answers to the Decision Ledger, marked `"filled": true`. It leaves out a request that Jev cannot answer and stops at any other failure. Both exit 1 with the reason, and the same command asks for what is left.
@@ -423,13 +421,27 @@ Needed for a new pinned model, Gold Set or Route set, and when the [weekly check
    lattice-rag eval --samples 3 --recording eval_recording-confirm.jsonl --output confirm.json
    ```
 
-   Samples 0 and 1 replay, which proves nothing. Read the verdict of Sample 2, not the exit code, which is 1 if any of the three fails. If Sample 2 fails, find out why before anything else, and do not loosen a threshold to make it pass. #83 has a worked example: its first confirming Sample failed on one query.
+   Samples 0 and 1 replay, which proves nothing. Read the verdict of Sample 2, not the exit code, which is 1 if any of the three fails. If Sample 2 fails, go to [If the confirming Sample fails](#if-the-confirming-sample-fails).
 4. **[Publish](#published-recordings)** the recording, then commit the baseline, which now names the published file, and its ledger together.
 5. **[Add the x86 Kernel Classes](#adding-the-x86-kernel-classes)**, so that Prompt Drift and the Live Tier work on GitHub.
 
 **Cost: 126,410 tokens for steps 1 and 2 and 63,264 for step 3** (#83; `--plan` had estimated about 174,000 for the first), in 160 and 80 requests. A confirming Sample that has to redraw weak answers costs more: the first one in #83 redrew four queries and used 66,443. That fits into one day of Gemini's free tier.
 
 **What `measure-baseline` refuses:** anything but Samples 0 and 1 of the whole Gold Set, complete, without a failed query or an answer Jev could not check, all from the one model the baseline pins, with every scored answer in `--recording` (after `--replay refresh`, name the new file that run printed), and a Gold Set that changed since the run. It also refuses a run with settings other than the **shipped defaults**, and names each one. A baseline describes what the code does by default, so unset overrides such as `GEMINI_THINKING` in `.env` first. `accept-baseline` and `--add-kernel-class` have the same rule.
+
+#### If the confirming Sample fails
+
+Never loosen a threshold to make it pass. Find the cause first, in the recordings and reports, and write it on an issue.
+
+1. **One query, never reliably above the floor.** You may take it off the Known-Good list if its own draws show why it passed both baseline Samples and fails in others. Remove its id from `known_good` and write the reason and the date in `notes`. The query is still judged and still counts in the means.
+2. **Draw a new confirming Sample**, on a fresh copy of the measured recording. The one that failed cannot confirm anything.
+3. **If another query fails that one, or the cause is anything else**, measure again from step 1 of [Make a new baseline](#make-a-new-baseline). Do not take off a second query.
+
+`accept-baseline` and `measure-baseline` decide Known-Good from the scores alone, so after either, check that the query is still off the list.
+
+**How this went for the current baseline** (3.0.0, published again as 3.1.0 with the x86 classes; #83). The first confirming Sample failed only on `eval_71`, "What are all the fallbacks?". Jev's Route for it is close to a coin flip: the two Routes were never more than 0.07 apart in six draws. On `massive_context` it cleared the floor in all three draws, and both baseline Samples were among them. On `hybrid`, with fewer Chunks, it missed in all three. No other query changed its Route. It was taken off the list, and a new Sample passed with nothing redrawn. That Sample would have passed with `eval_71` on the list too.
+
+**Before you investigate a later red run**, know that `eval_47`, `eval_57` and `eval_63` are Known-Good but missed the floor in one of six draws each. If that is their true rate, redraws included, each fails a fresh Sample about 5% of the time, and at least one of them about 14%. Six draws make this a rough figure.
 
 #### Adding the x86 Kernel Classes
 
@@ -450,6 +462,8 @@ The baseline is measured on an ARM Mac. GitHub's runners cover AVX2 and AVX-512 
 5. Publish the second class's recording, and commit the baseline and its ledger. After a 3.0.0 published in step 1 this is 3.1.0.
 
 On a machine of your own the same works with `lattice-rag eval --recording <copy of the fetched recording> --output class.json`. A recording that does not start with the measured one is refused, so continue each class from the one before.
+
+**Cost:** for baseline 3.1.0 (#83), AVX-512 VNNI took 29,271 tokens for 27 new answers, and then AVX2 took 22,403 for 16. The second class is cheaper, because it can reuse answers of the first. Of the 80 prompts, 27 differ between ARM and AVX-512 VNNI, 25 between ARM and AVX2, and 23 between the two x86 classes; 32 differ on at least one. That is more than the 11 that differ between two Samples on one CPU, which is why results are only compared within a Kernel Class.
 
 The command prints how many prompts differ between the classes. A query that got another request on the new class keeps its own scores there: runs on that class are compared with those, and it is not Known-Good there if it missed the floor. Everything measured stays.
 
@@ -577,7 +591,7 @@ The run exits 3 and lists the queries it did not reach under `notReached`; they 
 The rules are in `eval_baseline.json` under `gate_thresholds`. The gate **fails** when any of these holds:
 - a query's pipeline or judge errored, or no model answered it;
 - a metric's mean difference from the baseline is worse than `max_regression_delta` (the tolerance);
-- a **Known-Good Query** has a judged metric below `min_query_floor`, and two redraws do not clear it.
+- a **Known-Good Query** ([on the baseline's list](#what-a-baseline-holds)) has a judged metric below `min_query_floor`, and two redraws do not clear it.
 
 **Per query** (#80). The baseline holds the keys of each query's generation request and judge request, which includes the context and the answer.
 - **Unchanged queries count as exactly 0.** A query whose keys match has `changed: false`. Any other one differs by its mean score minus its baseline mean. So new Samples, fresh answers to an old prompt and a new judge question all count as changed. A change only to how recorded answers are scored (normalization, the veto threshold) changes no request and does not show here; the reported means and the floor do show it.
@@ -597,7 +611,7 @@ The rules are in `eval_baseline.json` under `gate_thresholds`. The gate **fails*
 
 #### What a baseline holds
 
-`measure-baseline` writes `metrics` (means over both Samples), `max_regression_delta`, `known_good` (every judged metric at or above the floor in both Samples), `pinned_model`, and `sampled`: the recording's name and SHA-256, the Gold Set's version and hash, each query's score per Sample, the hashes of what each query sent per Sample and Kernel Class, each metric's `noise`, the model and Route set it was measured with, and Route Accuracy. The floors and `pass_thresholds` are policy and are edited by hand. The **Decision Ledger**, `decision_ledger.jsonl` beside it, holds the Route and Noul decisions of Sample 0 for every covered Kernel Class. Commit both files together.
+`measure-baseline` writes `metrics` (means over both Samples), `max_regression_delta`, `known_good` (every judged metric at or above the floor in both Samples, less any query [taken off with a reason](#if-the-confirming-sample-fails)), `pinned_model`, and `sampled`: the recording's name and SHA-256, the Gold Set's version and hash, each query's score per Sample, the hashes of what each query sent per Sample and Kernel Class, each metric's `noise`, the model and Route set it was measured with, and Route Accuracy. The floors and `pass_thresholds` are policy and are edited by hand. The **Decision Ledger**, `decision_ledger.jsonl` beside it, holds the Route and Noul decisions of Sample 0 for every covered Kernel Class. Commit both files together.
 
 **Noise and tolerance.** A metric's `noise` is the standard deviation *s* of one query's score between the Samples (the root mean square over its *n* judged queries). The tolerance is two standard errors of a mean difference when every query is redrawn once, `2 x s x sqrt((1/2 + 1/1) / n)`, for the metric where that is largest, rounded up to 0.01, at least 0.01.
 
