@@ -55,9 +55,10 @@ QUERIES: Final[dict[Route, int]] = {"hybrid": 8, "massive_context": 2}
 # A score has shifted when it moved by more than this many expected standard errors. Ten scores
 # are compared every week: 3 gives about one false alarm a year, and 2 gave at least 15 (#88)
 SHIFT_LIMIT: Final = 3.0
-# How much Jev's score of the same answer varies between requests (ADR-0007). A baseline cannot
-# say: it asks for each judgment once
-JUDGE_NOISE: Final = 0.005
+# How much Jev's score of the same answer varies between requests. A baseline cannot say: it asks
+# for each judgment once. From the first real check (one run, see #88): single changes in the
+# four scores of 20 judgments had a standard deviation of 0.0095, which is 0.0067 per judgment
+JUDGE_NOISE: Final = 0.007
 
 
 class NothingToCheckError(ValueError):
