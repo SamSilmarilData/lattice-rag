@@ -515,6 +515,20 @@ async def test_known_good_is_decided_again_for_the_affected_queries_only(work):
     assert "Known-Good no longer: q2" in done.output
 
 
+async def test_accepting_keeps_an_excluded_query_off_known_good(work):
+    """q2 is affected and clears the floor in both Samples; only the exclusion keeps it off."""
+    exclusions = {"q2": "Two Routes, two answers"}
+    work.edit(lambda d: d.update(known_good=["q1", "q3", "hi"], known_good_exclusions=exclusions))
+
+    done = work.accept(await work.gate_samples(2, "new", chunks=REWORDED))
+
+    assert done.exit_code == 0, done.output
+    assert work.data()["known_good"] == ["q1", "q3", "hi"]
+    assert work.data()["known_good_exclusions"] == exclusions
+    assert "Kept off Known-Good: q2 (Two Routes, two answers)" in done.output
+    assert "Known-Good now" not in done.output
+
+
 RANKED: Any = {**CHUNKS, "q3": "Ranked otherwise."}
 
 

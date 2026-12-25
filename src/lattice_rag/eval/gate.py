@@ -18,6 +18,8 @@ every threshold the gate applies, so the gate's rules are visible in one place:
                          "answer_relevance": float, "answer_correctness": float}},
   "known_good": [str, ...],                          # Gold Set ids that cleared the floor in
                                                      # both Samples
+  "known_good_exclusions": {id: reason},             # optional; taken off known_good by hand,
+                                                     # and kept off by every command
   "notes": [str, ...],                               # one line per accepted change (#85)
   "sampled": {                                       # see SampledMeasurement
      "recording": {"file": str, "sha256": str,
@@ -32,7 +34,8 @@ every threshold the gate applies, so the gate's rules are visible in one place:
 
 ``lattice-rag measure-baseline`` writes all of it from two Samples (``eval/measurement.py``),
 and ``accept-baseline`` replaces the results of the queries a deliberate change affected,
-except the floors and the per-query pass thresholds, which are policy and are set by hand.
+except the floors, the per-query pass thresholds and ``known_good_exclusions``, which are set by
+hand.
 ``known_good`` lets the gate fail on new failures rather than on every hard query.
 
 A run is compared with a version 3 file query by query (:func:`apply_gate`). Version 2 files
@@ -227,6 +230,9 @@ class Baseline(msgspec.Struct, frozen=True):
     # Known-Good Queries: Gold Set ids that cleared the floor in every baseline run or Sample.
     # None (absent) keeps the legacy rule: any query below the floor fails.
     known_good: list[str] | None = None
+    # Gold Set id -> why a person took the query off Known-Good. It stays off, whatever it scores,
+    # until a person removes the entry
+    known_good_exclusions: dict[str, str] = {}
     # The Pinned Eval Model every Live Tier answer comes from, as an LLM_POOL member
     # (``provider:model[@thinking]``). None: the default Model Pool's first member.
     pinned_model: str | None = None
@@ -262,6 +268,17 @@ def load_baseline(path: str | Path) -> Baseline:
         missing = [name for name in needed if getattr(baseline, name) is None]
         if missing:
             raise BaselineError(f"Invalid baseline {file}: version 3 needs {', '.join(missing)}")
+    excluded = baseline.known_good_exclusions.keys()
+    if both := sorted(excluded & set(baseline.known_good or ())):
+        raise BaselineError(
+            f"Invalid baseline {file}: {', '.join(both)} is in both known_good and "
+            "known_good_exclusions"
+        )
+    if baseline.sampled and (unmeasured := sorted(excluded - baseline.sampled.queries.keys())):
+        raise BaselineError(
+            f"Invalid baseline {file}: known_good_exclusions names {', '.join(unmeasured)}, which "
+            "it does not measure"
+        )
     for kernel, sent in (baseline.sampled.requests if baseline.sampled else {}).items():
         for q, r in sent.items():
             if not r.judgments or {len(r.generation), len(r.decisions)} != {len(r.judgments)}:

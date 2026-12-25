@@ -10,7 +10,7 @@ from pathlib import Path
 
 import click
 
-from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, baseline_option
+from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, baseline_option, echo_exclusions
 
 _baseline_option = baseline_option(
     "The version 3 baseline to update; its Decision Ledger lies beside it"
@@ -81,6 +81,7 @@ def accept_baseline(
     ):
         if ids:
             click.echo(f"{label}: {', '.join(ids)}")
+    echo_exclusions(done.baseline)
     if done.other_classes:
         left = [
             f"{k} ({n} of {len(sampled.queries)} queries left)"
