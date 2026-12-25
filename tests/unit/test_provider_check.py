@@ -174,16 +174,16 @@ def test_worse_answers_under_the_same_name_turn_only_generation_red(providers):
     assert "# Provider check: groq:qwen/qwen3.8-27b moved" in done.output
 
 
-@pytest.mark.parametrize(("off", "said"), [(0.034, "no change"), (0.036, "moved")])
+@pytest.mark.parametrize(("off", "said"), [(0.048, "no change"), (0.050, "moved")])
 def test_jev_moved_when_its_scores_shift_by_more_than_three_standard_errors(providers, off, said):
-    """Six judgments, each score one asked against one recorded, noise 0.005: the limit is
-    3 x 0.005 x sqrt(2 / 6) = 0.0087. A score of 0 to 4 counts a quarter: 0.0085 and 0.0090.
+    """Six judgments, each score one asked against one recorded, noise 0.007: the limit is
+    3 x 0.007 x sqrt(2 / 6) = 0.0121. A score of 0 to 4 counts a quarter: 0.0120 and 0.0125.
     The generated answers are compared under today's Jev, so they did not move."""
     providers.jev.lowered = lambda _: off
 
     done = providers.check()
 
-    assert "±0.0087" in done.output
+    assert "±0.0121" in done.output
     assert outcomes(done) == {"Jev": said, "groq": "no change"}
 
 
@@ -215,7 +215,7 @@ def test_the_model_moved_when_its_scores_shift_by_more_than_three_standard_error
 
 def test_shifts_that_cancel_out_show_in_the_spread(providers):
     """Six judgments moved by 0.05 each, half of them up. The mean stays, so nothing is red, but
-    single changes should vary by only 0.005 x sqrt(2) = 0.0071."""
+    single changes should vary by only 0.007 x sqrt(2) = 0.0099."""
 
     def lowered(state: dict[str, str]) -> float:
         # Per query: its Route, its Noul request, then the two judgments
@@ -228,7 +228,7 @@ def test_shifts_that_cancel_out_show_in_the_spread(providers):
 
     row = next(x for x in done.output.splitlines() if x.startswith("| faithfulness"))
     assert "+0.0000" in row
-    assert "0.0548 (0.0071)" in row
+    assert "0.0548 (0.0099)" in row
 
 
 @pytest.mark.parametrize(("kind", "answer"), [("relevant_", "noul"), ("route", "probabilities")])
