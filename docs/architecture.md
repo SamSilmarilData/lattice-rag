@@ -81,3 +81,10 @@ Instead of invoking large generative models for intent recognition, `lattice-rag
 
 ### 3.6 Keeping CPU Work Off the Event Loop
 Embedding, reranking, GLiNER extraction and LatticeDB reads and writes run in worker threads via `asyncio.to_thread()`, so the Litestar event loop keeps serving other requests. ONNX Runtime releases the GIL during inference, so the heaviest work (embedding and reranking) runs in parallel with request handling, without the pickling and model-reload cost of a process pool.
+
+### 3.7 Evaluation
+Answers are evaluated with the same pipeline that serves users, over the Gold Set (`eval_dataset.json`) and a throwaway database. There are two tiers (ADR-0002):
+- **Hermetic Tier:** key-free, checks retrieval only, and gates every PR. The same job shows **Prompt Drift**: which queries would send another prompt than the baseline's.
+- **Live Tier:** started by a person, advisory, judged by Jev. Every answer comes from one Pinned Eval Model, and not from the Model Pool. Provider calls are kept in an **Eval Recording** and replayed when the identical request comes up again (ADR-0007).
+
+The recording wraps the clients of the router, the guardrail, the judge and the pinned model. Only the eval commands wire it in, through `build_harness()`; the server never reads or writes one. A weekly provider check asks some recorded questions again, to notice a model that changed under the same name. The tasks, commands and costs are in [production-readiness §6](production-readiness.md#6-continuous-integration--evaluation).

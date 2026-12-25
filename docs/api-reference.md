@@ -287,7 +287,7 @@ more than `max_regression_delta`. Against a version 2 baseline that drop is the 
 below its value in `metrics`, and a metric absent there is not checked. Against a version 3
 baseline it is the mean of the per-query differences, and a run with another `comparison` than
 `valid` has no verdict (`null`) unless a query failed
-([production-readiness §6](production-readiness.md)). `metrics`
+([production-readiness §6](production-readiness.md#what-the-gate-decides)). `metrics`
 and `max_regression_delta` are measured, not chosen: `lattice-rag measure-baseline` derives
 them from two Samples (two standard errors of the noisiest metric) and records each query's
 scores under `sampled`. The committed baseline is still version 2, measured from three runs and

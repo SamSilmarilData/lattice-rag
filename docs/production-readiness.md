@@ -271,7 +271,7 @@ lattice-rag eval --output run.json
 **Cost: only what is not recorded.** A change that alters no prompt spends 0 tokens. Ten changed `hybrid` queries cost about 6,500, or 10,700 if they are the ten most expensive ones (worked out from #83's recording; no such run has been made yet). A fresh Sample of everything costs about 63,000. A changed judge question costs only Jev calls.
 
 - **Start from the baseline's recording**, as above. Without it the run draws new answers for unchanged queries too, and warns you. `fetch-recording` does not overwrite another file: move an old `eval_recording.jsonl` away first.
-- **Leave the filters off if you want a verdict.** Unchanged queries replay for free, so a full run costs no more than the affected ones. `--query ID` and `--slice SLICE` (both repeatable) give a **partial** report without a verdict.
+- **Leave the filters off if you want a verdict.** Unchanged queries replay for free, so a full run costs no more than the affected ones. `--query ID` and `--slice SLICE` (both repeatable; an unknown one is refused) give a **partial** report without a verdict, which cannot become a baseline.
 - **The verdict needs a covered CPU.** On a Kernel Class the baseline does not cover, the run has no verdict (exit 3).
 - **If it stops early** (exit 3), run the same command again. It continues where it stopped.
 
@@ -369,6 +369,8 @@ Use this when a prompt or retrieval change moves the scores on purpose. Only the
    lattice-rag eval --samples 2 --recording eval_recording-accept.jsonl --output accept.json
    ```
 
+   If it stops early, the same command continues it.
+
 2. Replace the affected results:
 
    ```bash
@@ -393,7 +395,7 @@ Use this when a prompt or retrieval change moves the scores on purpose. Only the
 
 Needed for a new pinned model, Gold Set or Route set, and when the [weekly check](#the-weekly-provider-check) confirms that a provider changed a model. A baseline is measured from two Samples, so its noise includes Noul and the router changing their minds. For a new pinned model, first edit `pinned_model` in `eval_baseline.json`: a run with `--model` never becomes a baseline.
 
-1. **Record two Samples** in a file of their own, because the baseline stores the file's hash. Preview with `--plan` first. Two Samples exceed the default cap of 100,000 tokens.
+1. **Record two Samples** in a file of their own, because the baseline stores the file's hash. Preview with `--plan` first. Two Samples exceed the default cap of 100,000 tokens. If the run stops early, the same command continues it.
 
    ```bash
    lattice-rag eval --samples 2 --token-cap 250000 --recording eval_recording-baseline.jsonl \
