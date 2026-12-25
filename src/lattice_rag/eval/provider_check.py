@@ -52,8 +52,9 @@ from lattice_rag.vocabulary import RecordKind, Route
 
 # How many queries to ask again, by the Route the baseline recorded
 QUERIES: Final[dict[Route, int]] = {"hybrid": 8, "massive_context": 2}
-# A score has shifted when it moved by more than this many expected standard errors
-SHIFT_LIMIT: Final = 2.0
+# A score has shifted when it moved by more than this many expected standard errors. Ten scores
+# are compared every week: 3 gives about one false alarm a year, and 2 gave at least 15 (#88)
+SHIFT_LIMIT: Final = 3.0
 # How much Jev's score of the same answer varies between requests (ADR-0007). A baseline cannot
 # say: it asks for each judgment once
 JUDGE_NOISE: Final = 0.005
