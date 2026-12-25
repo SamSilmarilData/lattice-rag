@@ -174,10 +174,13 @@ def test_worse_answers_under_the_same_name_turn_only_generation_red(providers):
     assert "# Provider check: groq:qwen/qwen3.8-27b moved" in done.output
 
 
-@pytest.mark.parametrize(("off", "said"), [(0.048, "no change"), (0.050, "moved")])
+@pytest.mark.parametrize(
+    ("off", "said"), [(0.048, "no change"), (0.050, "moved"), (-0.050, "moved")]
+)
 def test_jev_moved_when_its_scores_shift_by_more_than_three_standard_errors(providers, off, said):
     """Six judgments, each score one asked against one recorded, noise 0.007: the limit is
     3 x 0.007 x sqrt(2 / 6) = 0.0121. A score of 0 to 4 counts a quarter: 0.0120 and 0.0125.
+    Higher scores are a change of model as much as lower ones.
     The generated answers are compared under today's Jev, so they did not move."""
     providers.jev.lowered = lambda _: off
 
@@ -211,6 +214,22 @@ def test_the_model_moved_when_its_scores_shift_by_more_than_three_standard_error
 
     assert "±0.1061" in done.output
     assert outcomes(done)["groq"] == said
+
+
+def test_each_metric_of_the_model_has_the_limit_of_its_own_noise(providers):
+    """As above, 3 x noise x sqrt(1.5 / 3)."""
+    noise = {"faithfulness": 0.05, "answer_relevance": 0.10, "answer_correctness": 0.15}
+    providers.edit_baseline(lambda b: b["sampled"]["noise"].update(noise))
+
+    done = providers.check()
+
+    generated = done.output.partition("## groq")[2]
+    limits = dict(re.findall(r"^\| (\w+) \|.*?±([\d.]+) \|", generated, re.M))
+    assert {m: limits[m] for m in noise} == {
+        "faithfulness": "0.1061",
+        "answer_relevance": "0.2121",
+        "answer_correctness": "0.3182",
+    }
 
 
 def test_shifts_that_cancel_out_show_in_the_spread(providers):
@@ -317,13 +336,16 @@ def test_a_provider_that_moved_outweighs_one_not_fully_asked(providers):
 
 
 def test_when_jev_cannot_answer_no_generation_is_paid_for(providers):
-    providers.jev.fail = RuntimeError("rate limit exceeded")
+    providers.jev.fail = RuntimeError("rate limit exceeded for Bearer hidden-key")
 
     done = providers.check()
 
     assert done.exit_code == 3, done.output
     assert outcomes(done) == {"Jev": "incomplete", "groq": "incomplete"}
     assert providers.groq.bodies == []
+    for shown in (done.output, providers.summary.read_text()):
+        assert "rate limit exceeded" in shown
+        assert "hidden-key" not in shown
 
 
 def test_a_jev_answer_without_every_question_is_incomplete(providers):

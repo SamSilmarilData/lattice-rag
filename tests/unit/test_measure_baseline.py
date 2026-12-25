@@ -28,6 +28,7 @@ from lattice_rag.eval import runner as runner_module
 from lattice_rag.eval.arms import shipped_arm
 from lattice_rag.eval.gate import BaselineError, QueryRequests, load_baseline
 from lattice_rag.eval.gold_set import gold_set_sha256, load_gold_set
+from lattice_rag.eval.ledger import load_ledger_of
 from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING
 from lattice_rag.vocabulary import GenerationProvider
 from tests.unit.arm_helpers import as_shipped
@@ -833,8 +834,10 @@ async def test_a_recording_with_other_answers_to_the_same_requests_is_refused(tm
 
 
 def test_the_committed_baseline_loads():
-    """Whatever its version: #83 commits the first version 3 one."""
-    load_baseline(Path(__file__).resolve().parents[2] / "eval_baseline.json")
+    """With the Decision Ledger beside it, which holds every decision it used."""
+    path = Path(__file__).resolve().parents[2] / "eval_baseline.json"
+
+    load_ledger_of(path, load_baseline(path))
 
 
 def test_a_version_2_baseline_still_loads():

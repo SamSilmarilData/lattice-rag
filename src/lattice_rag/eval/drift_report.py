@@ -117,13 +117,14 @@ def _next(report: DriftReport, own: list[QueryDrift], run_id: str | None) -> str
                 f"lattice-rag fill-ledger drift/{run}/drift.json"
             )
         )
-    judge = [q.query_id for q in own if not (q.failed or q.no_entry)]
-    if not judge:
+    if all(q.failed or q.no_entry for q in own):
         return "**Next:** see the notes above."
-    chosen = "" if len(judge) == len(report.queries) else "".join(f" --query {q}" for q in judge)
     return (
-        "**Next:** judge the queries this changes. This previews the run; leave out `--plan` to "
-        f"make it:\n\n{_code(f'lattice-rag eval --plan{chosen}')}"
+        "**Next:** judge this change. Unchanged queries replay for free, and only a run of all of "
+        "them gives a verdict. This previews the run; leave out `--plan` to make it:\n\n"
+        + _code(
+            "lattice-rag fetch-recording --output eval_recording.jsonl\nlattice-rag eval --plan"
+        )
     )
 
 

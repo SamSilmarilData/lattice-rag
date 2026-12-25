@@ -19,6 +19,7 @@ from typesafe_sdk import Choice, Noul, TypeSafeBadRequestError
 
 from lattice_rag import cli
 from lattice_rag.eval.hermetic import _NoEntities
+from lattice_rag.retrieval.vector_search import HybridSearcher
 from tests import drift_workflow
 from tests.unit import test_prompt_drift
 from tests.unit.test_prompt_drift import _edit_ledger, _refuse, affected, drift, models
@@ -82,6 +83,20 @@ def test_a_drift_that_cannot_be_computed_is_unknown_and_fails_no_check(files):
     result = result_of(files, extractor=NoModel)
 
     assert "the model is not in the cache" in result["unknown"]
+
+
+def test_a_secret_in_the_failure_is_shown_nowhere(files):
+    class Refused(_NoEntities):
+        def extract_entities_batch(self, texts: list[str]) -> list[list[Any]]:
+            raise OSError("401 for https://hub/?token=hf_private")
+
+    summary, result = files / "summary.md", files / "drift.json"
+
+    ran = drift(files, "--summary", str(summary), "--output", str(result), extractor=Refused)
+
+    for shown in (ran.output, summary.read_text(), result.read_text()):
+        assert "401 for" in shown
+        assert "hf_private" not in shown
 
 
 # --- Filling the ledger ---------------------------------------------------------------------
@@ -168,6 +183,21 @@ def test_an_answer_the_ledger_kept_from_before_an_accepted_change_is_used_again(
 
     assert jev.calls == 0
     assert affected(drift(files)) == {"q_risotto": "changed"}
+
+
+def test_an_old_result_cannot_turn_measured_decisions_into_filled_ones(files, jev, monkeypatch):
+    """The change was accepted after the result was written, which measured its decisions."""
+    monkeypatch.setattr("lattice_rag.eval.runner.detect_kernel_class", lambda: "arm")
+    result_of(files, broken_for="risotto")
+    drift_workflow.accept(files, models("risotto"), "--reason", "made-up scores")
+    before = (files / "decision_ledger.jsonl").read_bytes()
+
+    done = fill(files)
+
+    assert done.exit_code == 0, done.output
+    assert done.output.endswith(": 0 decisions from Jev\n")
+    assert (files / "decision_ledger.jsonl").read_bytes() == before
+    assert affected(drift(files, broken_for="risotto")) == {}
 
 
 def test_pruning_removes_filled_decisions_no_class_uses(files, jev):
@@ -262,7 +292,7 @@ def test_a_request_jev_cannot_answer_does_not_hold_up_the_others(files, jev, mon
         if "pulsar" not in state["query"].lower() or jev.calls != 1:
             return answered
         if problem == "refused":
-            raise TypeSafeBadRequestError(400, "no \x1b[2J", httpx2.Headers())
+            raise TypeSafeBadRequestError(400, "no \x1b[2J Bearer hidden-key", httpx2.Headers())
         return answered.model_copy(update={"answers": {}})
 
     monkeypatch.setattr(jev, "system_one", system_one)
@@ -273,6 +303,7 @@ def test_a_request_jev_cannot_answer_does_not_hold_up_the_others(files, jev, mon
     assert "1 of 4 decisions are still missing" in done.output
     assert "q_pulsar (route)" in done.output
     assert "\x1b" not in done.output
+    assert "hidden-key" not in done.output
     assert affected(drift(files)) == {"q_pulsar": "unresolved"}
 
 
@@ -446,8 +477,33 @@ def test_changed_queries_are_to_be_judged(files, monkeypatch):
     summary = summary_of(files)
 
     assert "3 unchanged, 1 changed, 0 unresolved" in summary
-    assert "lattice-rag eval --plan --query q_risotto\n" in summary
+    # Filtered to this query, the run could not give a verdict
+    commands = (
+        "lattice-rag fetch-recording --output eval_recording.jsonl\nlattice-rag eval --plan\n"
+    )
+    assert commands in summary
     assert "fill-ledger" not in summary
+
+
+@pytest.mark.parametrize(("failing", "judged"), [("risotto", True), ("", False)])
+def test_failed_queries_leave_the_changed_ones_to_be_judged(files, monkeypatch, failing, judged):
+    """Judging says nothing while every affected query fails."""
+    search = HybridSearcher.search
+
+    async def broken(self: Any, query: str, *args: Any, **options: Any) -> Any:
+        if failing in query:
+            raise OSError("no index")
+        return await search(self, query, *args, **options)
+
+    monkeypatch.setattr(HybridSearcher, "search", broken)
+    monkeypatch.setattr("lattice_rag.generation.prompt.SYSTEM_PROMPT", "Answer briefly.")
+
+    summary = summary_of(files)
+
+    assert "4 of 4 generated queries affected" in summary
+    assert "Pipeline failed for: " in summary
+    assert ("lattice-rag eval --plan" in summary) is judged
+    assert ("see the notes above" in summary) is not judged
 
 
 def test_nothing_affected_needs_nothing(files):
