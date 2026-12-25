@@ -174,25 +174,25 @@ def test_worse_answers_under_the_same_name_turn_only_generation_red(providers):
     assert "# Provider check: groq:qwen/qwen3.8-27b moved" in done.output
 
 
-@pytest.mark.parametrize(("off", "said"), [(0.02, "no change"), (0.03, "moved")])
-def test_jev_moved_when_its_scores_shift_by_more_than_two_standard_errors(providers, off, said):
+@pytest.mark.parametrize(("off", "said"), [(0.034, "no change"), (0.036, "moved")])
+def test_jev_moved_when_its_scores_shift_by_more_than_three_standard_errors(providers, off, said):
     """Six judgments, each score one asked against one recorded, noise 0.005: the limit is
-    2 x 0.005 x sqrt(2 / 6) = 0.0058. A score of 0 to 4 counts a quarter: 0.0050 and 0.0075.
+    3 x 0.005 x sqrt(2 / 6) = 0.0087. A score of 0 to 4 counts a quarter: 0.0085 and 0.0090.
     The generated answers are compared under today's Jev, so they did not move."""
     providers.jev.lowered = lambda _: off
 
     done = providers.check()
 
-    assert "±0.0058" in done.output
+    assert "±0.0087" in done.output
     assert outcomes(done) == {"Jev": said, "groq": "no change"}
 
 
-@pytest.mark.parametrize(("off", "said"), [(0.28, "no change"), (0.29, "moved")])
-def test_the_model_moved_when_its_scores_shift_by_more_than_two_standard_errors(
+@pytest.mark.parametrize(("off", "said"), [(0.42, "no change"), (0.43, "moved")])
+def test_the_model_moved_when_its_scores_shift_by_more_than_three_standard_errors(
     providers, off, said
 ):
     """Three queries, one new answer against two recorded ones, noise 0.05: the limit is
-    2 x 0.05 x sqrt(1.5 / 3) = 0.0707. The shifts are 0.0700 and 0.0725."""
+    3 x 0.05 x sqrt(1.5 / 3) = 0.1061. The shifts are 0.1050 and 0.1075."""
     providers.edit_baseline(
         lambda b: b["sampled"].update(noise=dict.fromkeys(b["sampled"]["noise"], 0.05))
     )
@@ -209,7 +209,7 @@ def test_the_model_moved_when_its_scores_shift_by_more_than_two_standard_errors(
 
     done = providers.check()
 
-    assert "±0.0707" in done.output
+    assert "±0.1061" in done.output
     assert outcomes(done)["groq"] == said
 
 
@@ -566,14 +566,14 @@ def test_decision_noise_is_the_spread_between_samples_on_one_route(providers):
 
 
 def test_routes_and_noul_decisions_have_their_own_limits(providers, monkeypatch):
-    """2 x noise x sqrt(1.5 / 3): one new decision against two recorded ones, for 3 queries."""
+    """3 x noise x sqrt(1.5 / 3): one new decision against two recorded ones, for 3 queries."""
     noise = provider_check.DecisionNoise(route=0.01, noul=0.02)
     monkeypatch.setattr(provider_check, "decision_noise", lambda *_: noise)
 
     done = providers.check()
 
-    assert re.search(r"^\| route \|.*±0\.0141 \|", done.output, re.M), done.output
-    assert re.search(r"^\| noul \|.*±0\.0283 \|", done.output, re.M)
+    assert re.search(r"^\| route \|.*±0\.0212 \|", done.output, re.M), done.output
+    assert re.search(r"^\| noul \|.*±0\.0424 \|", done.output, re.M)
 
 
 # --- the workflow file ---
