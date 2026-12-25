@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 # Extra Stage 1 candidates the cross-encoder may promote into the top_k. Every candidate is
 # reranked, and on CPU each costs roughly 100 ms, so this trades recall against latency.
-RERANK_HEADROOM = 3
+RERANK_HEADROOM = 2
 
 
 @dataclass
