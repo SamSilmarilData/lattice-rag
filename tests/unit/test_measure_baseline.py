@@ -280,6 +280,39 @@ def test_a_known_good_query_clears_the_floor_in_both_samples(files):
     assert "known_good -> 1 of 4" in done.output
 
 
+def _exclude(files: Files, **exclusions: str) -> None:
+    """Take queries off Known-Good by hand, as a person edits the file."""
+    data = json.loads(files.baseline.read_text())
+    data["known_good"] = [q for q in data.get("known_good", []) if q not in exclusions]
+    files.baseline.write_text(json.dumps(data | {"known_good_exclusions": exclusions}))
+
+
+def test_measuring_again_keeps_an_excluded_query_off_known_good(files):
+    files.measure(*GOOD)
+    _exclude(files, b="Two Routes, two answers")
+
+    done = files.measure(*GOOD, record=False)
+
+    assert done.exit_code == 0, done.output
+    baseline = load_baseline(files.baseline)
+    assert baseline.known_good == ["a", "c", "d"]
+    assert baseline.known_good_exclusions == {"b": "Two Routes, two answers"}
+    assert "Kept off Known-Good: b (Two Routes, two answers)" in done.output
+
+
+def test_an_exclusion_the_new_gold_set_lacks_is_refused_before_anything_changes(files):
+    """Kept, it would make a baseline that does not load; dropped, nobody would know."""
+    files.measure(*GOOD)
+    _exclude(files, d="Two Routes, two answers")
+    before = files.baseline.read_bytes(), files.ledger.read_bytes()
+
+    done = files.measure(sample(0, *FIRST[:3]), sample(1, *SECOND[:3]), record=False)
+
+    assert done.exit_code == 1, done.output
+    assert "known_good_exclusions names d" in done.output
+    assert (files.baseline.read_bytes(), files.ledger.read_bytes()) == before
+
+
 def test_a_query_no_model_answered_has_scores_but_no_prompt(files):
     def with_chitchat(number: int) -> EvalRunResponse:
         report = sample(number, *FIRST)
@@ -533,6 +566,18 @@ def _on_avx2(report: EvalRunResponse, *changed: str) -> EvalRunResponse:
         for r in report.results
     ]
     return msgspec.structs.replace(report, results=results, kernel_class="avx2")
+
+
+def test_adding_a_kernel_class_keeps_the_exclusions(files):
+    files.measure(*GOOD)
+    _exclude(files, b="Two Routes, two answers")
+
+    done = files.measure(_on_avx2(GOOD[0]), add=True)
+
+    assert "Kept off Known-Good: b (Two Routes, two answers)" in done.output
+    baseline = load_baseline(files.baseline)
+    assert baseline.known_good == ["a", "c", "d"]
+    assert baseline.known_good_exclusions == {"b": "Two Routes, two answers"}
 
 
 def test_a_kernel_class_is_added_without_measuring_again(files):
@@ -809,6 +854,20 @@ def test_a_version_3_baseline_without_its_evidence_is_refused(files, field):
     files.baseline.write_text(json.dumps(data))
 
     with pytest.raises(BaselineError, match=f"version 3 needs {field}"):
+        load_baseline(files.baseline)
+
+
+@pytest.mark.parametrize(
+    ("excluded", "why"),
+    [("b", "b is in both known_good and known_good_exclusions"), ("z", "names z, which")],
+)
+def test_an_exclusion_that_contradicts_the_baseline_is_refused(files, excluded, why):
+    files.measure(*GOOD)
+    data = json.loads(files.baseline.read_text())
+    data["known_good_exclusions"] = {excluded: "Two Routes, two answers"}
+    files.baseline.write_text(json.dumps(data))
+
+    with pytest.raises(BaselineError, match=why):
         load_baseline(files.baseline)
 
 
