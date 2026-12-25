@@ -19,6 +19,7 @@ from typesafe_sdk import Choice, Noul, TypeSafeBadRequestError
 
 from lattice_rag import cli
 from lattice_rag.eval.hermetic import _NoEntities
+from lattice_rag.retrieval.vector_search import HybridSearcher
 from tests import drift_workflow
 from tests.unit import test_prompt_drift
 from tests.unit.test_prompt_drift import _edit_ledger, _refuse, affected, drift, models
@@ -482,6 +483,27 @@ def test_changed_queries_are_to_be_judged(files, monkeypatch):
     )
     assert commands in summary
     assert "fill-ledger" not in summary
+
+
+@pytest.mark.parametrize(("failing", "judged"), [("risotto", True), ("", False)])
+def test_failed_queries_leave_the_changed_ones_to_be_judged(files, monkeypatch, failing, judged):
+    """Judging says nothing while every affected query fails."""
+    search = HybridSearcher.search
+
+    async def broken(self: Any, query: str, *args: Any, **options: Any) -> Any:
+        if failing in query:
+            raise OSError("no index")
+        return await search(self, query, *args, **options)
+
+    monkeypatch.setattr(HybridSearcher, "search", broken)
+    monkeypatch.setattr("lattice_rag.generation.prompt.SYSTEM_PROMPT", "Answer briefly.")
+
+    summary = summary_of(files)
+
+    assert "4 of 4 generated queries affected" in summary
+    assert "Pipeline failed for: " in summary
+    assert ("lattice-rag eval --plan" in summary) is judged
+    assert ("see the notes above" in summary) is not judged
 
 
 def test_nothing_affected_needs_nothing(files):
