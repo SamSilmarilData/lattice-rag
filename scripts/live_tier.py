@@ -214,6 +214,7 @@ def _outcome(report: EvalRunResponse | None) -> str:
     """What happened, in a few words, from the eval step's exit code and outcome."""
     from lattice_rag.api.dtos import EvalCompletion
     from lattice_rag.eval.runner import INCOMPLETE_REASONS, NOT_COMPARABLE_REASONS
+    from lattice_rag.eval_command import EXIT_NOT_DECIDED
 
     code, step = _env("EXIT_CODE"), _env("EVAL_OUTCOME")
     if step == "cancelled":
@@ -224,13 +225,13 @@ def _outcome(report: EvalRunResponse | None) -> str:
         return "Stopped before it finished, for instance by its time limit"
     if code == "2":
         return "Refused: the run needs something it does not have (see the error above)"
-    if report is None or code not in ("0", "1", "3"):
+    if report is None or code not in ("0", "1", str(EXIT_NOT_DECIDED)):
         return "Crashed"
     if report.completion != EvalCompletion.COMPLETE:
         return f"Incomplete: {INCOMPLETE_REASONS[report.completion]}"
     if report.partial:
         return "Partial run finished: no gate verdict"
-    if code == "3":
+    if code == str(EXIT_NOT_DECIDED):
         return f"No verdict: {NOT_COMPARABLE_REASONS[report.comparison]}"
     return "Passed" if code == "0" else "Gate failed"
 

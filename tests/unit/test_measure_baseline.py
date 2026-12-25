@@ -833,7 +833,7 @@ async def test_a_recording_with_other_answers_to_the_same_requests_is_refused(tm
 
 
 def test_the_committed_baseline_loads():
-    """Whatever its version: #83 commits the first version 3 one."""
+    """With the Decision Ledger beside it."""
     load_baseline(Path(__file__).resolve().parents[2] / "eval_baseline.json")
 
 

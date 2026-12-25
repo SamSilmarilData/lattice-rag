@@ -234,7 +234,7 @@ lattice-rag drift
 
 Drift is information: the command exits 0 whatever it finds. It exits 1 only when the baseline, the ledger or the Gold Set is missing or malformed, or when the ledger lacks a decision the baseline used. `--graph-context on` or `relational` compares as if that mode were the default; with `on` every prompt differs, so nothing is unchanged. A new graph-context default needs its own decision (#65).
 
-**On every PR** the `hermetic-tier` job runs this after the gate, for forks too, and posts no comment. Its job summary has the counts, the affected queries, the Kernel Class and the command to run next.
+**On every PR** the `hermetic-tier` job runs this after the gate, also when the gate failed and for forks, and posts no comment. Its job summary has the counts, the affected queries, the Kernel Class and the command to run next.
 - **Drift that is already on `main`** shows too, because the baseline is the reference. The job compares with the newest result among the last 10 pushes to `main` on the same Kernel Class. A changed query is marked as already on `main` if `main` sends exactly the same request. A query that is unresolved on both is not: the PR may use Jev's answer in another way. Changes merged after that push count as the PR's own. Without a result to compare with, the summary says that inherited drift may be included.
 - **The artifact** `prompt-drift-<kernel class>` holds `drift.json` (`drift --output`), with every missing decision as a complete request.
 

@@ -152,7 +152,7 @@ jobs:
         # INT8 rerank scores differ by CPU kernel (AVX2 vs AVX-512 VNNI); see production-readiness.md
         run: |
           grep -m1 'model name' /proc/cpuinfo
-          if grep -qm1 avx512_vnni /proc/cpuinfo; then class=avx512_vnni; else class=avx2; fi
+          class=$(python -c "from lattice_rag.eval.hermetic import detect_kernel_class; print(detect_kernel_class() or 'unknown')")
           echo "kernel class: $class"
           echo "class=$class" >> "$GITHUB_OUTPUT"
 
@@ -168,8 +168,10 @@ jobs:
         run: pytest tests/hermetic/ -v
 
       # Prompt Drift (#84) is information. It fails the job only for a malformed baseline,
-      # Decision Ledger or Gold Set
+      # Decision Ledger or Gold Set. These steps also run when the gate failed, which still fails
+      # the job; the Kernel Class step succeeds only if every step before it did
       - name: Load GLiNER
+        if: ${{ !cancelled() && steps.kernel.outcome == 'success' }}
         # Also when drift will be unknown and not need it: the cache is saved once per key, at the
         # end of the first job, and must hold it by then. A cached model is not downloaded again
         continue-on-error: true
@@ -178,7 +180,7 @@ jobs:
 
       - name: Fetch main's Prompt Drift
         # Only a push to main counts: a fork's PR can come from a branch called main
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.kernel.outcome == 'success' && github.event_name == 'pull_request' }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -191,6 +193,8 @@ jobs:
           done
 
       - name: Show Prompt Drift
+        id: drift
+        if: ${{ !cancelled() && steps.kernel.outcome == 'success' }}
         env:
           HF_HUB_OFFLINE: "1"
           MAIN_RESULT: ${{ github.event_name == 'pull_request' && '--main-result main-drift/drift.json' || '' }}
@@ -198,6 +202,7 @@ jobs:
         run: lattice-rag drift --output drift.json --summary "$GITHUB_STEP_SUMMARY" $MAIN_RESULT
 
       - name: Upload Prompt Drift
+        if: ${{ !cancelled() && steps.drift.outcome == 'success' }}
         # With the requests to give to `lattice-rag fill-ledger`; from main, also what PRs compare with
         continue-on-error: true
         timeout-minutes: 2
