@@ -433,11 +433,11 @@ Needed for a new pinned model, Gold Set or Route set, and when the [weekly check
 
 Never loosen a threshold to make it pass. Find the cause first, in the recordings and reports, and write it on an issue.
 
-1. **One query, never reliably above the floor.** You may take it off the Known-Good list if its own draws show why it passed both baseline Samples and fails in others. Remove its id from `known_good` and write the reason and the date in `notes`. The query is still judged and still counts in the means.
+1. **One query, never reliably above the floor.** You may take it off the Known-Good list if its own draws show why it passed both baseline Samples and fails in others. In `eval_baseline.json`, move its id from `known_good` to `known_good_exclusions`, with the date and the reason: `"known_good_exclusions": {"eval_71": "<date and reason>"}`. The query is still judged and still counts in the means.
 2. **Draw a new confirming Sample**, on a fresh copy of the measured recording. The one that failed cannot confirm anything.
 3. **If another query fails that one, or the cause is anything else**, measure again from step 1 of [Make a new baseline](#make-a-new-baseline). Do not take off a second query.
 
-`accept-baseline` and `measure-baseline` decide Known-Good from the scores alone, so after either, check that the query is still off the list.
+An excluded query stays off whatever it scores: `measure-baseline` and `accept-baseline` keep the entry and print it. Only a person removes it, by editing the file. Look at each entry again when you make a new baseline, because its reason was found on the old one. A baseline that lists a query in both fields, or excludes one it does not measure, is refused. If a new Gold Set lacks an excluded query, `measure-baseline` refuses until you remove the entry.
 
 **How this went for the current baseline** (3.0.0, published again as 3.1.0 with the x86 classes; #83). The first confirming Sample failed only on `eval_71`, "What are all the fallbacks?". Jev's Route for it is close to a coin flip: the two Routes were never more than 0.07 apart in six draws. On `massive_context` it cleared the floor in all three draws, and both baseline Samples were among them. On `hybrid`, with fewer Chunks, it missed in all three. No other query changed its Route. It was taken off the list, and a new Sample passed with nothing redrawn. That Sample would have passed with `eval_71` on the list too.
 
@@ -611,7 +611,7 @@ The rules are in `eval_baseline.json` under `gate_thresholds`. The gate **fails*
 
 #### What a baseline holds
 
-`measure-baseline` writes `metrics` (means over both Samples), `max_regression_delta`, `known_good` (every judged metric at or above the floor in both Samples, less any query [taken off with a reason](#if-the-confirming-sample-fails)), `pinned_model`, and `sampled`: the recording's name and SHA-256, the Gold Set's version and hash, each query's score per Sample, the hashes of what each query sent per Sample and Kernel Class, each metric's `noise`, the model and Route set it was measured with, and Route Accuracy. The floors and `pass_thresholds` are policy and are edited by hand. The **Decision Ledger**, `decision_ledger.jsonl` beside it, holds the Route and Noul decisions of Sample 0 for every covered Kernel Class. Commit both files together.
+`measure-baseline` writes `metrics` (means over both Samples), `max_regression_delta`, `known_good` (every judged metric at or above the floor in both Samples, less those in `known_good_exclusions`), `pinned_model`, and `sampled`: the recording's name and SHA-256, the Gold Set's version and hash, each query's score per Sample, the hashes of what each query sent per Sample and Kernel Class, each metric's `noise`, the model and Route set it was measured with, and Route Accuracy. The floors, `pass_thresholds` and [`known_good_exclusions`](#if-the-confirming-sample-fails) are edited by hand, and every command keeps them. The **Decision Ledger**, `decision_ledger.jsonl` beside it, holds the Route and Noul decisions of Sample 0 for every covered Kernel Class. Commit both files together.
 
 **Noise and tolerance.** A metric's `noise` is the standard deviation *s* of one query's score between the Samples (the root mean square over its *n* judged queries). The tolerance is two standard errors of a mean difference when every query is redrawn once, `2 x s x sqrt((1/2 + 1/1) / n)`, for the metric where that is largest, rounded up to 0.01, at least 0.01.
 
