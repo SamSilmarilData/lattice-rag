@@ -290,8 +290,7 @@ baseline it is the mean of the per-query differences, and a run with another `co
 ([production-readiness §6](production-readiness.md#what-the-gate-decides)). `metrics`
 and `max_regression_delta` are measured, not chosen: `lattice-rag measure-baseline` derives
 them from two Samples (two standard errors of the noisiest metric) and records each query's
-scores under `sampled`. The committed baseline is still version 2, measured from three runs and
-kept under `measurement`, until #83.
+scores under `sampled`.
 `pass_thresholds` sets the per-query, per-metric threshold behind `passed`.
 
 ### 3.7 `StageBenchmarkDTO` & `BenchmarkRunResponse`

@@ -196,7 +196,7 @@ Every push and pull request runs key-free quality gates (`eval-gate.yml`). Answe
 
 <sub>Interactive &amp; High-Resolution Inspection: <a href="diagrams/d10-cicd-pipeline-dark.html">Dark Specimen</a> | <a href="diagrams/d10-cicd-pipeline-light.html">Light Specimen</a></sub>
 
-> **Until #83 is merged**, the committed baseline is still version 2, and no recording is published. So Prompt Drift says "unknown", the weekly check asks nothing, `eval` applies the [version 2 rules](#what-the-gate-decides), and `compare-arms`, `accept-baseline`, `prune-ledger`, `fill-ledger`, `publish-recording` and `fetch-recording` refuse the baseline.
+> **Baseline 3.0.0 covers only ARM so far.** Until the x86 Kernel Classes are added (3.1.0, #83), Prompt Drift on GitHub says "unknown", and a Live Tier run there gets no verdict.
 
 ### Which task do you have?
 
@@ -206,10 +206,10 @@ Every push and pull request runs key-free quality gates (`eval-gate.yml`). Answe
 | Know whether the answers got worse | [Judge a change](#judge-a-change) | 0 if no prompt changed, else about 650 per `hybrid` query and 2,060 per `massive_context` query |
 | Choose between two settings or models | [Compare two arms](#compare-two-arms) | One Sample of the queries that differ; 0 for the comparison |
 | Keep a change that moves the scores on purpose | [Accept a deliberate change](#accept-a-deliberate-change) | Two Samples of the affected queries |
-| Start over after a new pinned model, Gold Set or Route set | [Make a new baseline](#make-a-new-baseline) | 126,410 to measure, 66,443 to confirm |
+| Start over after a new pinned model, Gold Set or Route set | [Make a new baseline](#make-a-new-baseline) | 126,410 to measure, 63,264 to confirm |
 | Act on a red weekly check | [The weekly provider check](#the-weekly-provider-check) | About 12,000 a week |
 
-**Where the figures come from.** They were measured on 2026-12-24 with `gemini-3.5-flash-lite` (#83). The two Samples of the baseline made 160 answers. The confirming Sample made 80, plus 8 for four queries that were [redrawn](#what-the-gate-decides). The averages per query are over all 248 answers: 225 on `hybrid` (646 tokens) and 23 on `massive_context` (2,062). A Sample took six to six and a half minutes. Jev's tokens are not counted: TypeSafe bills them separately, at $0.042 per million input tokens (#71).
+**Where the figures come from.** They were measured on 2026-12-24 and 2026-12-25 with `gemini-3.5-flash-lite` (#83): two Samples for the baseline and one to confirm it, of 80 answers each. The averages per query are over these 240 answers: 216 on `hybrid` (649 tokens) and 24 on `massive_context` (2,059). A Sample took six to seven minutes. Jev's tokens are not counted: TypeSafe bills them separately, at $0.042 per million input tokens (#71).
 
 **Requests can run out before tokens.** Gemini's free tier allows 500 requests a day, which is about six full Samples; Groq's allows 100 (ADR-0004).
 
@@ -423,11 +423,11 @@ Needed for a new pinned model, Gold Set or Route set, and when the [weekly check
    lattice-rag eval --samples 3 --recording eval_recording-confirm.jsonl --output confirm.json
    ```
 
-   Samples 0 and 1 replay, which proves nothing. Read the verdict of Sample 2, not the exit code, which is 1 if any of the three fails. If Sample 2 fails, find out why before anything else, and do not loosen a threshold to make it pass. #83 has a worked example.
+   Samples 0 and 1 replay, which proves nothing. Read the verdict of Sample 2, not the exit code, which is 1 if any of the three fails. If Sample 2 fails, find out why before anything else, and do not loosen a threshold to make it pass. #83 has a worked example: its first confirming Sample failed on one query.
 4. **[Publish](#published-recordings)** the recording, then commit the baseline, which now names the published file, and its ledger together.
 5. **[Add the x86 Kernel Classes](#adding-the-x86-kernel-classes)**, so that Prompt Drift and the Live Tier work on GitHub.
 
-**Cost: 126,410 tokens for steps 1 and 2 and 66,443 for step 3** (#83; `--plan` had estimated about 174,000 for the first), in 160 and 88 requests. That fits into one day of Gemini's free tier.
+**Cost: 126,410 tokens for steps 1 and 2 and 63,264 for step 3** (#83; `--plan` had estimated about 174,000 for the first), in 160 and 80 requests. A confirming Sample that has to redraw weak answers costs more: the first one in #83 redrew four queries and used 66,443. That fits into one day of Gemini's free tier.
 
 **What `measure-baseline` refuses:** anything but Samples 0 and 1 of the whole Gold Set, complete, without a failed query or an answer Jev could not check, all from the one model the baseline pins, with every scored answer in `--recording` (after `--replay refresh`, name the new file that run printed), and a Gold Set that changed since the run. It also refuses a run with settings other than the **shipped defaults**, and names each one. A baseline describes what the code does by default, so unset overrides such as `GEMINI_THINKING` in `.env` first. `accept-baseline` and `--add-kernel-class` have the same rule.
 

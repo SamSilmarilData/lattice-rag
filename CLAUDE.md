@@ -33,7 +33,7 @@ lattice-rag ingest path/to/doc.txt [--replace]      # --replace swaps an existin
 lattice-rag benchmark --iterations 5 --warmup 2 --sla-check   # retrieval only; --live for full pipeline
 lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure
 # Evaluation tasks, step by step with token costs: docs/production-readiness.md §6. Options and exit codes: --help
-lattice-rag drift                                    # Prompt Drift: which Gold Set queries this checkout affects; no keys; "unknown" until #83 commits a version 3 baseline
+lattice-rag drift                                    # Prompt Drift: which Gold Set queries this checkout affects; no keys
 lattice-rag fill-ledger drift.json                   # ask Jev the decisions a `drift --output` file lacks; needs only TYPESAFE_API_KEY
 lattice-rag eval [--plan] [--output run.json]        # Live Tier: replays eval_recording.jsonl and spends quota on the rest, so preview with --plan; rerun to resume
 lattice-rag fetch-recording --output eval_recording.jsonl   # the baseline's published recording, no credentials: start an eval from it

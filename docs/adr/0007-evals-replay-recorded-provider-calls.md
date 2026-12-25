@@ -4,7 +4,7 @@ status: accepted
 
 # Evals replay recorded provider calls
 
-**Built, apart from the first baseline.** This records the decisions agreed in #71, and [what changed on the way](#what-changed-on-the-way). #83 still has to commit the first version 3 baseline and publish its recording; until then the drift report says "unknown" and the weekly check asks nothing. How to use it all is in `docs/production-readiness.md` §6.
+**Built.** This records the decisions agreed in #71, and [what changed on the way](#what-changed-on-the-way). The first version 3 baseline is 3.0.0 (#83). How to use it all is in `docs/production-readiness.md` §6.
 
 | Part | Command | Ticket |
 |---|---|---|
