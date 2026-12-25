@@ -43,7 +43,7 @@ Traditional GraphRAG architectures suffer from heavy JVM database footprints (Ne
 | **System 1 Routing** | **TypeSafe AI Jev** | 70–500ms `Choice` primitive routing + batched `Noul` boolean context noise pruning. |
 | **Multi-Tier Cache** | **Vector + Redis Hash** | Tier 1 in-process exact + semantic cache (fuzzy hits verified by Jev Noul); Tier 2 Redis hash of pre-computed FAQ answers used when every LLM provider fails. |
 | **Model Pool** | **Gemini + Cloudflare + GroqCloud** | Ordered free-tier members (`LLM_POOL`; default `gemini-3.5-flash-lite`, Cloudflare's `@cf/openai/gpt-oss-120b`, `gemini-3.1-flash-lite`, then three Groq models as the backup), the same order for every Route, each behind its own circuit breaker (ADR-0004). |
-| **CI/CD Quality Gate** | **Hermetic Tier + Live Tier (Jev Score + Noul)** | Key-free retrieval gate (recall/MRR per Slice) on every PR; advisory on-demand Live Tier judging four metrics against a measured baseline (tolerance = 2 sd of judge noise), a 0.50 floor, and contradiction veto. |
+| **CI/CD Quality Gate** | **Hermetic Tier + Live Tier (Jev Score + Noul)** | Key-free retrieval gate (recall/MRR per Slice) on every PR; advisory on-demand Live Tier judging four metrics against a measured baseline, with recorded provider calls replayed so that a change pays only for the prompts it alters (ADR-0007); weekly check for silent model changes. |
 | **Secret Hygiene** | **Defense in Depth** | Admin-key guard on write/cost endpoints, rate limits and input bounds, `SecretStr` masking, log redaction, RFC 9457 error shielding, prompt-injection delimiting, and `apikeys.md` migration. |
 
 ---
@@ -58,12 +58,13 @@ lattice-rag/
 ├── LICENSE                      # MIT License
 ├── .gitignore                   # Strict boundary blocking .env, apikeys.md, and databases
 ├── .env.example                 # Sanitized configuration template
-├── eval_dataset.json            # Gold Set v2 (format 2.0.0): corpus + 30 sliced queries with verbatim Gold Passages
+├── eval_dataset.json            # Gold Set (format 3.0.0): corpus + 83 sliced queries with verbatim Gold Passages
 ├── eval_baseline.json           # Tracked main-branch baseline metrics & gate thresholds
 ├── .github/workflows/           # GitHub Actions CI/CD workflows
 │   ├── audit.yml                # Daily dependency audit
-│   ├── eval-gate.yml            # PR gate: lint, unit tests, studio build, Hermetic Tier
-│   └── live-tier.yml            # Advisory Live Tier (Jev-judged), on demand
+│   ├── eval-gate.yml            # PR gate: lint, unit tests, studio build, Hermetic Tier, Prompt Drift
+│   ├── live-tier.yml            # Advisory Live Tier (Jev-judged), on demand
+│   └── provider-check.yml       # Weekly check for silent model changes
 ├── docs/                        # In-depth architectural guides
 │   ├── architecture.md          # Multi-layer system architecture
 │   ├── security.md              # Zero-trust secret management
@@ -71,7 +72,7 @@ lattice-rag/
 │   ├── api-reference.md         # Litestar endpoints & DTO contracts
 │   ├── deployment.md            # Zero-cost production hosting runbook
 │   ├── performance-benchmark.md # Empirical latency profiles & dual SLA verification
-│   └── production-readiness.md  # Operator runbooks, health probes & disaster recovery
+│   └── production-readiness.md  # Operator runbooks: health, recovery, CI & evaluation tasks
 ├── src/lattice_rag/
 │   ├── config.py                # Environment configuration with SecretStr validation
 │   ├── security.py              # Secret masking, log redaction, apikeys migration
@@ -121,6 +122,10 @@ lattice-rag/
 │   └── eval/
 │       ├── triage_gate.py       # TypeSafe AI Jev Score & Noul continuous evaluation engine
 │       ├── gate.py              # Baseline file and regression gate rules
+│       ├── recording.py         # Eval Recording: record and replay provider calls (ADR-0007)
+│       ├── measurement.py       # Measuring a baseline and accepting changes into it
+│       ├── drift.py             # Prompt Drift
+│       ├── provider_check.py    # The weekly provider check
 │       └── runner.py            # Ephemeral isolated database evaluation runner
 └── tests/
     ├── unit/                    # Hermetic unit tests (eval, storage, security, config, routing, generation, caching, ingestion, retrieval)
@@ -217,46 +222,23 @@ lattice-rag benchmark
 
 # Hermetic Tier: key-free retrieval gate (what PRs must pass)
 lattice-rag hermetic --dataset eval_dataset.json
+```
 
-# Prompt Drift: which Gold Set queries a change affects, and roughly what answering them again costs (no keys)
+### Evaluation
+
+```bash
 lattice-rag drift
-
-# Ask Jev the decisions a PR's Prompt Drift lacked, from its artifact, on any CPU (needs TYPESAFE_API_KEY)
-lattice-rag fill-ledger drift/<run id>/drift.json
-
-# Live Tier: Jev-judged metrics against the baseline (needs TYPESAFE_API_KEY and the pinned model's key for whatever its recording lacks)
-lattice-rag eval --dataset eval_dataset.json --baseline eval_baseline.json --output run.json
-
-# The same from its Eval Recording alone: no keys, no calls (exits 3 if something was never recorded)
-lattice-rag eval --replay only
-
-# What a run would ask for and roughly what it would spend: no keys, no calls
 lattice-rag eval --plan
-
-# Only some queries or Slices, spending at most 20k generation tokens (a partial report: no gate verdict)
-lattice-rag eval --query eval_07 --slice multihop --token-cap 20000
-
-# Re-measure the baseline and tolerance from two Samples (independent draws); recorded Samples are replayed
-lattice-rag eval --samples 2 --recording eval_recording-baseline.jsonl --output samples.json
-lattice-rag measure-baseline samples.json --recording eval_recording-baseline.jsonl
-
-# After a deliberate change: replace only the affected queries' results in a version 3 baseline, from a run on
-# a copy of its recording; then drop Decision Ledger entries nothing uses any more
-lattice-rag eval --samples 2 --recording eval_recording-accept.jsonl --output accept.json
-lattice-rag accept-baseline accept.json --recording eval_recording-accept.jsonl
-lattice-rag prune-ledger
-
-# Publish the recording behind that baseline as a GitHub release asset, or fetch and verify it without credentials
-lattice-rag publish-recording --recording eval_recording-baseline.jsonl
-lattice-rag fetch-recording
-
-# Has Jev or the pinned model changed under the same name? Asks 10 recorded queries again (runs weekly on GitHub;
-# spends about 12k generation tokens, needs both keys and a published recording)
-lattice-rag check-providers
-
-# Compare two Experiment Arms (two `eval --output` reports) per Slice: no keys, no calls; needs a version 3 baseline
+lattice-rag eval --output run.json
+lattice-rag eval --replay only
 lattice-rag compare-arms graph-off.json graph-on.json
 ```
+
+- `drift` shows which Gold Set queries a change affects, and roughly what answering them again costs. It needs no keys.
+- `eval` is the Live Tier: Jev-judged metrics against the baseline. It replays recorded calls and needs keys only for the rest. `--plan` previews a run and `--replay only` uses the recording alone; both make no calls and need no keys.
+- `compare-arms` compares two Experiment Arms, given as `eval --output` reports, per Slice. It makes no calls.
+
+The other evaluation commands (`fill-ledger`, `accept-baseline`, `measure-baseline`, `prune-ledger`, `publish-recording`, `fetch-recording` and `check-providers`) belong to longer tasks. [Production readiness, section 6](docs/production-readiness.md#6-continuous-integration--evaluation) has each task with its steps and token cost.
 
 ---
 
@@ -266,7 +248,7 @@ When running `lattice-rag serve`, navigate to `http://localhost:8000/` to open t
 
 - **Split-Screen Studio**: Left pane features query input, SSE streaming token synthesis, real-time dynamic velocity meter (`tok/s`), horizontal Gantt-style execution trace waterfall, and Jev-verified grounded sources.
 - **Interactive 2D Knowledge Graph Visualizer**: Right pane renders force-directed SVG graphs (`d3-force`) with zoom/pan, node inspection drawers, and a toggle between **Query Traversed Path** and **Full Knowledge Graph**.
-- **CI/CD Evaluation Matrix**: Interactive dashboard displaying per-query Faithfulness, Context Precision, and Relevance scores across the 20-query golden dataset, with a one-click **"Run Live Evaluation Gate"** runner and click-to-test navigation.
+- **CI/CD Evaluation Matrix**: Interactive dashboard displaying per-query Faithfulness, Context Precision, and Relevance scores for the Gold Set, with a one-click **"Run Live Evaluation Gate"** runner and click-to-test navigation.
 - **Document Ingestion Drawer**: Live document text chunking, embedding, entity extraction, and LatticeDB linking with immediate graph visualizer refresh.
 
 Ingestion, evaluation and benchmark actions prompt for the server's `ADMIN_API_KEY` (kept in `sessionStorage` for the tab).

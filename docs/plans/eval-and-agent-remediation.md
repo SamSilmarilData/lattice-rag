@@ -1,5 +1,7 @@
 # Plan: Gold Set, eval suite and agent remediation
 
+> **Historical plan from October 2026.** Evaluation has changed since (#71). The current tiers, commands and baseline procedure are in [production-readiness §6](../production-readiness.md#6-continuous-integration--evaluation).
+
 Source: the 2026-10-25 audit (Hermetic Tier run, one Live Tier run, diagnostic run of the weakest queries) and the design interview that followed. Vocabulary follows `GLOSSARY.md`. The Live Tier stays advisory (ADR-0002).
 
 ## Why

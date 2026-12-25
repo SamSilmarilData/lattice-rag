@@ -4,9 +4,22 @@ status: accepted
 
 # Evals replay recorded provider calls
 
-**Partly built.** This records the decisions agreed in #71. `lattice-rag eval` replays Route decisions, Noul decisions and judgments (#75) and the Pinned Eval Model's answers (#76) from a working Eval Recording (`eval_recording.jsonl`, gitignored). `--replay` chooses whether a run also asks for what is missing, makes no calls, or ignores the recording and writes a new one (#77). `--plan` previews a run, `--token-cap` limits its generation tokens, and `--query` and `--slice` limit it to some queries (#78). `--samples` draws several Samples, and `measure-baseline` turns two into a version 3 baseline (#79), with which a run is compared query by query (#80); the committed one is still version 2 until #83. `publish-recording` and `fetch-recording` move a baseline's recording to and from a GitHub release (#81); none is published until #83. `compare-arms` compares two Experiment Arms per Slice, and `--model` runs an arm of another model (#86). `measure-baseline` also writes the Decision Ledger, and `lattice-rag drift` shows Prompt Drift from it (#82). `accept-baseline` replaces only the results of the queries a deliberate change affected, and `prune-ledger` removes decisions no Kernel Class uses (#85); the PR gate runs `drift` on every PR, and `fill-ledger` asks Jev the decisions it lacked (#84). `check-providers` asks some recorded questions again, weekly, to notice a changed model (#88).
+**Built.** This records the decisions agreed in #71, and [what changed on the way](#what-changed-on-the-way). The current baseline is 3.1.0 and covers all three Kernel Classes (#83). How to use it all is in `docs/production-readiness.md` §6.
 
-Every Live Tier run regenerates and re-judges every answer, even when the change under test altered no prompt. Changing only the judge's question (290e42b) needed a full re-baseline, because reports keep neither the answer nor the Chunks behind it. Runs that hit a quota are lost: on 2026-10-27 three Experiment Arms were thrown away. And much of the movement between runs is not caused by the change. Measured on 2026-12-14, on Gold Set 3.0.0 at 7dd8304, repeating one stage with its inputs held fixed:
+| Part | Command | Ticket |
+|---|---|---|
+| Record and replay every call; preview, cap, filter and resume a run | `eval` | #75, #76, #77, #78 |
+| Two Samples make a baseline; runs are compared query by query | `eval --samples`, `measure-baseline` | #79, #80 |
+| Publish and fetch a baseline's recording | `publish-recording`, `fetch-recording` | #81 |
+| Prompt Drift, on every PR too, and the decisions it lacks | `drift`, `fill-ledger` | #82, #84 |
+| Accept a deliberate change for the affected queries only | `accept-baseline`, `prune-ledger` | #85 |
+| Compare Experiment Arms per Slice; an arm of another model | `compare-arms`, `eval --model` | #86 |
+| The Live Tier on demand, and publishing, on GitHub | `live-tier.yml` | #87 |
+| A weekly check for silent model changes | `check-providers` | #88 |
+
+The next paragraphs describe the problem as it was when this was decided.
+
+Every Live Tier run regenerated and re-judged every answer, even when the change under test altered no prompt. Changing only the judge's question (290e42b) needed a full re-baseline, because reports kept neither the answer nor the Chunks behind it. Runs that hit a quota were lost: on 2026-10-27 three Experiment Arms were thrown away. And much of the movement between runs was not caused by the change. Measured on 2026-12-14, on Gold Set 3.0.0 at 7dd8304, repeating one stage with its inputs held fixed:
 
 | Stage | Repeats | Result |
 |---|---|---|
@@ -16,7 +29,7 @@ Every Live Tier run regenerates and re-judges every answer, even when the change
 | Generation, temperature 0 | 20 queries × 2, `gpt-oss-120b` | 7 of 20 answers identical |
 | Judge (Jev) | 20 answers × 3 | per-query sd about 0.005 |
 
-So a Live Tier run will keep each successful provider response in an **Eval Recording** and replay it when the identical request comes up again. A change that alters no prompt costs no generation calls, and one that alters ten pays for ten. A query whose generation request, context and judge request are all unchanged shows a difference of exactly zero. An interrupted run resumes. Production never reads or writes a recording, and neither do Eval Jobs, which keep the production Model Pool.
+So a Live Tier run keeps each successful provider response in an **Eval Recording** and replays it when the identical request comes up again. A change that alters no prompt costs no generation calls, and one that alters ten pays for ten. A query whose generation request, context and judge request are all unchanged shows a difference of exactly zero. An interrupted run resumes. Production never reads or writes a recording, and neither do Eval Jobs, which keep the production Model Pool.
 
 ## Decisions
 
@@ -49,10 +62,24 @@ Known limits:
 - **Replay hides Noul's instability.** In production the same query can get different evidence on different requests (14 of 80 above); a replayed run always shows one outcome. Only a new Sample redraws it.
 - **Prompt Drift often cannot name the new prompt.** Most retrieval changes bring new candidate Chunks, so a new Noul request the ledger has not seen, and show as unresolved. Resolving them needs a TypeSafe key, but costs no generation calls if Noul ends up keeping the same Chunks. `fill-ledger` does it from a PR's artifact, on any CPU (#84).
 - **Later Model Pool members are no longer judged routinely.** Users can still get their answers. When the pool changes, judge one as its own Experiment Arm. It can be compared with the pinned model's arm if the model is the only difference (ADR-0004).
-- **A provider can change a model under the same name**, and replay would not notice. A weekly check asks both providers 10 queries' recorded requests again and compares names and scores (#88). It alerts and leaves the decision to a person. It has nothing to ask until a recording is published (#83).
+- **A provider can change a model under the same name**, and replay would not notice. A weekly check asks both providers 10 queries' recorded requests again and compares names and scores (#88). It alerts and leaves the decision to a person.
 - **A change that rewrites every prompt still costs a full pass.** It gains only less noise and a resumable run.
-- **The noise figures are from `gpt-oss-120b`, not the pinned model.** Those 20 queries had no Noul vetoes, so real faithfulness noise is probably higher. The first recording (#83) measures it for the pinned model.
+- **The generation figures in the table are from `gpt-oss-120b`, not the pinned model**, and those 20 queries had no Noul vetoes. #83 measured `gemini-3.5-flash-lite` over the whole Gold Set, on 2026-12-24: per-query noise of 0.106 on faithfulness, 0.039 on context precision and 0.058 on answer relevance and answer correctness. It also covers redrawn Route and Noul decisions, and two vetoes: without those two queries faithfulness is at 0.035.
 
 ADR-0005 asks for three Live Tier runs per arm, to separate an effect from noise. Replayed runs would repeat the same answers, so the maintainer decided on 2026-12-18 that three Samples per arm meet that rule: each one redraws the Route, the Noul decisions and the answer. The rest of its decision rule does not change.
 
 A new pinned model, Gold Set version or Route set needs a full re-measure, and so does provider drift confirmed by the weekly check. Any other deliberate change can be accepted for the affected queries only (#85). The noise and the tolerance then stay those of the last full measure. Other Kernel Classes lose their results for those queries, which are out of date, and keep the rest: that a class sent a request and scored as it did stays true. Such a class gets no verdict until it is added again as a whole.
+
+## What changed on the way
+
+Where the build differs from the plan in #71:
+
+- **The pinned model** is `gemini-3.5-flash-lite` and not Groq's qwen, because the pool was reordered (decision 1).
+- **A run can stop for more reasons than a daily limit:** too few requests left, three failed answers in a row, or the token cap (#74, #78).
+- **`measure-baseline` checks Sample numbers**, which are part of each key, instead of refusing reports that score alike (#79).
+- **A baseline describes only the shipped defaults.** Runs with other settings are refused, so an Experiment Arm cannot become the baseline by accident (PR #136).
+- **`drift` seeds its database with entities**, unlike the Hermetic Tier. #71 expected it to seed without them, but then unmodified code showed 2 of 80 queries as unresolved (#82).
+- **Decisions from `fill-ledger` are marked** in the Decision Ledger, and a measured one always wins. The file they come from can be a stranger's, so it is checked before anything is asked (#84).
+- **A query can be taken off the Known-Good list** when its own draws show that it passed both baseline Samples by luck. The reason is recorded in `known_good_exclusions`, no threshold changes, and a new Sample must confirm the baseline. `eval_71` is the first (#83).
+- **A baseline is published twice:** first as measured on ARM, then again with the x86 Kernel Classes. A throwaway branch would have made the recording public before the scan for secrets (#87).
+- **The weekly check alarms at 3 standard errors, not 2.** At 2 it would raise 15 to 19 false alarms a year, at 3 about one. The price is that a shift must be half as large again to show (#88, decided 2026-12-25).
