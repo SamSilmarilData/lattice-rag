@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
+import msgspec
 from typesafe_sdk import SystemOneResponse
 
 from lattice_rag.eval.current_query import current_query_id, current_sample
@@ -26,6 +27,19 @@ _KINDS: Final = (RecordKind.ROUTE, RecordKind.NOUL, RecordKind.GENERATION, Recor
 _NO_ANSWER: Final = "(not generated: this is a plan)"
 
 
+class MissingDecision(msgspec.Struct, frozen=True):
+    """A Route or Noul decision a planning pass needed and the recording lacks, with everything
+    needed to ask Jev for it elsewhere."""
+
+    query_id: str
+    kind: RecordKind
+    key: str
+    model: str
+    state: Any
+    # As sent, by name
+    questions: dict[str, Any]
+
+
 class RunPlan:
     """Collects the missing requests of one planning pass, and assumes their responses."""
 
@@ -34,6 +48,10 @@ class RunPlan:
         self._expected_routes = expected_routes
         self._estimator = estimator
         self._missing: dict[RecordKind, list[str]] = {kind: [] for kind in _KINDS}
+        # The missing Route and Noul decisions, in the order they were needed
+        self.decisions: list[MissingDecision] = []
+        # Query id -> the keys of its missing decisions and answers, in the order it needed them
+        self.requests: dict[str, list[str]] = {}
         # Generation tokens of the missing answers
         self.tokens = 0
         # The most a missing answer could cost beyond its estimate. A run keeps that much free
@@ -75,6 +93,15 @@ class RunPlan:
         self.tokens += expected
         self._headroom = max(self._headroom, self._estimator.at_most(request) - expected)
         return _NO_ANSWER
+
+    def note_decision(self, decision: MissingDecision) -> None:
+        """Keep a missing decision's whole request, for asking it elsewhere."""
+        self.decisions.append(decision)
+        self.note_request(decision.key)
+
+    def note_request(self, key: str) -> None:
+        """Keep the key of a request the running query needs and nothing has answered."""
+        self.requests.setdefault(current_query_id() or "", []).append(key)
 
     def _note(self, kind: RecordKind) -> str:
         query_id = current_query_id()

@@ -36,4 +36,4 @@ Faithfulness scores zeroed by a Noul contradiction veto are excluded from the co
 
 ## Amendment (2026-12-18): three runs per arm means three Samples
 
-Once evals replay recorded calls (ADR-0007, planned in #71), repeating a run would return the same answers. "Three Live Tier runs per arm" is then met by three Samples per arm, each with its own Route, Noul decisions and answer. The rest of the decision rule stays as written.
+Once evals replay recorded calls (ADR-0007), repeating a run would return the same answers. "Three Live Tier runs per arm" is then met by three Samples per arm, each with its own Route, Noul decisions and answer. The rest of the decision rule stays as written.

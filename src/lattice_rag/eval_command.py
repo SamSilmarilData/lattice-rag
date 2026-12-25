@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from lattice_rag.api.dtos import EvalRunResponse
+    from lattice_rag.eval.gate import Baseline
 
 # `lattice-rag eval` exit code for a run whose gate was not decided: it did not finish, or its
 # baseline does not cover it. 1 is a failed gate, and Click's 2 any refusal to start
@@ -43,7 +44,13 @@ def baseline_option[**P, R](purpose: str) -> Callable[[Callable[P, R]], Callable
     )
 
 
-def _crash_is_no_gate_result[**P](command: Callable[P, None]) -> Callable[P, None]:
+def echo_exclusions(baseline: Baseline) -> None:
+    """Name each query that a person took off Known-Good, and why, if there is any."""
+    for q, why in baseline.known_good_exclusions.items():
+        click.echo(f"Kept off Known-Good: {q} ({why})")
+
+
+def crash_is_no_result[**P](command: Callable[P, None]) -> Callable[P, None]:
     """Exit with ``EXIT_CRASHED`` and a redacted traceback when ``command`` raises."""
 
     @functools.wraps(command)
@@ -239,7 +246,7 @@ def _print_results(resp: EvalRunResponse, pinned: str) -> None:
     "Experiment Arm's --output report; the rest would add no information. Needs --samples 2 or "
     "more. See `lattice-rag compare-arms`.",
 )
-@_crash_is_no_gate_result
+@crash_is_no_result
 def run_eval(
     dataset: str,
     baseline: str,

@@ -371,6 +371,7 @@ def _edit_json(path: Path, edit: Any) -> None:
     ("broken", "why"),
     [
         ("garbled ledger", "malformed at line 1"),
+        ("ledger that is not text", "malformed at line 1"),
         ("no such route", "malformed at line 2"),
         ("no ledger", "no Decision Ledger"),
         ("short ledger", "lacks 1 of the 8 decisions"),
@@ -386,6 +387,8 @@ def test_a_malformed_ledger_or_baseline_is_an_error(files, monkeypatch, broken, 
     match broken:
         case "garbled ledger":
             ledger.write_text("<<<<<<< HEAD\n" + ledger.read_text())
+        case "ledger that is not text":
+            ledger.write_bytes(b'{"query_id": "\xff"}\n' + ledger.read_bytes())
         case "no such route":
             _edit_ledger(files, '"choice":"hybrid"', '"choice":"hybird"')
         case "no ledger":

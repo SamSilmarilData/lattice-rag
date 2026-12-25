@@ -45,6 +45,9 @@ htmlcov/
 # Hermetic Tier: CI model cache and exported report
 .model-cache/
 hermetic_report.json
+# Prompt Drift: `drift --output`, and the artifact downloaded for `fill-ledger`
+/drift.json
+/drift/
 # Live Tier: the working Eval Recording and fetched published ones
 eval_recording*.jsonl
 eval-baseline-*.jsonl

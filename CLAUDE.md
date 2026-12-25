@@ -31,15 +31,18 @@ lattice-rag seed --dataset eval_dataset.json         # populate data/lattice_rag
 lattice-rag query "..." [--stream]
 lattice-rag ingest path/to/doc.txt [--replace]      # --replace swaps an existing doc_id atomically
 lattice-rag benchmark --iterations 5 --warmup 2 --sla-check   # retrieval only; --live for full pipeline
-lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure, lists what moved since the last measurement
-lattice-rag eval [--output run.json]                 # Live Tier; spends quota and needs keys for whatever the Eval Recording lacks, so preview with --plan; rerun to resume a stopped run; options and exit codes in --help
-lattice-rag measure-baseline samples.json --recording r.jsonl   # write a version 3 baseline and its Decision Ledger from `eval --samples 2 --recording r.jsonl --output samples.json`; --add-kernel-class adds another CPU's prompt hashes
-lattice-rag accept-baseline accept.json --recording r.jsonl   # after a deliberate change: replace only the affected queries, from `eval --samples 2` on a copy of the baseline's recording; --reason if the gate fails
+lattice-rag hermetic                                 # Hermetic Tier: key-free retrieval eval (recall/MRR per Slice); exits 1 on failure
+# Evaluation tasks, step by step with token costs: docs/production-readiness.md §6. Options and exit codes: --help
+lattice-rag drift                                    # Prompt Drift: which Gold Set queries this checkout affects; no keys
+lattice-rag fill-ledger drift.json                   # ask Jev the decisions a `drift --output` file lacks; needs only TYPESAFE_API_KEY
+lattice-rag eval [--plan] [--output run.json]        # Live Tier: replays eval_recording.jsonl and spends quota on the rest, so preview with --plan; rerun to resume
+lattice-rag fetch-recording --output eval_recording.jsonl   # the baseline's published recording, no credentials: start an eval from it
+lattice-rag compare-arms a.json b.json               # is arm b better than arm a? Two `eval --output` reports; no calls
+lattice-rag accept-baseline accept.json --recording r.jsonl   # after a deliberate change: replace only the affected queries
+lattice-rag measure-baseline samples.json --recording r.jsonl   # new baseline and Decision Ledger from two Samples; --add-kernel-class adds another CPU's prompt hashes
 lattice-rag prune-ledger                             # remove Decision Ledger entries no covered Kernel Class uses
-lattice-rag publish-recording --recording r.jsonl   # deliberate and public: attach the baseline's recording to a GitHub pre-release and name it in the baseline; needs GH_TOKEN or `gh auth login`
-lattice-rag fetch-recording                          # download and verify the committed baseline's published recording, no credentials
-lattice-rag compare-arms a.json b.json [--exclude-vetoed]   # is arm b better than arm a, per Slice and metric? Two `eval --output` reports; no calls or keys, needs a version 3 baseline
-lattice-rag drift                                    # Prompt Drift: which Gold Set queries this checkout affects, key-free; "unknown" until #83 commits a version 3 baseline
+lattice-rag publish-recording --recording r.jsonl    # deliberate and public: a GitHub pre-release
+lattice-rag check-providers                          # spends quota (about 12k tokens): has a provider changed a model under the same name? Runs weekly on GitHub
 python scripts/sample_provider_usage.py gemini:gemini-3.5-flash-lite --queries 4   # spends quota: checks the report's tokens against one provider's raw responses
 python scripts/fake_eval.py --recording <scratch>/r.jsonl [eval options]   # the real eval command with fake providers, offline, in seconds: use it to check a change to eval, its runner or the recording
 scripts/check_image.sh                               # build and boot the production image with Apple's `container`; there is no Docker on the dev Mac
@@ -53,12 +56,13 @@ cd frontend && npm run build                         # tsc -b && vite build -> f
 
 ## CI
 
-Evaluation is split into two tiers (ADR-0002). Actions are pinned to commit SHAs.
+Evaluation is split into two tiers (ADR-0002) and replays recorded provider calls (ADR-0007). Actions are pinned to commit SHAs.
 
-- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (`scripts/check.sh`; accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`, and `audit.yml` runs the audit daily), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. The job also runs `tests/hermetic/`: a canary that proves a broken retriever fails the tier, one that proves it shows up as Prompt Drift, and the real reranker test.
-- **Live Tier**, `.github/workflows/live-tier.yml`, runs on demand only (`workflow_dispatch`). It is advisory and never runs on PRs. It runs `lattice-rag eval` judged by Jev (faithfulness, context precision, answer relevance, answer correctness). A missing secret is a visible failure. Its gate rules (tolerance, Known-Good Queries, `provider_degraded`, Noul veto) are in `docs/production-readiness.md` §6, and their numbers in `eval_baseline.json`.
+- **PR gate**, `.github/workflows/eval-gate.yml`, needs no secrets, so it also runs for fork PRs. Its jobs are `lint` (`scripts/check.sh`; accepted `pip-audit` advisories go in `.github/pip-audit-ignore.txt`, and `audit.yml` runs the audit daily), `unit-tests`, `frontend` and `hermetic-tier` (skipped when a PR changes only docs); the workflow is the list of their steps. A ruleset on `main` requires all four. The Hermetic Tier runs `lattice-rag hermetic` over the Gold Set with the real local models on an ephemeral DB, using cached models in `.model-cache/`. It fails on any recall/MRR floor in `hermetic_thresholds.json`, a chitchat or unanswerable behaviour check, or a retrieval error. The job also runs `tests/hermetic/`: a canary that proves a broken retriever fails the tier, one that proves it shows up as Prompt Drift, and the real reranker test. Its last step shows the PR's Prompt Drift in the job summary, which fails the job only for a malformed baseline, Decision Ledger or Gold Set.
+- **Live Tier**, `.github/workflows/live-tier.yml`, runs on demand only (`workflow_dispatch`). It is advisory and never runs on PRs. It runs `lattice-rag eval` judged by Jev (faithfulness, context precision, answer relevance, answer correctness) on the published recording or an earlier run's (`resume_run`), and always uploads its recording. `publish` runs a separate job, the only one with `contents: write`. Its steps are in `scripts/live_tier.py`. Its gate rules (tolerance, Known-Good Queries, `provider_degraded`, Noul veto) are in `docs/production-readiness.md` §6, and their numbers in `eval_baseline.json`.
+- **Weekly provider check**, `.github/workflows/provider-check.yml`, runs `lattice-rag check-providers` every Monday: the only scheduled workflow that spends quota. What to do when it is red is in §6.
 
-The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/gold_set.py`) tags each query with a Slice, an `expected_route`, a `reference_answer` and verbatim Gold Passages. When metrics move on purpose, accept the change into a version 3 baseline with `lattice-rag accept-baseline`; for a new pinned model, Gold Set or Route set, re-measure with `lattice-rag eval --samples 2 --output` on a new `--recording` file and `lattice-rag measure-baseline` (see `docs/production-readiness.md` §6).
+The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/gold_set.py`) tags each query with a Slice, an `expected_route`, a `reference_answer` and verbatim Gold Passages. When metrics move on purpose, accept the change with `accept-baseline`; a new pinned model, Gold Set or Route set needs a new baseline.
 
 ## Architecture
 
@@ -66,7 +70,7 @@ The Gold Set (`eval_dataset.json`, format 3.0.0, loaded and validated by `eval/g
 
 The object graph is wired manually in two places, and the two must stay in sync:
 - `app.py` `lifespan()` builds every service, stores it on `app.state`, and exposes it to controllers through Litestar DI providers (`provide_*`). `ApplicationCore` is an `InitPluginProtocol` that registers the controllers (the query controller inside a rate-limited `Router`), static SPA mounting, CORS, OpenAPI, the redacting log formatter, and the RFC 9457 exception handler.
-- `harness.py` `build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, `eval` and `drift` CLI commands (`eval` lives in `eval_command.py`, `drift` in `drift_command.py`, the rest in `cli.py`). `compare-arms`, `publish-recording`, `fetch-recording`, `accept-baseline` and `prune-ledger` need no graph and live in their own `*_command.py`. `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
+- `harness.py` `build_harness()` builds the same orchestrator graph for the `query`, `benchmark`, `eval` and `drift` CLI commands (`eval` lives in `eval_command.py`, `drift` in `drift_command.py`, the rest in `cli.py`). The other evaluation commands need no graph; most live in their own `*_command.py`. `seed`, `ingest` and `hermetic` only build the storage/ingestion services and use `load_config(require_typesafe=False)`, so they run without API keys (the Docker build relies on this).
 
 When you add a dependency to `RAGOrchestrator` or `RetrievalPipeline`, update both places.
 

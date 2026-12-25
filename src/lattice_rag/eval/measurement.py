@@ -25,6 +25,7 @@ import msgspec
 
 from lattice_rag.api.dtos import EvalCompletion, EvalRunResponse
 from lattice_rag.eval.arms import setting_differences, shipped_arm
+from lattice_rag.eval.comparison import sample_noise
 from lattice_rag.eval.files import staged
 from lattice_rag.eval.gate import (
     METRICS,
@@ -39,7 +40,13 @@ from lattice_rag.eval.gate import (
     queries_to_redraw,
 )
 from lattice_rag.eval.gold_set import GoldSet, gold_set_sha256
-from lattice_rag.eval.ledger import DecisionLedger, LedgerEntry, ledger_beside, load_ledger_of
+from lattice_rag.eval.ledger import (
+    DecisionLedger,
+    LedgerEntry,
+    decisions_used,
+    ledger_beside,
+    load_ledger_of,
+)
 from lattice_rag.eval.recording import EvalRecording, lines_of
 from lattice_rag.vocabulary import Route
 
@@ -76,12 +83,13 @@ def measure_baseline(
     """Rewrite the baseline file at ``path`` as a version 3 one measured from ``reports``, and
     the Decision Ledger beside it with the decisions of Sample 0.
 
-    The floor and the per-query pass thresholds are policy and stay as they are.
+    The floor, the per-query pass thresholds and the exclusions from Known-Good are set by hand
+    and stay as they are.
 
     Raises:
         BaselineError: The reports are not two complete Samples of all of ``gold_set`` from the
-            baseline's model, or ``recording_path`` does not hold their answers. The file is
-            left as it was.
+            baseline's model, ``recording_path`` does not hold their answers, or an exclusion
+            names a query that ``gold_set`` lacks. The file is left as it was.
     """
     baseline = load_baseline(path)
     model, kernel, judged = _whole_samples(baseline, reports, gold_set)
@@ -89,6 +97,11 @@ def measure_baseline(
     requests = _requests(reports)
 
     queries = _per_query(judged)
+    if gone := sorted(baseline.known_good_exclusions.keys() - queries.keys()):
+        raise BaselineError(
+            f"known_good_exclusions names {', '.join(gone)}, which this Gold Set lacks: remove it "
+            f"from {path} and run this again."
+        )
     summary = _summarize(queries)
     accuracies, accuracy = _route_accuracy(reports)
     pinned = baseline.pinned_model or model
@@ -105,7 +118,6 @@ def measure_baseline(
         route_accuracy_samples=accuracies,
         route_accuracy=accuracy,
     )
-    floor = baseline.gate_thresholds.min_query_floor
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("measurement", None)
     data.pop("notes", None)  # they are about results that are replaced here
@@ -115,7 +127,7 @@ def measure_baseline(
         "total_queries": len(queries),
         "pinned_model": pinned,
         "metrics": summary.means,
-        "known_good": [q for q, scores in queries.items() if _clears(scores, floor)],
+        "known_good": [q for q, scores in queries.items() if _is_known_good(q, scores, baseline)],
         "sampled": msgspec.to_builtins(sampled),
     }
     data["gate_thresholds"]["max_regression_delta"] = summary.tolerance
@@ -160,7 +172,8 @@ def add_kernel_class(
     recording = _recording_behind(recording_path, [report])
     requests = _added_requests(report, next(iter(sampled.requests.values())))
     _refuse_unless_continued(recording_path, sampled.recording)
-    ledger = DecisionLedger.load(ledger_beside(path)) | _decisions(requests, recording_path)
+    # The run's answers win over filled ones; those of the measured classes are the same
+    ledger = _decisions(requests, recording_path) | DecisionLedger.load(ledger_beside(path))
     data = json.loads(path.read_text(encoding="utf-8"))
     data["version"] = next_version(baseline)
     data["sampled"]["requests"][kernel] = msgspec.to_builtins(requests)
@@ -255,7 +268,6 @@ def accept_change(
     }
     updated["recording"] = msgspec.to_builtins(recording)
     updated["route_accuracy_samples"], updated["route_accuracy"] = _route_accuracy(reports)
-    floor = baseline.gate_thresholds.min_query_floor
     known_good = set(baseline.known_good or ())
     note = f"{accepted_at}: accepted {len(affected)} of {len(scores)} queries"
     note += f" ({', '.join(affected)}) on {kernel}."
@@ -269,7 +281,7 @@ def accept_change(
         "known_good": [
             q
             for q in sampled.queries
-            if (_clears(scores[q], floor) if q in affected else q in known_good)
+            if (_is_known_good(q, scores[q], baseline) if q in affected else q in known_good)
         ],
         "notes": [*baseline.notes, note],
     }
@@ -283,7 +295,7 @@ def accept_change(
 
 def prune_ledger(path: Path) -> list[LedgerEntry]:
     """Remove the decisions that no Kernel Class of the baseline at ``path`` uses from the
-    Decision Ledger beside it, and return them.
+    Decision Ledger beside it, filled ones included, and return them.
 
     Raises:
         BaselineError: The baseline is not version 3, or the ledger is missing or malformed or
@@ -292,10 +304,11 @@ def prune_ledger(path: Path) -> list[LedgerEntry]:
     baseline = load_baseline(path)
     if baseline.sampled is None:
         raise BaselineError(f"{path} is no version 3 baseline, so no Decision Ledger is its own.")
-    used = load_ledger_of(path, baseline)
-    held = DecisionLedger.load(ledger_beside(path))
-    removed = [e for e in held.entries() if used.lookup(e.key) is None]
+    load_ledger_of(path, baseline)  # refuses one that is not this baseline's
+    held, needed = DecisionLedger.load(ledger_beside(path)), decisions_used(baseline)
+    removed = [e for e in held.entries() if e.key not in needed]
     if removed:
+        used = DecisionLedger(e for e in held.entries() if e.key in needed)
         write_baseline(path, json.loads(path.read_text(encoding="utf-8")), used)
     return removed
 
@@ -469,8 +482,7 @@ def _summarize(queries: Mapping[str, Mapping[str, Sequence[float]]]) -> _Summary
         draws = [scores[metric] for scores in queries.values() if metric in scores]
         if not draws:
             continue
-        # The mean of the variances, not of the deviations: it is what the standard error adds up
-        sd = math.sqrt(statistics.fmean(statistics.variance(d) for d in draws))
+        sd = sample_noise(draws)
         means[metric] = round(statistics.fmean(s for d in draws for s in d), 4)
         noise[metric] = round(sd, 4)
         widest = max(widest, 2 * sd * math.sqrt(per_query / len(draws)))
@@ -521,9 +533,13 @@ def _per_query(
     return {q: {m: [scores[q][m] for scores in judged] for m in first[q]} for q in first}
 
 
-def _clears(scores: Mapping[str, Sequence[float]], floor: float) -> bool:
-    """Whether a query is Known-Good: every metric at or above ``floor`` in every Sample."""
-    return all(s >= floor for draws in scores.values() for s in draws)
+def _is_known_good(q: str, scores: Mapping[str, Sequence[float]], baseline: Baseline) -> bool:
+    """Whether every metric is at or above the floor in every Sample, and nobody took the query
+    off Known-Good."""
+    floor = baseline.gate_thresholds.min_query_floor
+    return q not in baseline.known_good_exclusions and all(
+        s >= floor for draws in scores.values() for s in draws
+    )
 
 
 def _refuse_unless_whole(report: EvalRunResponse) -> None:

@@ -116,6 +116,10 @@ jobs:
     # without !cancelled(), a failed `changes` job would skip this one too
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To download the Prompt Drift of main's last run
+      actions: read
     env:
       HF_HOME: ${{ github.workspace }}/.model-cache/huggingface
       FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.model-cache/fastembed
@@ -134,19 +138,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Cache Embedding & Reranker Models
+      - name: Cache Embedding, Reranker & GLiNER Models
         id: models
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .model-cache
-          # Model names and revisions live in config.py; fastembed's version is in pyproject.toml
-          key: hermetic-models-${{ runner.os }}-${{ hashFiles('src/lattice_rag/config.py', 'pyproject.toml') }}
+          # Model names and revisions live in config.py, GLiNER's in extract.py; fastembed's
+          # version is in pyproject.toml
+          key: hermetic-models-${{ runner.os }}-${{ hashFiles('src/lattice_rag/config.py', 'src/lattice_rag/storage/extract.py', 'pyproject.toml') }}
 
       - name: Log reranker kernel class
+        id: kernel
         # INT8 rerank scores differ by CPU kernel (AVX2 vs AVX-512 VNNI); see production-readiness.md
         run: |
           grep -m1 'model name' /proc/cpuinfo
-          if grep -qm1 avx512_vnni /proc/cpuinfo; then echo "kernel class: avx512_vnni"; else echo "kernel class: avx2"; fi
+          class=$(python -c "from lattice_rag.eval.hermetic import detect_kernel_class; print(detect_kernel_class() or 'unknown')")
+          echo "kernel class: $class"
+          echo "class=$class" >> "$GITHUB_OUTPUT"
 
       - name: Run Hermetic Tier (Gold Set validation, recall & MRR per Slice)
         env:
@@ -158,6 +166,51 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: pytest tests/hermetic/ -v
+
+      # Prompt Drift (#84) is information. It fails the job only for a malformed baseline,
+      # Decision Ledger or Gold Set. These steps also run when the gate failed, which still fails
+      # the job; the Kernel Class step succeeds only if every step before it did
+      - name: Load GLiNER
+        if: ${{ !cancelled() && steps.kernel.outcome == 'success' }}
+        # Also when drift will be unknown and not need it: the cache is saved once per key, at the
+        # end of the first job, and must hold it by then. A cached model is not downloaded again
+        continue-on-error: true
+        timeout-minutes: 5
+        run: python -c "from lattice_rag.storage.extract import EntityExtractor; EntityExtractor().extract_entities('warmup')"
+
+      - name: Fetch main's Prompt Drift
+        # Only a push to main counts: a fork's PR can come from a branch called main
+        if: ${{ !cancelled() && steps.kernel.outcome == 'success' && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_CLASS: ${{ steps.kernel.outputs.class }}
+        run: |
+          runs=$(gh run list --workflow eval-gate.yml --branch main --event push --limit 10 --json databaseId --jq '.[].databaseId')
+          for run in $runs; do
+            if gh run download "$run" --name "prompt-drift-$KERNEL_CLASS" --dir main-drift; then break; fi
+          done
+
+      - name: Show Prompt Drift
+        id: drift
+        if: ${{ !cancelled() && steps.kernel.outcome == 'success' }}
+        env:
+          HF_HUB_OFFLINE: "1"
+          MAIN_RESULT: ${{ github.event_name == 'pull_request' && '--main-result main-drift/drift.json' || '' }}
+        # shellcheck disable=SC2086  # an option and its value, or nothing
+        run: lattice-rag drift --output drift.json --summary "$GITHUB_STEP_SUMMARY" $MAIN_RESULT
+
+      - name: Upload Prompt Drift
+        if: ${{ !cancelled() && steps.drift.outcome == 'success' }}
+        # With the requests to give to `lattice-rag fill-ledger`; from main, also what PRs compare with
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prompt-drift-${{ steps.kernel.outputs.class }}
+          path: drift.json
+          overwrite: true
 
   # The Live Tier (Jev-judged metrics) is advisory and does not run on PRs: it lives in
   # live-tier.yml, on demand (ADR-0002).

@@ -494,16 +494,27 @@ def test_only_eval_commands_wire_a_recording():
             if module in p.read_text(encoding="utf-8")
         )
 
-    offline = ["eval/drift.py", "eval/ledger.py", "eval/measurement.py", "eval/publishing.py"]
-    assert users("eval.recording") == ["eval/access.py", *offline, "harness.py"]
+    # fill-ledger uses only its request keys (#84)
+    ledger = ["eval/drift.py", "eval/ledger.py", "eval/ledger_fill.py"]
+    # The weekly check only reads the published one (#88)
+    check = ["eval/provider_check.py", "eval/publishing.py", "harness.py"]
+    assert users("eval.recording") == [
+        "eval/access.py",
+        *ledger,
+        "eval/measurement.py",
+        *check,
+        "provider_check_command.py",
+    ]
     assert users("eval.ledger") == [
         "accept_command.py",
         "cli.py",
+        "drift_command.py",
         "eval/drift.py",
+        "eval/ledger_fill.py",
         "eval/measurement.py",
     ]
-    assert users("eval.drift") == ["drift_command.py"]
-    assert users("eval.publishing") == ["recording_command.py"]
+    assert users("eval.drift") == ["drift_command.py", "eval/drift_report.py"]
+    assert users("eval.publishing") == ["provider_check_command.py", "recording_command.py"]
     commands = ["accept_command.py", "cli.py", "compare_command.py", "eval_command.py"]
     assert users("eval.measurement") == commands
     assert users("eval.access") == ["eval_command.py"]

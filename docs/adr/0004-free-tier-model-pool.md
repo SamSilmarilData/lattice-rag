@@ -21,7 +21,7 @@ Gemini members send the lowest thinking setting each model accepts, so thinking 
 
 ## Consequences
 
-A Live Tier run may judge answers from several models. Compare runs only when their Model Mix is similar, and re-measure the baseline (`docs/production-readiness.md` §6) when the pool changes. The phase 5 Experiment Arms that depend on generation (#47, #48, #49) are re-run on the pool configuration.
+(Replaced for the Live Tier by the amendment of 2026-12-18.) A Live Tier run may judge answers from several models. Compare runs only when their Model Mix is similar, and re-measure the baseline (`docs/production-readiness.md` §6) when the pool changes. The phase 5 Experiment Arms that depend on generation (#47, #48, #49) are re-run on the pool configuration.
 
 ## Amendment (2026-12-17): Groq allows 100 requests a day per model
 
@@ -66,7 +66,7 @@ The same model on another host is not assumed to answer the same, so an eval run
 
 ## Amendment (2026-12-18): evals use one pinned model
 
-Built in #74 (the waiting, pacing and daily limit); the recording parts of #71 are still planned. ADR-0007 has the reasons. Production is unchanged: the pool, its order and its fallback stay as above.
+Built in #74 (the waiting, pacing and daily limit). ADR-0007 has the reasons, and the recording that goes with it. Production is unchanged: the pool, its order and its fallback stay as above.
 
 - **A Live Tier run uses only the Pinned Eval Model**, the one its baseline names, and ignores `LLM_POOL`. If the baseline names none, that is the first member of the default pool.
 - **A rate-limited eval call waits for that model** instead of moving to the next member. This ADR rejects waiting for production because a user is kept waiting; in an eval, moving on changes what is measured. A daily limit stops the run as incomplete.

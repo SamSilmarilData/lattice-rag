@@ -10,7 +10,7 @@ from pathlib import Path
 
 import click
 
-from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, baseline_option
+from lattice_rag.eval_command import DEFAULT_EVAL_RECORDING, baseline_option, echo_exclusions
 
 _baseline_option = baseline_option(
     "The version 3 baseline to update; its Decision Ledger lies beside it"
@@ -81,6 +81,7 @@ def accept_baseline(
     ):
         if ids:
             click.echo(f"{label}: {', '.join(ids)}")
+    echo_exclusions(done.baseline)
     if done.other_classes:
         left = [
             f"{k} ({n} of {len(sampled.queries)} queries left)"
@@ -99,8 +100,8 @@ def accept_baseline(
 def prune_ledger(baseline: Path) -> None:
     """Remove Decision Ledger entries that no Kernel Class of the baseline uses, and list them.
 
-    Accepted changes leave the decisions they replaced. Prompt Drift does not read those, so it
-    is the same before and after.
+    Accepted changes leave the decisions they replaced, which Prompt Drift does not read. It does
+    read the ones `fill-ledger` added: a query that still needs one is unresolved again.
     """
     from lattice_rag.eval.gate import BaselineError
     from lattice_rag.eval.ledger import DecisionLedger, ledger_beside
@@ -115,6 +116,7 @@ def prune_ledger(baseline: Path) -> None:
         click.echo(f"{ledger}: every decision is in use, nothing to remove")
         return
     for entry in removed:
-        click.echo(f"{entry.query_id:<12} {entry.kind:<6} {entry.key}")
+        filled = "  filled" if entry.filled else ""
+        click.echo(f"{entry.query_id:<12} {entry.kind:<6} {entry.key}{filled}")
     held = len(removed) + len(DecisionLedger.load(ledger))
     click.echo(f"Removed {len(removed)} of {held} decisions from {ledger}")

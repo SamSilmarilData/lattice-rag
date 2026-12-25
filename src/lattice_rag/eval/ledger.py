@@ -1,4 +1,5 @@
-"""Decision Ledger: the Route and Noul decisions of a baseline's Sample 0, committed (#82).
+"""Decision Ledger: the Route and Noul decisions of a baseline's Sample 0, committed (#82), and
+those filled in since for Prompt Drift (#84).
 
 It lies beside the baseline file and lets Prompt Drift (``eval/drift.py``) rebuild each query's
 prompt without keys. One JSON object per line, sorted by query id, kind and key, so that most
@@ -11,7 +12,8 @@ merge conflicts resolve by keeping both sides:
 ```
 
 ``key`` is the request's Eval Recording key, a hash of everything sent. The file never holds
-the query or a Chunk's text. Only tooling writes it: ``lattice-rag measure-baseline``,
+the query or a Chunk's text. An entry from ``lattice-rag fill-ledger`` also has
+``"filled": true``. Only tooling writes the file: that command, ``measure-baseline``,
 ``accept-baseline`` and ``prune-ledger``.
 """
 
@@ -44,7 +46,7 @@ class RouteAnswer(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     probabilities: dict[str, Probability]
 
 
-class LedgerEntry(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class LedgerEntry(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
     """One decision. These fields are the allowlist: nothing else reaches the file."""
 
     query_id: str
@@ -52,6 +54,8 @@ class LedgerEntry(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     key: str
     # By question name: a Noul question's probability, or the Route chosen
     answers: dict[str, Probability | RouteAnswer]
+    # Asked for Prompt Drift (#84), not measured with a baseline
+    filled: bool = False
 
     def is_consistent(self) -> bool:
         """Whether it holds answers, and only of the type its kind gives."""
@@ -64,12 +68,18 @@ def ledger_beside(baseline: Path) -> Path:
     return baseline.with_name(LEDGER_FILE)
 
 
+def decisions_used(baseline: Baseline) -> set[str]:
+    """The keys of the Sample 0 decisions that some Kernel Class of ``baseline`` uses."""
+    classes = baseline.sampled.requests.values() if baseline.sampled else ()
+    return {key for sent in classes for query in sent.values() for key in query.decisions[0]}
+
+
 def load_ledger_of(path: Path, baseline: Baseline) -> DecisionLedger:
-    """The decisions that ``baseline``, which was read from ``path``, uses on some Kernel Class:
-    its Sample 0's. The ledger beside it may hold more, left by a change that replaced them,
-    until ``lattice-rag prune-ledger`` removes them; leaving them out here means that Prompt
-    Drift is the same before and after. A version 2 baseline needs no ledger, but one that is
-    there must be valid.
+    """The decisions that Prompt Drift goes by: those that ``baseline``, which was read from
+    ``path``, uses on some Kernel Class, and those filled in since. The ledger beside it may hold
+    more, left by a change that replaced them, until ``lattice-rag prune-ledger`` removes them;
+    they are left out here, so that they do not answer for the code from before that change. A
+    version 2 baseline needs no ledger, but one that is there must be valid.
 
     Raises:
         LedgerError: It is missing or malformed, or lacks a decision the baseline's Sample 0
@@ -79,18 +89,14 @@ def load_ledger_of(path: Path, baseline: Baseline) -> DecisionLedger:
     if baseline.sampled is None:
         return DecisionLedger.load(beside) if beside.exists() else DecisionLedger()
     ledger = DecisionLedger.load(beside)
-    needed = {
-        key
-        for sent in baseline.sampled.requests.values()
-        for query in sent.values()
-        for key in query.decisions[0]
-    }
-    if missing := sum(ledger.lookup(key) is None for key in needed):
+    needed = decisions_used(baseline)
+    # A filled answer is another draw than the one behind the baseline's prompt
+    if missing := sum((e := ledger.lookup(key)) is None or e.filled for key in needed):
         raise LedgerError(
             f"The Decision Ledger {beside} lacks {missing} of the {len(needed)} decisions behind "
             f"{path.name}: restore both files from the same measurement."
         )
-    return DecisionLedger(e for e in ledger.entries() if e.key in needed)
+    return DecisionLedger(e for e in ledger.entries() if e.key in needed or e.filled)
 
 
 class DecisionLedger:
@@ -105,11 +111,12 @@ class DecisionLedger:
     @classmethod
     def load(cls, path: Path) -> DecisionLedger:
         """Read the ledger at ``path``. The order of its lines does not matter, and a line may
-        be there twice, as after a merge.
+        be there twice, as after a merge. So may a request that two branches filled, or that one
+        filled and one measured: a measured answer is kept over a filled one, else the first.
 
         Raises:
             LedgerError: There is no such file, or a line is not a valid entry or gives
-                another answer to an earlier line's request.
+                another measured answer to an earlier line's request.
         """
         if not path.is_file():
             raise LedgerError(f"There is no Decision Ledger at {path}")
@@ -119,11 +126,14 @@ class DecisionLedger:
             where = f"The Decision Ledger {path} is malformed at line {number}"
             try:
                 entry = decoder.decode(line)
-            except msgspec.DecodeError as e:
+            except (msgspec.DecodeError, UnicodeDecodeError) as e:
                 raise LedgerError(f"{where}: {e}") from e
             if not entry.is_consistent():
                 raise LedgerError(f"{where}: its answers are not those of a {entry.kind} request")
-            if ledger._entries.setdefault(entry.key, entry) != entry:
+            first = ledger._entries.setdefault(entry.key, entry)
+            if first.filled and not entry.filled:
+                ledger._entries[entry.key] = entry
+            elif first != entry and not entry.filled:
                 raise LedgerError(f"{where}: another line answers the same request differently")
         return ledger
 
@@ -158,13 +168,25 @@ class DecisionLedger:
         return b"".join(msgspec.json.encode(e) + b"\n" for e in self.entries())
 
 
+def ledger_entry(
+    query_id: str,
+    kind: RecordKind,
+    key: str,
+    answers: Mapping[str, dict[str, Any]],
+    *,
+    filled: bool = False,
+) -> LedgerEntry:
+    """The entry for one Route or Noul request, from Jev's ``answers`` as it sent them."""
+    kept = {name: _answer(kind, a) for name, a in answers.items()}
+    fields = {"query_id": query_id, "kind": kind.value, "key": key, "answers": kept}
+    return msgspec.convert(fields | {"filled": filled}, LedgerEntry)
+
+
 def _from_recording(query_id: str, key: str, recording: EvalRecording) -> LedgerEntry:
     entry = recording.lookup(key)
     if entry is None or entry.kind not in (RecordKind.ROUTE, RecordKind.NOUL):
         raise LedgerError(f"The Eval Recording {recording.path} holds no decision {key}")
-    answers = {name: _answer(entry.kind, a) for name, a in entry.response.items()}
-    fields = {"query_id": query_id, "kind": entry.kind.value, "key": key, "answers": answers}
-    return msgspec.convert(fields, LedgerEntry)
+    return ledger_entry(query_id, entry.kind, key, entry.response)
 
 
 def _answer(kind: RecordKind, recorded: dict[str, Any]) -> float | dict[str, Any]:
