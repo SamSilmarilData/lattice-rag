@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Lattice RAG — CI Quality Gates &amp; Live Tier (Dark)</title>
+  <title>Lattice RAG — CI Quality Gates &amp; Evaluation (Dark)</title>
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -79,13 +79,13 @@
 <body>
   <main class="frame">
     <p class="eyebrow">Continuous Integration &amp; Quality Enforcement</p>
-    <h1>CI Quality Gates &amp; Live Tier</h1>
-    <p class="lead">Every pull request and push to main runs four blocking jobs in parallel. The Hermetic Tier is the retrieval gate: it needs no API keys, so fork PRs run it too. The Jev-judged Live Tier runs in its own workflow, on demand only, and only advises. Deploying to Cloud Run is a manual step.</p>
+    <h1>CI Quality Gates &amp; Evaluation</h1>
+    <p class="lead">Every pull request and push to main runs four blocking jobs in parallel. The Hermetic Tier is the retrieval gate: it needs no API keys, so fork PRs run it too, and it also shows which Gold Set queries a change affects. A person starts the Jev-judged Live Tier, which replays recorded provider calls and pays only for new ones. A weekly check asks the providers some recorded questions again. Neither blocks a merge, and deploying to Cloud Run is a manual step.</p>
 
     <div class="diagram-card">
-      <svg role="img" viewBox="0 0 1000 612" width="1000" height="612" xmlns="http://www.w3.org/2000/svg" aria-labelledby="d10-cicd-pipeline-dark-title d10-cicd-pipeline-dark-desc">
-        <title id="d10-cicd-pipeline-dark-title">CI Quality Gates &amp; Live Tier</title>
-        <desc id="d10-cicd-pipeline-dark-desc">Pull requests and pushes to main run four parallel blocking jobs, lint, unit-tests, frontend and the key-free Hermetic Tier retrieval gate that also runs for forks, before a merge; the Jev-judged Live Tier runs separately, on demand only, as an advisory report with a measured 0.03 tolerance, and Cloud Run deploys are manual.</desc>
+      <svg role="img" viewBox="0 0 1000 716" width="1000" height="716" xmlns="http://www.w3.org/2000/svg" aria-labelledby="d10-cicd-pipeline-dark-title d10-cicd-pipeline-dark-desc">
+        <title id="d10-cicd-pipeline-dark-title">CI Quality Gates &amp; Evaluation</title>
+        <desc id="d10-cicd-pipeline-dark-desc">Pull requests and pushes to main run four parallel blocking jobs, lint, unit-tests, frontend and the key-free Hermetic Tier retrieval gate that also runs for forks, before a merge; the Hermetic Tier job also shows Prompt Drift, which never fails it. The Jev-judged Live Tier runs on demand only, with a measured 0.03 tolerance, and replays the baseline\'s published recording; a weekly provider check asks some of its recorded questions again. Both are advisory, and Cloud Run deploys are manual.</desc>
         <defs>
           <marker id="d10-cicd-pipeline-dark-arr" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
             <path d="M 1 1 L 7 4 L 1 7 Z" fill="#94a3b8"/>
@@ -101,8 +101,8 @@
         <g id="d10-cicd-pipeline-dark-zones">
           <rect x="16" y="16" width="968" height="368" rx="8" fill="none" stroke="#1f2937" stroke-width="1"/>
           <text x="32" y="42" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="9" font-weight="600" letter-spacing="0.12em">PR GATES &#183; eval-gate.yml &#183; BLOCKING &#183; 4 JOBS IN PARALLEL</text>
-          <rect x="16" y="400" width="968" height="160" rx="8" fill="none" stroke="#1f2937" stroke-width="1" stroke-dasharray="5,4"/>
-          <text x="32" y="426" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="9" font-weight="600" letter-spacing="0.12em">LIVE TIER &#183; live-tier.yml &#183; ADVISORY</text>
+          <rect x="16" y="400" width="968" height="256" rx="8" fill="none" stroke="#1f2937" stroke-width="1" stroke-dasharray="5,4"/>
+          <text x="32" y="426" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="9" font-weight="600" letter-spacing="0.12em">EVALUATION WITH KEYS &#183; ADVISORY &#183; NEVER ON PULL REQUESTS</text>
         </g>
 
         <g id="d10-cicd-pipeline-dark-connectors">
@@ -117,8 +117,15 @@
           <path d="M 736 220 L 794 220" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#d10-cicd-pipeline-dark-arr)"/>
           <rect x="741" y="196" width="48" height="14" rx="2" fill="#111827"/>
           <text x="765" y="206" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8" font-weight="600" text-anchor="middle">MANUAL</text>
+          <path d="M 476 348 L 554 348" fill="none" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#d10-cicd-pipeline-dark-arr-link)"/>
           <path d="M 176 494 L 246 494" fill="none" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#d10-cicd-pipeline-dark-arr-link)"/>
-          <path d="M 536 494 L 594 494" fill="none" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#d10-cicd-pipeline-dark-arr-link)"/>
+          <path d="M 176 604 L 246 604" fill="none" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#d10-cicd-pipeline-dark-arr-link)"/>
+          <path d="M 596 516 L 538 516" fill="none" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#d10-cicd-pipeline-dark-arr-link)"/>
+          <rect x="547" y="494" width="40" height="14" rx="2" fill="#111827"/>
+          <text x="567" y="504" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8" font-weight="600" text-anchor="middle">REPLAY</text>
+          <path d="M 596 604 L 538 604" fill="none" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#d10-cicd-pipeline-dark-arr-link)"/>
+          <rect x="543" y="582" width="48" height="14" rx="2" fill="#111827"/>
+          <text x="567" y="592" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8" font-weight="600" text-anchor="middle">RE-ASKED</text>
         </g>
 
         <g id="d10-cicd-pipeline-dark-nodes">
@@ -176,33 +183,59 @@
           <rect x="48" y="460" width="60" height="16" rx="2" fill="#1f2937"/>
           <text x="78" y="471" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">ON DEMAND</text>
           <text x="48" y="496" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Manual dispatch</text>
-          <text x="48" y="512" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">workflow_dispatch</text>
+          <text x="48" y="512" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">live-tier.yml</text>
+          <text x="48" y="530" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">or on your own machine</text>
           <rect x="248" y="436" width="288" height="116" rx="6" fill="#111827"/>
           <rect x="248" y="436" width="288" height="116" rx="6" fill="#111827" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4"/>
-          <rect x="260" y="446" width="162" height="16" rx="2" fill="rgba(129, 140, 248, 0.10)"/>
-          <text x="341" y="457" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">LIVE TIER &#183; ADVISORY</text>
+          <rect x="260" y="446" width="66" height="16" rx="2" fill="rgba(129, 140, 248, 0.10)"/>
+          <text x="293" y="457" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">LIVE TIER</text>
+          <text x="524" y="457" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8.5" text-anchor="end">never blocks</text>
           <text x="260" y="482" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Jev-judged answer quality</text>
-          <text x="260" y="498" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="9">lattice-rag eval --baseline</text>
+          <text x="260" y="498" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="9">lattice-rag eval</text>
           <line x1="260" y1="508" x2="524" y2="508" stroke="#1f2937" stroke-width="1"/>
-          <text x="260" y="524" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; tolerance 0.03, measured (2&#963; over 3 runs)</text>
-          <text x="260" y="539" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; floor 0.50 &#183; Noul contradiction veto</text>
-          <rect x="596" y="450" width="196" height="88" rx="6" fill="#111827"/>
-          <rect x="596" y="450" width="196" height="88" rx="6" fill="#111827" stroke="#334155" stroke-width="1.5"/>
-          <rect x="608" y="460" width="48" height="16" rx="2" fill="#1f2937"/>
-          <text x="632" y="471" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">OUTPUT</text>
-          <text x="780" y="471" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8.5" text-anchor="end">never blocks</text>
-          <text x="608" y="496" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Advisory report</text>
-          <text x="608" y="512" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">live_tier_report.json</text>
+          <text x="260" y="524" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; tolerance 0.03 on each mean, measured</text>
+          <text x="260" y="539" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; floor 0.50 for Known-Good Queries</text>
+          <rect x="36" y="564" width="140" height="80" rx="6" fill="#111827"/>
+          <rect x="36" y="564" width="140" height="80" rx="6" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+          <rect x="48" y="574" width="48" height="16" rx="2" fill="#1f2937"/>
+          <text x="72" y="585" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">WEEKLY</text>
+          <text x="48" y="610" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Every Monday</text>
+          <text x="48" y="626" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">provider-check.yml</text>
+          <rect x="248" y="564" width="288" height="80" rx="6" fill="#111827"/>
+          <rect x="248" y="564" width="288" height="80" rx="6" fill="#111827" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4"/>
+          <rect x="260" y="574" width="96" height="16" rx="2" fill="rgba(129, 140, 248, 0.10)"/>
+          <text x="308" y="585" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">PROVIDER CHECK</text>
+          <text x="524" y="585" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8.5" text-anchor="end">changes nothing</text>
+          <text x="260" y="610" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Has a model changed silently?</text>
+          <text x="260" y="626" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="9">lattice-rag check-providers</text>
+          <rect x="596" y="476" width="372" height="156" rx="6" fill="#111827"/>
+          <rect x="596" y="476" width="372" height="156" rx="6" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+          <rect x="608" y="486" width="120" height="16" rx="2" fill="#1f2937"/>
+          <text x="668" y="497" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">PUBLISHED RECORDING</text>
+          <text x="956" y="497" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8.5" text-anchor="end">GitHub pre-release</text>
+          <text x="608" y="522" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">The provider calls behind the baseline</text>
+          <text x="608" y="538" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">eval-baseline-&lt;version&gt;</text>
+          <line x1="608" y1="550" x2="956" y2="550" stroke="#1f2937" stroke-width="1"/>
+          <text x="608" y="568" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; eval_baseline.json names it, with its SHA-256</text>
+          <text x="608" y="584" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; an identical request is replayed, not sent again</text>
+          <text x="608" y="600" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; published only when a person asks for it</text>
+          <text x="608" y="616" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">&#8226; fetched and verified without credentials</text>
+          <rect x="556" y="320" width="412" height="52" rx="6" fill="#111827"/>
+          <rect x="556" y="320" width="412" height="52" rx="6" fill="#111827" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4"/>
+          <rect x="568" y="328" width="84" height="16" rx="2" fill="rgba(129, 140, 248, 0.10)"/>
+          <text x="610" y="339" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="8" font-weight="700" letter-spacing="0.06em" text-anchor="middle">PROMPT DRIFT</text>
+          <text x="956" y="339" fill="#cbd5e1" font-family="'Geist Mono', monospace" font-size="8.5" text-anchor="end">never fails the job</text>
+          <text x="568" y="361" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="12.5" font-weight="600">Which queries does this PR affect?</text>
+          <text x="956" y="361" fill="#818cf8" font-family="'Geist Mono', monospace" font-size="9" text-anchor="end">lattice-rag drift</text>
           <text x="260" y="356" fill="#f1f5f9" font-family="'Inter', 'Geist', sans-serif" font-size="10">recall + MRR per Slice vs Gold Passages</text>
-          <text x="48" y="530" fill="#94a3b8" font-family="'Inter', 'Geist', sans-serif" font-size="10">never on pull requests</text>
         </g>
 
         <g id="d10-cicd-pipeline-dark-legend">
-          <line x1="16" y1="568" x2="984" y2="568" stroke="#1f2937" stroke-width="1"/>
-          <line x1="32" y1="588" x2="56" y2="588" stroke="#94a3b8" stroke-width="1.5"/><text x="64" y="591" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">runs on every PR and push</text>
-          <line x1="252" y1="588" x2="276" y2="588" stroke="#22d3ee" stroke-width="1.5"/><text x="284" y="591" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">required retrieval gate (focal)</text>
-          <line x1="492" y1="588" x2="516" y2="588" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4"/><text x="524" y="591" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">on demand, advisory</text>
-          <line x1="732" y1="588" x2="756" y2="588" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5,4"/><text x="764" y="591" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">manual step outside CI</text>
+          <line x1="16" y1="672" x2="984" y2="672" stroke="#1f2937" stroke-width="1"/>
+          <line x1="32" y1="692" x2="56" y2="692" stroke="#94a3b8" stroke-width="1.5"/><text x="64" y="695" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">runs on every PR and push</text>
+          <line x1="252" y1="692" x2="276" y2="692" stroke="#22d3ee" stroke-width="1.5"/><text x="284" y="695" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">required retrieval gate (focal)</text>
+          <line x1="492" y1="692" x2="516" y2="692" stroke="#818cf8" stroke-width="1.5" stroke-dasharray="5,4"/><text x="524" y="695" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">advisory, blocks nothing</text>
+          <line x1="732" y1="692" x2="756" y2="692" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5,4"/><text x="764" y="695" fill="#94a3b8" font-family="'Geist Mono', monospace" font-size="9">manual step outside CI</text>
         </g>
       </svg>
     </div>
