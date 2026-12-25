@@ -29,7 +29,7 @@ Every Live Tier run regenerated and re-judged every answer, even when the change
 | Generation, temperature 0 | 20 queries × 2, `gpt-oss-120b` | 7 of 20 answers identical |
 | Judge (Jev) | 20 answers × 3 | per-query sd about 0.005 |
 
-So a Live Tier run keeps each successful provider response in an **Eval Recording** and replay it when the identical request comes up again. A change that alters no prompt costs no generation calls, and one that alters ten pays for ten. A query whose generation request, context and judge request are all unchanged shows a difference of exactly zero. An interrupted run resumes. Production never reads or writes a recording, and neither do Eval Jobs, which keep the production Model Pool.
+So a Live Tier run keeps each successful provider response in an **Eval Recording** and replays it when the identical request comes up again. A change that alters no prompt costs no generation calls, and one that alters ten pays for ten. A query whose generation request, context and judge request are all unchanged shows a difference of exactly zero. An interrupted run resumes. Production never reads or writes a recording, and neither do Eval Jobs, which keep the production Model Pool.
 
 ## Decisions
 
@@ -64,7 +64,7 @@ Known limits:
 - **Later Model Pool members are no longer judged routinely.** Users can still get their answers. When the pool changes, judge one as its own Experiment Arm. It can be compared with the pinned model's arm if the model is the only difference (ADR-0004).
 - **A provider can change a model under the same name**, and replay would not notice. A weekly check asks both providers 10 queries' recorded requests again and compares names and scores (#88). It alerts and leaves the decision to a person.
 - **A change that rewrites every prompt still costs a full pass.** It gains only less noise and a resumable run.
-- **The generation figures in the table are from `gpt-oss-120b`, not the pinned model**, and those 20 queries had no Noul vetoes. #83 measured `gemini-3.5-flash-lite` over the whole Gold Set, on 2026-12-24: per-query noise of 0.106 on faithfulness, 0.039 on context precision and 0.058 on answer relevance and answer correctness. It is higher because a Sample also redraws the Route and the Noul decisions, and because two vetoes count in it: without those queries faithfulness is at 0.035.
+- **The generation figures in the table are from `gpt-oss-120b`, not the pinned model**, and those 20 queries had no Noul vetoes. #83 measured `gemini-3.5-flash-lite` over the whole Gold Set, on 2026-12-24: per-query noise of 0.106 on faithfulness, 0.039 on context precision and 0.058 on answer relevance and answer correctness. It also covers redrawn Route and Noul decisions, and two vetoes: without those two queries faithfulness is at 0.035.
 
 ADR-0005 asks for three Live Tier runs per arm, to separate an effect from noise. Replayed runs would repeat the same answers, so the maintainer decided on 2026-12-18 that three Samples per arm meet that rule: each one redraws the Route, the Noul decisions and the answer. The rest of its decision rule does not change.
 

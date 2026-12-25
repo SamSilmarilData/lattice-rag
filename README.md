@@ -222,18 +222,21 @@ lattice-rag benchmark
 
 # Hermetic Tier: key-free retrieval gate (what PRs must pass)
 lattice-rag hermetic --dataset eval_dataset.json
+```
 
-# Prompt Drift: which Gold Set queries a change affects, and roughly what answering them again costs (no keys)
+### Evaluation
+
+```bash
 lattice-rag drift
-
-# Live Tier: Jev-judged metrics against the baseline. Replays recorded calls; needs keys only for the rest
-lattice-rag eval --plan                 # what a run would ask for and roughly spend: no keys, no calls
+lattice-rag eval --plan
 lattice-rag eval --output run.json
-lattice-rag eval --replay only          # from the recording alone: no keys, no calls
-
-# Compare two Experiment Arms (two `eval --output` reports) per Slice: no keys, no calls
+lattice-rag eval --replay only
 lattice-rag compare-arms graph-off.json graph-on.json
 ```
+
+- `drift` shows which Gold Set queries a change affects, and roughly what answering them again costs. It needs no keys.
+- `eval` is the Live Tier: Jev-judged metrics against the baseline. It replays recorded calls and needs keys only for the rest. `--plan` previews a run and `--replay only` uses the recording alone; both make no calls and need no keys.
+- `compare-arms` compares two Experiment Arms, given as `eval --output` reports, per Slice. It makes no calls.
 
 The other evaluation commands (`fill-ledger`, `accept-baseline`, `measure-baseline`, `prune-ledger`, `publish-recording`, `fetch-recording` and `check-providers`) belong to longer tasks. [Production readiness, section 6](docs/production-readiness.md#6-continuous-integration--evaluation) has each task with its steps and token cost.
 

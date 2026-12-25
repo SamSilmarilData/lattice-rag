@@ -234,7 +234,7 @@ lattice-rag drift
 | Some unresolved | [Fill in the missing decisions](#fill-in-missing-decisions), or judge them directly |
 | Unknown | The reason is printed: no version 3 baseline, a Kernel Class or Gold Set it does not cover, another `pinned_model` than the measured one, graph context turned on by configuration, or a failure such as a model that does not load. It never means unchanged |
 
-Drift is information: the command exits 0 whatever it finds. It exits 1 only when the baseline, the ledger or the Gold Set is missing or malformed, or when the ledger lacks a decision the baseline used. `--graph-context on` or `relational` compares as if that mode were the default. A new graph-context default needs its own decision (#65).
+Drift is information: the command exits 0 whatever it finds. It exits 1 only when the baseline, the ledger or the Gold Set is missing or malformed, or when the ledger lacks a decision the baseline used. `--graph-context on` or `relational` compares as if that mode were the default; with `on` every prompt differs, so nothing is unchanged. A new graph-context default needs its own decision (#65).
 
 **On every PR** the `hermetic-tier` job runs this after the gate, for forks too, and posts no comment. Its job summary has the counts, the affected queries, the Kernel Class and the command to run next.
 - **Drift that is already on `main`** shows too, because the baseline is the reference. The job compares with the newest result among the last 10 pushes to `main` on the same Kernel Class. A changed query is marked as already on `main` if `main` sends exactly the same request. A query that is unresolved on both is not: the PR may use Jev's answer in another way. Changes merged after that push count as the PR's own. Without a result to compare with, the summary says that inherited drift may be included.
@@ -263,10 +263,12 @@ It does not check the Chunk texts or the wording of the questions, because a PR 
 ### Judge a change
 
 ```bash
-lattice-rag fetch-recording --output eval_recording.jsonl   # once: the baseline's answers, without credentials
-lattice-rag eval --plan                                     # what it would ask for and roughly spend; no keys, no calls
+lattice-rag fetch-recording --output eval_recording.jsonl
+lattice-rag eval --plan
 lattice-rag eval --output run.json
 ```
+
+The first command gets the baseline's recorded calls; run it once. The second shows what the run would ask for and roughly spend, without keys or calls. The third is the run. New calls need `TYPESAFE_API_KEY` and, for new answers, the pinned model's key (`GEMINI_API_KEY`).
 
 **Cost: only what is not recorded.** A change that alters no prompt spends 0 tokens. Ten changed `hybrid` queries cost about 6,500, or 10,700 if they are the ten most expensive ones (worked out from #83's recording; no such run has been made yet). A fresh Sample of everything costs about 63,000. A changed judge question costs only Jev calls.
 
@@ -290,10 +292,12 @@ lattice-rag eval --output run.json
 `live-tier.yml` runs the same command when a person starts it, from the Actions page or with `gh`, on the code, baseline and workflow of the branch you name. It fetches the recording itself.
 
 ```bash
-gh workflow run live-tier.yml --ref <branch>                                 # the whole Gold Set
-gh workflow run live-tier.yml --ref <branch> -f queries="eval_01 eval_02"    # a partial run, no verdict
-gh workflow run live-tier.yml --ref <branch> -f resume_run=<run id>          # continue a run
+gh workflow run live-tier.yml --ref <branch>
+gh workflow run live-tier.yml --ref <branch> -f queries="eval_01 eval_02"
+gh workflow run live-tier.yml --ref <branch> -f resume_run=<run id>
 ```
+
+These judge the whole Gold Set, judge two queries (partial, no verdict), and continue an earlier run. A run on GitHub draws Sample 0 only. Accepting a change, further Samples of an arm and the evidence for the [rerank-score skip](#rerank-score-noul-skip-off-by-default) need local runs.
 
 | Input | Effect |
 | :--- | :--- |
@@ -316,16 +320,19 @@ An **Experiment Arm** is a run with one switch changed. `compare-arms` says, per
 
 ```bash
 lattice-rag fetch-recording --output eval_recording-graph.jsonl
-ARM="--recording eval_recording-graph.jsonl --no-fail-on-regression"
+ARM=(--recording eval_recording-graph.jsonl --no-fail-on-regression)
 
-lattice-rag eval $ARM --graph-context on --plan        # what the new arm would cost
-lattice-rag eval $ARM --graph-context off --output graph-off.json
-lattice-rag eval $ARM --graph-context on  --output graph-on.json
-lattice-rag compare-arms graph-off.json graph-on.json  # better: `on` beats `off`
+lattice-rag eval "${ARM[@]}" --graph-context on --plan
+lattice-rag eval "${ARM[@]}" --graph-context off --output graph-off.json
+lattice-rag eval "${ARM[@]}" --graph-context on  --output graph-on.json
+lattice-rag compare-arms graph-off.json graph-on.json
+```
 
-# only if a row that matters is inconclusive: one more Sample of the queries that differ
-lattice-rag eval $ARM --graph-context off --samples 2 --differs-from graph-on.json  --output graph-off.json
-lattice-rag eval $ARM --graph-context on  --samples 2 --differs-from graph-off.json --output graph-on.json
+`--plan` shows what the new arm would cost. In the comparison, *better* means that `on` beats `off`. Only if a row that matters is inconclusive, draw one more Sample of the queries that differ (in the same shell, which still has `ARM`):
+
+```bash
+lattice-rag eval "${ARM[@]}" --graph-context off --samples 2 --differs-from graph-on.json  --output graph-off.json
+lattice-rag eval "${ARM[@]}" --graph-context on  --samples 2 --differs-from graph-off.json --output graph-on.json
 lattice-rag compare-arms graph-off.json graph-on.json
 ```
 
@@ -416,7 +423,7 @@ Needed for a new pinned model, Gold Set or Route set, and when the [weekly check
    lattice-rag eval --samples 3 --recording eval_recording-confirm.jsonl --output confirm.json
    ```
 
-   Samples 0 and 1 replay, which proves nothing. Read the verdict of Sample 2. If it fails, find out why before anything else, and do not loosen a threshold to make it pass. #83 has a worked example.
+   Samples 0 and 1 replay, which proves nothing. Read the verdict of Sample 2, not the exit code, which is 1 if any of the three fails. If Sample 2 fails, find out why before anything else, and do not loosen a threshold to make it pass. #83 has a worked example.
 4. **[Publish](#published-recordings)** the recording, then commit the baseline, which now names the published file, and its ledger together.
 5. **[Add the x86 Kernel Classes](#adding-the-x86-kernel-classes)**, so that Prompt Drift and the Live Tier work on GitHub.
 
@@ -526,7 +533,7 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
 
 - **Rate limits.** A rate-limited call waits for the provider's retry delay (a minute when the 429 names none, as Gemini's may) and asks the same model again. The wait is outside the per-call timeout and the circuit breaker, and this model's breaker never opens: with no next member, skipping it would only turn queries into the fallback.
 - **Pacing** follows the limits the provider reports: with no requests left, or fewer tokens left than the last call spent, the next call waits for that window to reset. A fixed pace covers per-minute limits that are not reported: Groq one call every 6 s (10 requests a minute); Gemini 4.5 s, about 13 a minute, under the 15 that this project's AI Studio page gives (read 2026-12-19, with 250K tokens a minute); Cloudflare 4 s, an unmeasured assumption.
-- **A degraded answer** (a timeout or a 5xx, so the FAQ or offline message was served) is retried once after `EVAL_DEGRADED_RETRY_DELAY` seconds (default 5). If it is still degraded, the query fails as `provider_degraded` and is not judged. An answer without text, because the provider blocked the prompt, is not retried: the query fails as `no_answer_text`, and its tokens count. Neither stops the run or appears in the Model Mix (`answersByModel`).
+- **A degraded answer** (a timeout or a 5xx, so the FAQ or offline message was served) is retried once after `EVAL_DEGRADED_RETRY_DELAY` seconds (default 5). If it is still degraded, the query fails as `provider_degraded` and is not judged. An answer without text, because the provider blocked the prompt, is not retried: the query fails as `no_answer_text`, and its tokens count. Neither appears in the Model Mix (`answersByModel`). `no_answer_text` never stops the run; three `provider_degraded` in a row [do](#why-a-run-stops-early).
 
 **The Eval Recording** (#75, #76). Every successful call is saved to `eval_recording.jsonl` as it returns (gitignored; `--recording` names another file, and `eval_recording*.jsonl` is ignored too). An identical request is replayed instead of sent.
 
@@ -548,7 +555,7 @@ Recall is below 1.0 on every gated Slice, so the tier discriminates; the weakest
 - `refresh` writes `<name>-<UTC time>.jsonl` beside the recording it ignores, or to the `--recording` path itself when no file is there, and prints the name. Resume an interrupted refresh with `--recording <that file>`, not with another `refresh`.
 
 **Previewing and capping a run** (#78):
-- **`--plan`** runs the real pipeline over the recording and lists the missing calls by kind and query id, with the tokens they would probably cost. Where Jev has not decided yet it assumes the Expected Route and that Noul keeps every Chunk, and marks the estimate *approximate*: the real run can ask for more or fewer. Estimates are fitted to the usage recorded for the same model, or use 4 characters per token and 150 answer tokens when there is none. It also prints the remaining requests the provider last reported (Groq does, Gemini does not). With `--replay refresh` it estimates from the recording that run would ignore.
+- **`--plan`** runs the real pipeline over the recording and lists the missing calls by kind and query id, with the tokens they would probably cost. Where Jev has not decided yet it assumes the Expected Route and that Noul keeps every Chunk, and marks the estimate *approximate*: the real run can ask for more or fewer. Estimates are fitted to the usage recorded for the same model, or use 4 characters per token and 150 answer tokens when there is none. It also prints the remaining requests the provider last reported (Groq does, Gemini does not), and says when they are fewer than the run needs. With `--replay refresh` it estimates from the recording that run would ignore.
 - **`--token-cap`** (default 100,000) covers the whole run, all Samples and redraws. Before each call the run adds the prompt's estimate and the whole answer budget to what it has spent, and stops if that passes the cap. An answer that reports no usage counts as its worst case; a failed call that reports none, such as a timeout, is not counted. Jev's tokens are not capped.
 
 #### Why a run stops early
@@ -584,7 +591,7 @@ The rules are in `eval_baseline.json` under `gate_thresholds`. The gate **fails*
 
 **Advisory numbers**, which never fail a run:
 - **Route Accuracy**, overall and per Slice, with every Misroute, against `route_accuracy_floor` (0.80). Only scored queries count: `chitchat` is excluded, and errored queries and unverified fallback Routes are counted separately. Many of those mean the number says little about the router, so read their counts first. Do not compare it across a change of the Route set: ADR-0003's collapse from five Routes to three raised it without any change to the router.
-- **Graph Recall**, overall and per Slice: the share of a query's `expected_entities` among the Entities of its graph context, matched by name ignoring case and whitespace. It is computed, not judged. It needs real entity extraction, so the Hermetic Tier cannot have it. `load_gold_set` rejects an expected entity that the corpus never mentions as a whole term, so a miss means extraction or traversal did not surface it.
+- **Graph Recall**, overall and per Slice: the share of a query's `expected_entities` among the Entities of its graph context, matched by name ignoring case and whitespace. It is computed, not judged. Queries without expected entities, or whose pipeline errored, are not scored. It needs real entity extraction, so the Hermetic Tier cannot have it. `load_gold_set` rejects an expected entity that the corpus never mentions as a whole term, so a miss means extraction or traversal did not surface it.
 
 **Version 2 baselines** still load and keep their old rules: a metric regresses when the run's mean is below the baseline's mean by more than the tolerance, and nothing is redrawn. Without `known_good`, any query below the floor fails; the report's `floorRule` says which rule applied.
 
@@ -597,9 +604,11 @@ The rules are in `eval_baseline.json` under `gate_thresholds`. The gate **fails*
 #### Published recordings
 
 ```bash
-lattice-rag publish-recording --recording <the baseline's recording>   # public; needs GH_TOKEN or `gh auth login`
-lattice-rag fetch-recording                                            # anyone, without credentials
+lattice-rag publish-recording --recording <file>
+lattice-rag fetch-recording
 ```
+
+Publishing takes the baseline's recording, is public, and needs `GH_TOKEN` or `gh auth login`. Anyone can fetch, without credentials.
 
 - **`publish-recording`** creates one public pre-release, tagged `eval-baseline-<version>` and never marked "latest". Its asset is a compressed copy with only the requests the baseline names, attached while the release is a draft. The baseline then stores the tag, the asset's name and its SHA-256: commit it.
 - **On GitHub:** `gh workflow run live-tier.yml --ref <branch> -f publish=true -f resume_run=<run id>` does the same with that run's recording, which must be the one the branch's committed baseline names. It is a job of its own, the only one that can write to the repository. It commits nothing: download the artifact `published-baseline` and commit its `eval_baseline.json`.
@@ -618,9 +627,9 @@ lattice-rag fetch-recording                                            # anyone,
 
    ```bash
    lattice-rag fetch-recording --output eval_recording-skip.jsonl
-   ARM="--samples 3 --recording eval_recording-skip.jsonl --no-fail-on-regression"
-   lattice-rag eval $ARM --output skip-off.json
-   GUARDRAIL_SKIP_RERANK_SCORE=<value> lattice-rag eval $ARM --output skip-on.json
+   ARM=(--samples 3 --recording eval_recording-skip.jsonl --no-fail-on-regression)
+   lattice-rag eval "${ARM[@]}" --output skip-off.json
+   GUARDRAIL_SKIP_RERANK_SCORE=<value> lattice-rag eval "${ARM[@]}" --output skip-on.json
    lattice-rag compare-arms skip-off.json skip-on.json
    ```
 
